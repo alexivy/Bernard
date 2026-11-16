@@ -1,0 +1,20 @@
+{
+  "name": "bernard-local",
+  "interface": {
+    "displayName": "Bernard Local"
+  },
+  "plugins": [
+    {
+      "name": "bernard-codex",
+      "source": {
+        "source": "local",
+        "path": "./plugins/bernard-codex"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Productivity"
+    }
+  ]
+}

@@ -1,0 +1,3 @@
+[submodule "core/bernard-mem"]
+	path = core/bernard-mem
+	url = https://github.com/alexivy/Bernard-mem.git

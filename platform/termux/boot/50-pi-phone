@@ -1,0 +1,4 @@
+#!/data/data/com.termux/files/usr/bin/sh
+: "${BERNARD_SOURCE_ROOT:?Set BERNARD_SOURCE_ROOT to the Bernard source checkout}"
+PREFIX=${PREFIX:-/data/data/com.termux/files/usr}
+exec "$PREFIX"/bin/python "$BERNARD_SOURCE_ROOT"/platform/termux/pi-services/pi_service.py start

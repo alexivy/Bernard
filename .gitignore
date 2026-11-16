@@ -1,0 +1,76 @@
+# This repository stores source, never private runtime state.
+/tools/
+/ARCHIVE_MANIFEST.json
+/PUBLIC_TRANSFORMS.json
+/SANITIZATION_REPORT.json
+.env
+.env.*
+!.env.example
+!.env.template
+.bernard/
+/.build/
+truman/
+/Bernard/
+/config/
+workspaces/
+/branch/
+# Includes dependency symlinks used by independent worktrees.
+**/node_modules
+.pi/npm/
+**/.venv/
+**/venv/
+**/__pycache__/
+**/.cache/
+**/.local/
+**/backups/
+**/private-backups/
+**/knowledge/
+**/notebook/
+**/sessions/
+**/profiles/
+**/auth.json
+**/models.json
+**/mcp.json
+**/settings.json
+**/executor.env
+**/credentials.env
+**/worklog.csv
+**/*.sqlite*
+**/*.db
+**/*.db-wal
+**/*.db-shm
+**/*.log
+**/*.pem
+**/*.key
+*.tar.gz
+
+# Credentials, browser stores and runtime exports (examples remain source).
+**/.ssh/
+**/.git-credentials
+**/.netrc
+**/.npmrc
+**/Cookies
+**/Cookies-journal
+**/Login Data
+**/Local State
+**/config.toml
+**/owner.json
+**/token.json
+**/tokens.json
+**/*.p12
+**/*.pfx
+**/id_rsa
+**/id_ed25519
+**/reports/
+**/PiResearch/
+*.zip
+*.tgz
+*.bundle
+
+.idea/
+.local/
+AGENTS.md
+/.claude/settings.local.json
+
+# Historical conversions are local maintenance only.
+/.local/legacy-migrations/

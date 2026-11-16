@@ -1,0 +1,243 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Bernard Observer</title>
+  <script src="/theme.js"></script>
+  <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/theme.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="/" aria-label="Bernard Observer 首页">
+      <span class="brand-mark" aria-hidden="true"><span></span><span></span><span></span></span>
+      <span>Bernard <strong>Observer</strong></span>
+    </a>
+    <div class="topbar-meta">
+      <button id="theme-toggle" class="secondary-button theme-toggle" type="button" aria-pressed="false">深色模式</button>
+      <span id="demo-badge" class="badge badge-demo" hidden>合成预览</span>
+      <span class="badge">只读</span>
+      <span id="connection" class="connection"><span class="connection-dot"></span><span id="connection-label">等待连接</span></span>
+      <button id="disconnect" class="text-button" type="button" hidden>断开</button>
+    </div>
+  </header>
+
+  <section id="auth-panel" class="auth-panel" aria-labelledby="auth-title" hidden>
+    <div class="auth-eyebrow">LOCAL OBSERVATION</div>
+    <h1 id="auth-title">连接你的 Bernard</h1>
+    <p>输入观察服务的访问令牌，查看工作过程与当前记忆。</p>
+    <form id="auth-form">
+      <label for="access-token">访问令牌</label>
+      <div class="auth-input-row">
+        <input id="access-token" type="password" autocomplete="off" spellcheck="false" required maxlength="256" placeholder="输入访问令牌">
+        <button id="connect-button" class="primary-button" type="submit">连接</button>
+      </div>
+      <p id="auth-error" class="form-error" role="alert" hidden></p>
+    </form>
+    <p class="auth-footnote">只查看运行记录，不会向 Bernard 发送任务或指令。</p>
+  </section>
+
+  <nav id="view-navigation" class="view-navigation" aria-label="观察视图" hidden>
+    <button id="view-main" type="button" class="view-tab role-main is-active" aria-pressed="true">Main</button>
+    <button id="view-broker" type="button" class="view-tab role-router" aria-pressed="false">Router</button>
+    <button id="view-branches" type="button" class="view-tab role-branch" aria-pressed="false">Branch</button>
+    <button id="view-memory" type="button" class="view-tab" aria-pressed="false">当前记忆</button>
+  </nav>
+
+  <main id="workspace" class="workspace role-branch" hidden>
+    <aside class="sidebar" aria-label="分支任务">
+      <div class="sidebar-heading">
+        <div><p class="eyebrow">WORKSPACE</p><h1>Branch</h1></div>
+        <button id="refresh-tasks" class="icon-button" type="button" aria-label="刷新任务列表" title="刷新任务列表">↻</button>
+      </div>
+      <div class="filters">
+        <label class="search-box" for="task-search"><span aria-hidden="true">⌕</span><input id="task-search" type="search" placeholder="搜索任务名称或编号" maxlength="120" autocomplete="off"></label>
+        <div class="filter-row">
+          <label class="sr-only" for="executor-filter">执行器</label>
+          <select id="executor-filter">
+            <option value="">全部执行器</option>
+            <option value="pi-subagents-sdk">Pi</option>
+            <option value="codex-cli">Codex</option>
+            <option value="claude-code">Claude Code</option>
+          </select>
+          <label class="sr-only" for="status-filter">任务状态</label>
+          <select id="status-filter">
+            <option value="">全部状态</option>
+            <option value="running">执行中</option>
+            <option value="queued">排队中</option>
+            <option value="paused">已暂停</option>
+            <option value="completed">已完成</option>
+            <option value="failed">失败</option>
+            <option value="cancelled">已取消</option>
+          </select>
+        </div>
+      </div>
+      <div class="list-caption"><span id="task-count">任务列表</span><label class="auto-refresh"><input id="auto-refresh" type="checkbox" checked>自动刷新</label></div>
+      <p id="task-error" class="inline-notice error-notice" role="alert" hidden></p>
+      <div id="task-list" class="task-list" aria-label="任务列表" aria-busy="false"></div>
+      <div class="pagination sidebar-pagination">
+        <button id="tasks-prev" class="page-button" type="button" disabled aria-label="上一页任务">←</button>
+        <span id="tasks-page">第 1 页</span>
+        <button id="tasks-next" class="page-button" type="button" disabled aria-label="下一页任务">→</button>
+      </div>
+    </aside>
+
+    <section id="branch-content" class="content" aria-label="任务工作过程">
+      <div id="no-selection" class="no-selection">
+        <div class="empty-visual" aria-hidden="true"><i></i><span></span><span></span><span></span></div>
+        <p class="eyebrow">A CLOSER LOOK</p>
+        <h2>看见每一步工作</h2>
+        <p>从左侧选择一项任务，查看消息、工具调用和执行结果。</p>
+        <div class="empty-tags"><span>Pi</span><span>Codex</span><span>Claude Code</span></div>
+      </div>
+
+      <div id="task-view" class="task-view" hidden>
+        <header class="detail-header">
+          <div class="detail-eyebrow"><span id="task-executor" class="executor-label"></span><span id="task-status" class="status-badge"></span><span id="task-version" class="muted"></span></div>
+          <h2 id="task-title"></h2>
+          <div class="task-meta"><span id="task-id"></span><span id="task-updated"></span></div>
+          <details class="working-directory"><summary>工作目录</summary><p id="task-cwd"></p></details>
+        </header>
+        <div class="process-toolbar">
+          <div><h3>工作过程</h3><span id="process-caption" class="muted">向上滚动读取历史</span><span id="native-read-status" class="reading-status" hidden>正在读取…</span></div>
+          <div class="process-controls">
+            <details class="event-kind-picker"><summary id="event-kind-summary">输入、助手</summary><fieldset id="event-kind-filter"><legend class="sr-only">过程信息类型，可多选</legend><label><input id="event-kind-user" name="event-kind" type="checkbox" value="user" checked>输入</label><label><input id="event-kind-assistant" name="event-kind" type="checkbox" value="assistant" checked>助手</label><label><input id="event-kind-thinking" name="event-kind" type="checkbox" value="thinking">思考</label><label><input id="event-kind-tool" name="event-kind" type="checkbox" value="tool">工具</label><label><input id="event-kind-system" name="event-kind" type="checkbox" value="system">系统</label></fieldset></details>
+            <label class="auto-refresh follow-control" title="每 5 秒检查已保存的新记录；展开详情时暂停"><input id="follow-events" type="checkbox" checked>跟随已保存过程</label><button id="refresh-events" class="secondary-button" type="button"><span aria-hidden="true">↻</span> 刷新过程</button>
+          </div>
+        </div>
+        <div class="process-notices">
+          <p id="source-notice" class="inline-notice" hidden></p>
+          <p id="event-error" class="inline-notice error-notice" role="alert" hidden></p>
+        </div>
+        <div id="event-list" class="event-list" aria-label="过程时间线" aria-busy="false"></div>
+        <p id="events-scroll-status" class="scroll-status" role="status"></p>
+        <button id="events-latest" class="latest-button" type="button" aria-label="滚动到最新记录" hidden>↓ <span>回到最新</span></button>
+        <div class="pagination process-pagination" hidden>
+          <button id="events-prev" class="secondary-button" type="button" disabled>← 上一页</button>
+          <span id="events-page">第 1 页</span>
+          <button id="events-next" class="secondary-button" type="button" disabled>下一页 →</button>
+        </div>
+        <footer class="process-footnote">向上滚动加载历史 · 最新记录在底部 · 每次最多 30 条 · 展开详情时暂停跟随</footer>
+      </div>
+    </section>
+  </main>
+  <main id="memory-workspace" class="workspace memory-workspace" hidden>
+    <aside class="sidebar memory-sidebar" aria-label="当前记忆文档">
+      <div class="sidebar-heading">
+        <div><p class="eyebrow">BERNARD-MEM</p><h1>当前记忆</h1></div>
+        <button id="refresh-memory" class="icon-button" type="button" aria-label="刷新记忆列表" title="刷新记忆列表">↻</button>
+      </div>
+      <form id="memory-filter-form" class="memory-filters">
+        <label class="search-box" for="memory-query"><span aria-hidden="true">⌕</span><input id="memory-query" type="search" maxlength="120" autocomplete="off" placeholder="搜索标题、简介或编号"></label>
+        <label class="sr-only" for="memory-kind">记忆类型</label>
+        <select id="memory-kind"><option value="">知识与笔记</option><option value="knowledge">Knowledge · 知识</option><option value="notebook">Notebook · 笔记</option></select>
+        <label class="field-label" for="memory-topics">Topic 组合条件</label>
+        <textarea id="memory-topics" rows="3" maxlength="1024" spellcheck="false" placeholder="system#bernard &amp; (work#implementation | work#design-review)" aria-describedby="topic-expression-help"></textarea>
+        <p id="topic-expression-help" class="field-help"><code>&amp;</code> 且 · <code>|</code> 或 · <code>!</code> 非 · 用括号组合</p>
+        <div class="memory-filter-actions"><button class="primary-button" type="submit">召回文档</button><button id="reset-memory-filter" class="secondary-button" type="button">重置</button></div>
+      </form>
+      <details id="topic-browser" class="topic-browser" open>
+        <summary>浏览 Topic，加入条件</summary>
+        <form id="topic-filter-form" class="topic-filter-form"><label class="sr-only" for="topic-query">搜索 Topic</label><input id="topic-query" type="search" maxlength="120" placeholder="搜索 Topic 名称或介绍"><button class="secondary-button" type="submit">查找</button></form>
+        <p id="topic-error" class="inline-notice error-notice" role="alert" hidden></p>
+        <div id="topic-list" class="topic-list" aria-label="Topic 列表" aria-busy="false"></div>
+        <div class="pagination topic-pagination"><button id="topics-prev" class="page-button" type="button" aria-label="上一页 Topic" disabled>←</button><span id="topics-page">第 1 页</span><button id="topics-next" class="page-button" type="button" aria-label="下一页 Topic" disabled>→</button></div>
+      </details>
+      <div class="list-caption memory-list-caption"><span id="memory-count">当前文档</span><span>只读 · 每页 20 项</span></div>
+      <p id="memory-notice" class="inline-notice" hidden></p>
+      <p id="memory-error" class="inline-notice error-notice" role="alert" hidden></p>
+      <div id="memory-list" class="task-list memory-list" aria-label="记忆文档列表" aria-busy="false"></div>
+      <div class="pagination sidebar-pagination"><button id="memory-prev" class="page-button" type="button" aria-label="上一页记忆" disabled>←</button><span id="memory-page">第 1 页</span><button id="memory-next" class="page-button" type="button" aria-label="下一页记忆" disabled>→</button></div>
+    </aside>
+    <section id="memory-content" class="content" aria-label="记忆文档正文">
+      <div id="memory-no-selection" class="no-selection">
+        <div class="empty-visual" aria-hidden="true"><i></i><span></span><span></span><span></span></div>
+        <p class="eyebrow">CURRENT MEMORY</p><h2>查看已沉淀的知识</h2>
+        <p>组合 Topic 条件召回知识或笔记，选择文档后按段读取正文。</p>
+        <div class="empty-tags"><span>Knowledge</span><span>Notebook</span><span>只读</span></div>
+      </div>
+      <article id="memory-document" class="task-view memory-document" aria-busy="false" hidden>
+        <header class="detail-header"><div class="detail-eyebrow"><span id="memory-document-kind" class="executor-label"></span><span id="memory-document-version" class="muted"></span><span class="badge">当前版本</span></div><h2 id="memory-document-title"></h2><div class="task-meta"><span id="memory-document-id"></span><span id="memory-document-updated"></span></div><p id="memory-document-introduction" class="memory-introduction"></p><div id="memory-document-topics" class="memory-topic-tags"></div></header>
+        <div class="process-toolbar"><div><h3>文档正文</h3><span id="memory-body-caption" class="muted">按段读取</span></div><button id="refresh-memory-document" class="secondary-button" type="button">刷新正文</button></div>
+        <p id="memory-document-error" class="inline-notice error-notice" role="alert" hidden></p>
+        <pre id="memory-body" class="memory-body"></pre>
+        <p id="memory-body-scroll-status" class="scroll-status" role="status"></p>
+        <button id="memory-body-more" class="secondary-button" type="button" hidden>继续读取正文</button>
+        <div class="pagination process-pagination" hidden><button id="memory-body-prev" class="secondary-button" type="button" disabled>← 上一段</button><span id="memory-body-page">第 1 段</span><button id="memory-body-next" class="secondary-button" type="button" disabled>下一段 →</button></div>
+        <footer class="process-footnote">每段最多 16000 字符 · 仅查看当前版本 · 不提供编辑或恢复</footer>
+      </article>
+    </section>
+  </main>
+  <main id="flows-workspace" class="workspace flows-workspace" hidden>
+    <aside class="sidebar" aria-label="运行记录">
+      <div class="sidebar-heading">
+        <div><p class="eyebrow">MESSAGE FLOW</p><h1 id="flow-heading">Main</h1></div>
+        <div class="flow-heading-actions">
+          <button id="open-router-topology" class="secondary-button" type="button" aria-controls="flow-topology" aria-expanded="false" hidden>拓扑</button>
+          <button id="refresh-flows" class="icon-button" type="button" aria-label="刷新运行记录" title="刷新运行记录">↻</button>
+        </div>
+      </div>
+      <form id="flow-filter-form" class="flow-filters">
+        <label id="flow-kind-label" class="field-label" for="flow-kind">观察对象</label>
+        <select id="flow-kind"><option value="route">普通请求</option><option value="message">内部消息</option><option value="router">Router 执行</option></select>
+        <label id="flow-source-label" class="field-label" for="flow-source">事件来源</label>
+        <select id="flow-source"><option value="user" selected>用户发起</option><option value="review">后台审阅</option><option value="reply">其他回复／交付</option><option value="">全部事件</option></select>
+        <label class="search-box" for="flow-query"><span aria-hidden="true">⌕</span><input id="flow-query" type="search" maxlength="120" placeholder="搜索 ID、类型或状态" autocomplete="off"></label>
+        <div class="flow-filter-row"><label class="sr-only" for="flow-status">记录状态</label><input id="flow-status" list="flow-status-options" maxlength="80" placeholder="全部状态，或选择状态" autocomplete="off" spellcheck="false"><datalist id="flow-status-options"></datalist><button type="submit" class="secondary-button">筛选</button></div>
+      </form>
+      <div class="list-caption"><span id="flow-count">运行记录</span><span>只读 · 每页 20 项</span></div>
+      <p id="flow-list-notice" class="inline-notice" hidden></p><div id="flow-list-gaps" class="flow-gaps" hidden></div><p id="flow-list-error" class="inline-notice error-notice" role="alert" hidden></p>
+      <div id="flow-list" class="task-list flow-list" aria-label="运行记录列表" aria-busy="false"></div>
+      <div class="pagination sidebar-pagination"><button id="flows-prev" class="page-button" type="button" disabled aria-label="上一页运行记录">←</button><span id="flows-page">第 1 页</span><button id="flows-next" class="page-button" type="button" disabled aria-label="下一页运行记录">→</button></div>
+    </aside>
+    <aside id="graph-panel" class="graph-panel" aria-label="本轮 Main 下游链路" hidden>
+      <header class="graph-heading"><div><p class="eyebrow">THIS MAIN TURN</p><h2>下游链路</h2></div><div class="graph-heading-actions"><span class="badge">精确关联</span><button id="graph-fullscreen" class="secondary-button" type="button" aria-pressed="false" aria-label="全屏查看下游链路">全屏</button></div></header>
+      <p class="graph-help">选择节点，在右侧查看过程与详情。</p>
+      <div class="graph-lanes" aria-hidden="true"><span class="role-main">Main</span><span class="role-router">Router</span><span class="role-branch">Branch</span></div>
+      <p id="graph-error" class="inline-notice error-notice" role="alert" hidden></p>
+      <div id="graph-gaps" class="flow-gaps" hidden></div>
+      <div id="graph-empty" class="graph-empty">选择一轮 Main，查看相关下游。</div>
+      <div id="graph-nodes" class="graph-nodes" aria-label="Main 下游节点"></div>
+      <button id="graph-more" class="graph-more secondary-button" type="button" hidden>↓ 展开后三层</button>
+    </aside>
+    <section id="flow-inspector" class="content flow-inspector" aria-label="节点详情">
+      <div id="flow-no-selection" class="no-selection"><div class="empty-visual" aria-hidden="true"><i></i><span></span><span></span><span></span></div><p class="eyebrow">FOLLOW THE FLOW</p><h2>看见消息如何流转</h2><p>选择一条记录，查看路由、内部消息、Main 处理与实际交付的关联。</p><div class="empty-tags"><span>Broker</span><span>Router</span><span>Main</span></div></div>
+      <article id="flow-document" class="task-view flow-document" hidden>
+        <header class="detail-header"><div class="detail-eyebrow"><span id="flow-record-kind" class="executor-label"></span><span id="flow-record-status" class="status-badge"></span></div><h2 id="flow-record-title"></h2><div class="task-meta"><span id="flow-record-id"></span><span id="flow-record-created"></span></div><p id="flow-record-preview" class="memory-introduction"></p></header>
+        <div class="process-toolbar flow-toolbar"><div><h3 id="flow-section-title">关联记录</h3><span id="flow-section-caption" class="muted">每页最多 20 项</span></div><button id="refresh-flow-record" class="secondary-button" type="button">刷新详情</button></div>
+        <nav id="flow-sections" class="flow-sections" aria-label="记录分区"></nav>
+        <p id="flow-detail-notice" class="inline-notice" hidden></p><div id="flow-detail-gaps" class="flow-gaps" hidden></div><p id="flow-detail-error" class="inline-notice error-notice" role="alert" hidden></p>
+        <div id="flow-items" class="event-list" aria-label="关联记录与会话过程" aria-busy="false"></div>
+        <p id="flow-items-scroll-status" class="scroll-status" role="status"></p>
+        <button id="flow-items-latest" class="latest-button" type="button" aria-label="滚动到最新记录" hidden>↓ <span>回到最新</span></button>
+        <div class="pagination process-pagination" hidden><button id="flow-items-prev" class="secondary-button" type="button" disabled>← 上一页</button><span id="flow-items-page">第 1 页</span><button id="flow-items-next" class="secondary-button" type="button" disabled>下一页 →</button></div>
+        <footer class="process-footnote">模型处理完成与实际投递分别记录，以交付记录为准。<br>关联记录每次 20 项 · 会话过程每次 30 条 · 正文按需读取，最多 16000 字符</footer>
+      </article>
+      <article id="flow-topology" class="task-view flow-topology role-router" aria-labelledby="router-topology-title" aria-busy="false" hidden>
+        <header class="detail-header">
+          <div class="topology-heading">
+            <h2 id="router-topology-title" tabindex="-1">Router Layer 拓扑</h2>
+            <div class="topology-actions">
+              <button id="refresh-router-topology" class="secondary-button" type="button">刷新拓扑</button>
+              <button id="close-router-topology" class="secondary-button" type="button">返回记录</button>
+            </div>
+          </div>
+          <p id="router-topology-status" class="muted" role="status" hidden></p>
+          <span id="router-topology-version" class="badge" hidden></span>
+        </header>
+        <p id="router-topology-error" class="inline-notice error-notice" role="alert" hidden></p>
+        <p id="router-topology-notice" class="inline-notice" hidden></p>
+        <div id="router-topology-tree" class="topology-tree" hidden>
+          <h3>sRouter</h3>
+          <ul id="router-topology-roots" class="topology-level" aria-label="iHub 根节点"></ul>
+        </div>
+      </article>
+      <div id="branch-inspector-host" hidden></div>
+    </section>
+  </main>
+  <div id="announcements" class="sr-only" aria-live="polite"></div>
+</body>
+</html>

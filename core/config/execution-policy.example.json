@@ -1,0 +1,6 @@
+{
+  "default_executor": "pi-subagents-sdk",
+  "allowed_branch_executors": [
+    "pi-subagents-sdk"
+  ]
+}

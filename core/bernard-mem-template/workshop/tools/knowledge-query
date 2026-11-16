@@ -1,0 +1,519 @@
+#!/usr/bin/env python3
+"""按 Topic 布尔表达式查询 Knowledge 和 Notebook Metadata。"""
+
+import argparse
+import os
+import re
+import sqlite3
+import sys
+import time
+import uuid
+from contextlib import closing
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Dict, List, Optional, Sequence, Set, Tuple
+
+
+TOPIC_PATTERN = re.compile(r"[a-z][a-z0-9_-]*#[a-z0-9][a-z0-9_-]*")
+WORD_PATTERN = re.compile(r"[A-Za-z]+")
+CATEGORY_PATTERN = re.compile(r"[a-z][a-z0-9_-]*")
+CATEGORY_FILE_PATTERN = re.compile(
+    r"topic_category_([a-z][a-z0-9_-]*)\.md"
+)
+TOPIC_NAME_LINE_PATTERN = re.compile(
+    rf"  - name: ({TOPIC_PATTERN.pattern})"
+)
+TOPIC_INTRODUCTION_LINE_PATTERN = re.compile(r"    introduction: (.+)")
+MAX_METADATA_LINES = 64
+MAX_TOPIC_REGISTRY_LINES = 4096
+
+
+# 使用统计是持久历史，不是可重建的搜索索引；不要随 qmd 缓存一起删除。
+# 数据库：workshop/.local/knowledge-query/usage.sqlite3（及运行时 journal 文件）。
+# query_events：一次进入检索流程的 CLI 调用一条；--scope all 也只算一次。
+# query_hits：最终候选的相对路径，同一次查询同一文档只记一次。命中不等于阅读。
+# success + result_count=0 是正常零命中；error + NULL 是查询失败，不写部分命中。
+# help/argparse 拒绝的参数不计数；重复调用会分别计数，强杀等未落库事件无法补回。
+# 耗时只覆盖候选查询，不含 SQLite 写入、stdout 输出或 Agent 往返。
+# 时间统一存 UTC；以下 +8 hours 按当前北京时间日界线汇总，不依赖机器时区。
+# 开始时间存秒精度，避免 SQLite date() 舍入微秒造成午夜前记录串日；耗时独立存毫秒。
+# 文档改名按新路径统计，旧记录保留；不保存正文或完整异常消息。
+# 直接查询示例（从 workshop 目录执行）：
+# sqlite3 -readonly .local/knowledge-query/usage.sqlite3
+# 每日查询量、失败量、成功零命中量：
+# SELECT date(started_at_utc, '+8 hours') AS day, count(*) AS queries,
+#        sum(status='error') AS errors,
+#        sum(CASE WHEN status='success' AND result_count=0 THEN 1 ELSE 0 END) AS empty
+# FROM query_events GROUP BY day ORDER BY day;
+# 文档热度及最近命中：
+# SELECT h.document_path, count(*) AS hits, max(e.started_at_utc) AS last_hit_utc
+# FROM query_hits h JOIN query_events e ON e.id=h.event_id
+# WHERE e.status='success'
+# GROUP BY h.document_path ORDER BY hits DESC, h.document_path;
+# 查询明细：SELECT * FROM query_events ORDER BY started_at_utc DESC LIMIT 20;
+# 时间区间应使用 UTC 左闭右开条件；例如北京时间 9/23 对应
+# started_at_utc >= '2026-09-22T16:00:00+00:00'
+# AND started_at_utc < '2026-09-23T16:00:00+00:00'。
+# 无记录表示没有已记录数据，不能推断启用前的历史查询量为零。
+# 两表在单个事务内提交，默认 rollback journal，锁等待最多 1 秒。
+# 写入失败只在 stderr 提示，不改变查询输出和退出码；不静默重建/覆盖坏库。
+# PRAGMA user_version=1 标识本工具 schema；将来升级需显式迁移。
+USAGE_DB_RELATIVE_PATH = Path(".local/knowledge-query/usage.sqlite3")
+
+
+def record_query_usage(
+    workshop_dir: Path,
+    event_id: str,
+    started_at_utc: str,
+    scope: str,
+    expression: str,
+    duration_ms: float,
+    error_kind: Optional[str],
+    matches: Sequence[Tuple[Path, List[str]]],
+) -> None:
+    """原子保存一次查询及其候选；统计故障不阻断主查询。"""
+    try:
+        document_paths = list(dict.fromkeys(
+            os.path.relpath(path, workshop_dir) for path, _ in matches
+        )) if error_kind is None else []
+        db_path = workshop_dir / USAGE_DB_RELATIVE_PATH
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        with closing(sqlite3.connect(str(db_path), timeout=1.0)) as connection:
+            connection.execute("PRAGMA foreign_keys=ON")
+            with connection:
+                # 首次建库与写入同样串行化，避免多个会话同时初始化。
+                connection.execute("BEGIN IMMEDIATE")
+                version = connection.execute("PRAGMA user_version").fetchone()[0]
+                if version not in (0, 1):
+                    raise sqlite3.DatabaseError(f"不支持的统计库版本：{version}")
+                if version == 0:
+                    connection.execute("""
+                        CREATE TABLE query_events (
+                            id TEXT PRIMARY KEY,
+                            started_at_utc TEXT NOT NULL,
+                            scope TEXT NOT NULL CHECK(scope IN ('knowledge','notebook','all')),
+                            mode TEXT NOT NULL,
+                            topic_expression TEXT NOT NULL,
+                            status TEXT NOT NULL CHECK(status IN ('success','error')),
+                            error_kind TEXT,
+                            duration_ms REAL NOT NULL CHECK(duration_ms >= 0),
+                            result_count INTEGER,
+                            CHECK((status='success' AND error_kind IS NULL
+                                   AND result_count IS NOT NULL AND result_count >= 0)
+                               OR (status='error' AND error_kind IS NOT NULL
+                                   AND result_count IS NULL))
+                        )
+                    """)
+                    connection.execute("""
+                        CREATE TABLE query_hits (
+                            event_id TEXT NOT NULL REFERENCES query_events(id),
+                            document_path TEXT NOT NULL,
+                            position INTEGER NOT NULL CHECK(position > 0),
+                            PRIMARY KEY(event_id, document_path)
+                        )
+                    """)
+                    connection.execute(
+                        "CREATE INDEX query_events_started ON query_events(started_at_utc)"
+                    )
+                    connection.execute(
+                        "CREATE INDEX query_hits_document ON query_hits(document_path, event_id)"
+                    )
+                    connection.execute("PRAGMA user_version=1")
+                connection.execute(
+                    "INSERT INTO query_events VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (event_id, started_at_utc, scope, "topic", expression,
+                     "success" if error_kind is None else "error", error_kind,
+                     duration_ms, len(document_paths) if error_kind is None else None),
+                )
+                connection.executemany(
+                    "INSERT INTO query_hits VALUES (?, ?, ?)",
+                    [(event_id, path, position)
+                     for position, path in enumerate(document_paths, start=1)],
+                )
+    except (sqlite3.Error, OSError) as error:
+        print(f"knowledge-query: 本次查询统计未保存：{error}", file=sys.stderr)
+
+
+class QuerySyntaxError(ValueError):
+    """查询表达式不符合语法。"""
+
+
+class MetadataError(ValueError):
+    """内容 Metadata 或 Topic 注册表不符合约定。"""
+
+
+@dataclass(frozen=True)
+class Token:
+    kind: str
+    value: str
+    position: int
+
+
+Node = Tuple[object, ...]
+
+
+def tokenize(expression: str) -> List[Token]:
+    tokens: List[Token] = []
+    position = 0
+
+    while position < len(expression):
+        character = expression[position]
+        if character.isspace():
+            position += 1
+            continue
+        if character == "(":
+            tokens.append(Token("LPAREN", character, position))
+            position += 1
+            continue
+        if character == ")":
+            tokens.append(Token("RPAREN", character, position))
+            position += 1
+            continue
+        if character in "&|!":
+            operator = {"&": "AND", "|": "OR", "!": "NOT"}[character]
+            width = 2 if character in "&|" and expression.startswith(character * 2, position) else 1
+            tokens.append(Token(operator, operator, position))
+            position += width
+            continue
+
+        topic_match = TOPIC_PATTERN.match(expression, position)
+        if topic_match:
+            topic = topic_match.group(0)
+            tokens.append(Token("TOPIC", topic, position))
+            position = topic_match.end()
+            continue
+
+        word_match = WORD_PATTERN.match(expression, position)
+        if word_match:
+            word = word_match.group(0)
+            operator = word.upper()
+            if operator in {"AND", "OR", "NOT"}:
+                tokens.append(Token(operator, operator, position))
+                position = word_match.end()
+                continue
+
+        raise QuerySyntaxError(
+            f"位置 {position + 1} 存在无法识别的内容：{expression[position:]!r}"
+        )
+
+    tokens.append(Token("EOF", "", len(expression)))
+    return tokens
+
+
+class Parser:
+    def __init__(self, tokens: Sequence[Token]) -> None:
+        self.tokens = tokens
+        self.index = 0
+
+    @property
+    def current(self) -> Token:
+        return self.tokens[self.index]
+
+    def accept(self, kind: str) -> Optional[Token]:
+        if self.current.kind != kind:
+            return None
+        token = self.current
+        self.index += 1
+        return token
+
+    def parse(self) -> Node:
+        if self.current.kind == "EOF":
+            raise QuerySyntaxError("查询表达式不得为空")
+        node = self.parse_or()
+        if self.current.kind != "EOF":
+            raise QuerySyntaxError(
+                f"位置 {self.current.position + 1} 存在多余内容：{self.current.value!r}"
+            )
+        return node
+
+    def parse_or(self) -> Node:
+        node = self.parse_and()
+        while self.accept("OR"):
+            node = ("OR", node, self.parse_and())
+        return node
+
+    def parse_and(self) -> Node:
+        node = self.parse_not()
+        while self.accept("AND"):
+            node = ("AND", node, self.parse_not())
+        return node
+
+    def parse_not(self) -> Node:
+        if self.accept("NOT"):
+            return ("NOT", self.parse_not())
+        return self.parse_primary()
+
+    def parse_primary(self) -> Node:
+        topic = self.accept("TOPIC")
+        if topic:
+            return ("TOPIC", topic.value)
+        if self.accept("LPAREN"):
+            node = self.parse_or()
+            if not self.accept("RPAREN"):
+                raise QuerySyntaxError(f"位置 {self.current.position + 1} 缺少右括号")
+            return node
+        raise QuerySyntaxError(
+            f"位置 {self.current.position + 1} 需要 Topic、NOT 或左括号"
+        )
+
+
+def evaluate(node: Node, topics: Set[str]) -> bool:
+    operator = node[0]
+    if operator == "TOPIC":
+        return node[1] in topics
+    if operator == "NOT":
+        return not evaluate(node[1], topics)
+    if operator == "AND":
+        return evaluate(node[1], topics) and evaluate(node[2], topics)
+    if operator == "OR":
+        return evaluate(node[1], topics) or evaluate(node[2], topics)
+    raise AssertionError(f"未知表达式节点：{operator}")
+
+
+def read_frontmatter(path: Path, max_lines: int, label: str) -> List[str]:
+    try:
+        with path.open("r", encoding="utf-8") as markdown_file:
+            first_line = markdown_file.readline()
+            if first_line.rstrip("\r\n") != "---":
+                raise MetadataError(f"{path} 缺少起始 {label} 分隔符")
+
+            lines: List[str] = []
+            for _ in range(max_lines):
+                line = markdown_file.readline()
+                if line == "":
+                    raise MetadataError(f"{path} 的 {label} 未闭合")
+                stripped_line = line.rstrip("\r\n")
+                if stripped_line == "---":
+                    break
+                lines.append(stripped_line)
+            else:
+                raise MetadataError(
+                    f"{path} 的 {label} 超过 {max_lines} 行或未闭合"
+                )
+    except UnicodeError as error:
+        raise MetadataError(f"{path} 的 {label} 不是有效 UTF-8：{error}") from error
+
+    return lines
+
+
+def read_metadata(
+    path: Path, registered_topics: Set[str]
+) -> Tuple[List[str], Dict[str, str]]:
+    lines = read_frontmatter(path, MAX_METADATA_LINES, "Metadata")
+
+    metadata: Dict[str, str] = {}
+    for line in lines:
+        key, separator, value = line.partition(":")
+        key = key.strip()
+        if not separator or not key:
+            raise MetadataError(f"{path} 包含无效 Metadata 行：{line!r}")
+        if key in metadata:
+            raise MetadataError(f"{path} 的 Metadata 字段重复：{key}")
+        metadata[key] = value.strip()
+
+    for required_field in ("topics", "introduction"):
+        if not metadata.get(required_field):
+            raise MetadataError(f"{path} 缺少 Metadata 字段：{required_field}")
+
+    topics = metadata["topics"].split("|")
+    if any(not TOPIC_PATTERN.fullmatch(topic) for topic in topics):
+        raise MetadataError(f"{path} 的 topics 格式无效：{metadata['topics']}")
+    if len(topics) != len(set(topics)):
+        raise MetadataError(f"{path} 的 topics 包含重复值")
+    unknown_topics = [topic for topic in topics if topic not in registered_topics]
+    if unknown_topics:
+        raise MetadataError(
+            f"{path} 使用未登记 Topic：{'|'.join(unknown_topics)}"
+        )
+
+    return lines, metadata
+
+
+def read_registered_topics(topics_dir: Path) -> Set[str]:
+    if not topics_dir.is_dir():
+        raise MetadataError(f"Topic 目录不存在：{topics_dir}")
+
+    category_files = sorted(topics_dir.glob("topic_category_*.md"))
+    if not category_files:
+        raise MetadataError(f"Topic 目录中没有分类文件：{topics_dir}")
+
+    registered_topics: Set[str] = set()
+    registered_categories: Set[str] = set()
+
+    for path in category_files:
+        filename_match = CATEGORY_FILE_PATTERN.fullmatch(path.name)
+        if not filename_match:
+            raise MetadataError(f"Topic 分类文件名无效：{path}")
+        expected_category = filename_match.group(1)
+        lines = read_frontmatter(
+            path, MAX_TOPIC_REGISTRY_LINES, "Topic 注册表"
+        )
+
+        if len(lines) < 4 or not lines[0].startswith("category: "):
+            raise MetadataError(f"{path} 缺少 category 或 topics 定义")
+        category = lines[0].partition(":")[2].strip()
+        if not CATEGORY_PATTERN.fullmatch(category):
+            raise MetadataError(f"{path} 的 category 格式无效：{category}")
+        if category != expected_category:
+            raise MetadataError(
+                f"{path} 的 category 应为 {expected_category}，实际为 {category}"
+            )
+        if category in registered_categories:
+            raise MetadataError(f"Topic Category 重复：{category}")
+        registered_categories.add(category)
+        if lines[1] != "topics:":
+            raise MetadataError(f"{path} 缺少 topics 列表")
+
+        index = 2
+        topic_count = 0
+        while index < len(lines):
+            name_match = TOPIC_NAME_LINE_PATTERN.fullmatch(lines[index])
+            if not name_match:
+                raise MetadataError(
+                    f"{path} 包含无效 Topic name 行：{lines[index]!r}"
+                )
+            topic = name_match.group(1)
+            if topic.partition("#")[0] != category:
+                raise MetadataError(
+                    f"{path} 的 Topic 不属于 Category {category}：{topic}"
+                )
+            if topic in registered_topics:
+                raise MetadataError(f"Topic 重复登记：{topic}")
+
+            index += 1
+            if index >= len(lines):
+                raise MetadataError(f"{path} 的 Topic 缺少 introduction：{topic}")
+            introduction_match = TOPIC_INTRODUCTION_LINE_PATTERN.fullmatch(
+                lines[index]
+            )
+            if not introduction_match or not introduction_match.group(1).strip():
+                raise MetadataError(
+                    f"{path} 的 Topic introduction 无效：{topic}"
+                )
+
+            registered_topics.add(topic)
+            topic_count += 1
+            index += 1
+
+        if topic_count == 0:
+            raise MetadataError(f"{path} 未登记任何 Topic")
+
+    return registered_topics
+
+
+def query_documents(
+    expression: str, content_dir: Path, topics_dir: Path
+) -> List[Tuple[Path, List[str]]]:
+    tokens = tokenize(expression)
+    syntax_tree = Parser(tokens).parse()
+    matches: List[Tuple[Path, List[str]]] = []
+    registered_topics = read_registered_topics(topics_dir)
+
+    query_topics = [token.value for token in tokens if token.kind == "TOPIC"]
+    unknown_query_topics = list(
+        dict.fromkeys(
+            topic for topic in query_topics if topic not in registered_topics
+        )
+    )
+    if unknown_query_topics:
+        raise QuerySyntaxError(
+            f"Topic 尚未登记：{'|'.join(unknown_query_topics)}"
+        )
+
+    if not content_dir.is_dir():
+        raise MetadataError(f"查询目录不存在：{content_dir}")
+
+    for path in sorted(content_dir.glob("*.md")):
+        if path.name == "README.md":
+            continue
+        metadata_lines, metadata = read_metadata(path, registered_topics)
+        if evaluate(syntax_tree, set(metadata["topics"].split("|"))):
+            matches.append((path.resolve(), metadata_lines))
+
+    return matches
+
+
+def print_matches(matches: Sequence[Tuple[Path, List[str]]]) -> None:
+    for index, (path, metadata_lines) in enumerate(matches):
+        if index:
+            print()
+        print("---")
+        print(f"path: {path}")
+        for line in metadata_lines:
+            print(line)
+        print("---")
+
+
+def build_argument_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="knowledge-query",
+        description=(
+            "只读取 Knowledge、Notebook 或两者的文件头部，按 Topic 布尔表达式"
+            "返回路径和 Metadata。"
+        ),
+        epilog=(
+            "运算优先级：NOT > AND > OR；支持括号。"
+            "符号别名：AND = && = &；OR = || = |；NOT = !。"
+            "在 shell 中请用单引号包住整个表达式。示例："
+            "knowledge-query 'work#implementation AND "
+            "(work#code-review OR NOT work#design-review)'"
+        ),
+    )
+    parser.add_argument(
+        "--scope",
+        choices=("knowledge", "notebook", "all"),
+        default="knowledge",
+        help="查询范围；默认为 knowledge；all 先返回 Knowledge 再返回 Notebook",
+    )
+    parser.add_argument(
+        "expression",
+        nargs="+",
+        help="由 Topic、AND/&&/&、OR/||/|、NOT/! 和括号组成的查询表达式",
+    )
+    return parser
+
+
+def main(arguments: Optional[Sequence[str]] = None) -> int:
+    parser = build_argument_parser()
+    parsed_arguments = parser.parse_args(arguments)
+    expression = " ".join(parsed_arguments.expression)
+    workshop_dir = Path(__file__).resolve().parent.parent
+    scopes = (
+        ("knowledge", "notebook")
+        if parsed_arguments.scope == "all"
+        else (parsed_arguments.scope,)
+    )
+    topics_dir = workshop_dir / "topics"
+    event_id = str(uuid.uuid4())
+    started_at_utc = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    started = time.perf_counter()
+    error_kind: Optional[str] = None
+    exit_code = 0
+    matches: List[Tuple[Path, List[str]]] = []
+    try:
+        for scope in scopes:
+            matches.extend(query_documents(expression, workshop_dir / scope, topics_dir))
+    except QuerySyntaxError as error:
+        print(f"knowledge-query: 查询语法错误：{error}", file=sys.stderr)
+        error_kind, exit_code = "query_syntax", 2
+    except (MetadataError, OSError) as error:
+        print(f"knowledge-query: {error}", file=sys.stderr)
+        error_kind = "metadata" if isinstance(error, MetadataError) else "io"
+        exit_code = 1
+
+    record_query_usage(
+        workshop_dir, event_id, started_at_utc, parsed_arguments.scope, expression,
+        (time.perf_counter() - started) * 1000, error_kind, matches,
+    )
+    if exit_code:
+        return exit_code
+    try:
+        print_matches(matches)
+    except BrokenPipeError:
+        return 0
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

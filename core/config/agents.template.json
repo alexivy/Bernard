@@ -1,0 +1,7 @@
+{
+  "main": { "skills": [], "mcp": [] },
+  "router": { "skills": [], "mcp": [] },
+  "ihub": { "skills": [], "mcp": [] },
+  "branch": { "skills": [], "mcp": [] },
+  "a2a": { "skills": [], "mcp": [] }
+}

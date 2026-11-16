@@ -1,0 +1,16 @@
+import type {DatabaseSync} from 'node:sqlite';
+export type NativeJsonValue=null|string|number|boolean|NativeJsonValue[]|{[key:string]:NativeJsonValue};
+export type NativeExecutorOptions=Record<string,NativeJsonValue>;
+type Store={db:DatabaseSync;get?:(id:string)=>{revision:number}|undefined};
+type Job={id:string;revision:number};
+export function validateNativeExecutorOptions(executor:string,value:unknown):NativeExecutorOptions;
+export function validateNativeExecutorsConfig(value:unknown):Record<string,NativeExecutorOptions>;
+export function readNativeExecutorOptions(root:string,executor:string):NativeExecutorOptions;
+export function recordNativeAdmissionOptions(store:Store,operationId:string,executor:string,options:unknown):void;
+export function readNativeAdmissionOptions(store:Store,operationId:string):{executor:string;options:NativeExecutorOptions}|undefined;
+export function bindAdmissionNativeExecutorOptions(store:Store,operationId:string|undefined,job:Job):void;
+export function recordTaskNativeExecutorOptions(store:Store,job:Job,options:unknown):void;
+export function readTaskNativeExecutorOptions(store:Store,job:Job):NativeExecutorOptions;
+export function getBoundNativeExecutorOptions(store:Store,job:Job,executor:string):NativeExecutorOptions|undefined;
+export function getPriorBoundNativeOptionKeys(store:Store,job:Job,executor:string):string[];
+export function bindNativeExecutorOptions(store:Store,job:Job,executor:string,options:unknown):NativeExecutorOptions;

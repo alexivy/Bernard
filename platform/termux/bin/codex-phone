@@ -1,0 +1,8 @@
+#!/data/data/com.termux/files/usr/bin/bash
+: "${BERNARD_SOURCE_ROOT:?Set BERNARD_SOURCE_ROOT to the Bernard source checkout}"
+set -e
+unset LD_PRELOAD
+PREFIX=${PREFIX:-/data/data/com.termux/files/usr}
+export SHELL="$PREFIX/bin/bash"
+/system/bin/env "$PREFIX/bin/python" "$BERNARD_SOURCE_ROOT/connect/codex/plugins/bernard-codex/bin/sync-pi-mcp.py" --quiet
+exec /system/bin/env "$PREFIX/bin/codex" "$@"

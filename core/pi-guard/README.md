@@ -1,0 +1,9 @@
+# Bernard Pi Guard
+
+pi-guard.mjs通过Pi context事件为模型请求构造图片投影；transport-guard.mjs提供字节预检和有界元数据日志。原生会话和原图保持不变。
+
+图片编码按SHA去重；累计超过24MiB时可移出已被成功模型响应消费的旧工具图片，保留约16MiB及尚未分析的图片。需要旧视觉细节时重新读取原图。
+
+计划发送的完整请求使用48MiB预检。单次尚未分析的新输入本身过大时会明确停止，当前不保证自动拆分任意大工具返回。token预算与请求字节预算分开处理。
+
+通过Pi的context和before_provider_request钩子独立工作，不修改Toolkit源码。48MiB限制检查计划发送的完整请求；Toolkit内部WebSocket实际帧、HTTP回退和连接事件不再插入本地保护或日志。图像缩放补丁仍单独维护，升级Pi时需重新核对钩子。

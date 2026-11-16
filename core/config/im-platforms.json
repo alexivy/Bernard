@@ -1,0 +1,15 @@
+{
+  "feishu": {"label":"飞书", "qr":"feishu", "required":["app_id","app_secret"], "fields":["app_id","app_secret","domain","encrypt_key","port"], "defaults":{"share_session_in_channel":true,"thread_isolation":false,"reply_to_trigger":false}},
+  "lark": {"label":"Lark", "qr":"feishu", "required":["app_id","app_secret"], "fields":["app_id","app_secret","domain","encrypt_key","port"], "defaults":{"share_session_in_channel":true,"thread_isolation":false,"reply_to_trigger":false}},
+  "weixin": {"label":"微信", "qr":"weixin", "required":["token"], "fields":["token","base_url","cdn_base_url","route_tag","account_id","proxy"]},
+  "telegram": {"label":"Telegram", "required":["token"], "fields":["token","proxy"]},
+  "discord": {"label":"Discord", "required":["token"], "fields":["token","guild_id","proxy"], "defaults":{"share_session_in_channel":true,"thread_isolation":false}},
+  "slack": {"label":"Slack", "required":["bot_token","app_token"], "fields":["bot_token","app_token"], "defaults":{"share_session_in_channel":true,"session_per_thread":false}},
+  "dingtalk": {"label":"钉钉", "required":["client_id","client_secret"], "fields":["client_id","client_secret","robot_code"], "defaults":{"share_session_in_channel":true}},
+  "wecom": {"label":"企业微信", "required":["bot_id","bot_secret"], "fields":["mode","bot_id","bot_secret","corp_id","corp_secret","agent_id","callback_token","callback_aes_key","port"], "defaults":{"mode":"websocket"}},
+  "qq": {"label":"QQ / OneBot", "required":["ws_url"], "fields":["ws_url","token"], "defaults":{"share_session_in_channel":true}},
+  "qqbot": {"label":"QQ 官方机器人", "required":["app_id","app_secret"], "fields":["app_id","app_secret"], "defaults":{"share_session_in_channel":true}},
+  "line": {"label":"LINE", "required":["channel_secret","channel_token"], "fields":["channel_secret","channel_token","port","callback_path"]},
+  "weibo": {"label":"微博", "required":["app_id","app_secret"], "fields":["app_id","app_secret","token_endpoint","ws_endpoint"], "defaults":{"name":"weibo"}},
+  "max": {"label":"MAX", "required":["token"], "fields":["token","api_base","webhook_url","webhook_listen","webhook_secret"]}
+}

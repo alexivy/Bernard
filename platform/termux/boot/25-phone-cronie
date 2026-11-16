@@ -1,0 +1,6 @@
+#!/data/data/com.termux/files/usr/bin/sh
+PREFIX=${PREFIX:-/data/data/com.termux/files/usr}
+export PREFIX="${PREFIX:-/data/data/com.termux/files/usr}"
+export PATH="$PREFIX/bin:/system/bin:/system/xbin"
+. "$PREFIX"/etc/profile.d/start-services.sh
+"$PREFIX"/bin/sv up "$PREFIX"/var/service/crond

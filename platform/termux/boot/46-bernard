@@ -1,0 +1,7 @@
+#!/data/data/com.termux/files/usr/bin/sh
+: "${BERNARD_SOURCE_ROOT:?Set BERNARD_SOURCE_ROOT to the Bernard source checkout}"
+PREFIX=${PREFIX:-/data/data/com.termux/files/usr}
+export PREFIX="${PREFIX:-/data/data/com.termux/files/usr}"
+export PATH="$PREFIX/bin:/system/bin:/system/xbin"
+unset LD_PRELOAD
+python "$BERNARD_SOURCE_ROOT/platform/termux/services/broker.py" start

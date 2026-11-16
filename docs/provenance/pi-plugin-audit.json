@@ -1,0 +1,47 @@
+{
+  "compared_at": "2026-10-27",
+  "source": "npm published tarballs fetched with npm pack --ignore-scripts",
+  "scope": "Published file contents compared to the imported local snapshots; no plugin installation or runtime acceptance",
+  "packages": [
+    {
+      "name": "@bacnh85/pi-a2a",
+      "version": "0.8.0",
+      "archive_sha256": "93bf52f88cf94892e1c327e59627798437e2c5b4fc0df2372a273c2d1bba56a7",
+      "integrity": "sha512-iuwceEWNqDViYKm7v5ljP0QIODj5+t+xlYG5r4MRdqtsovK8fMGOAEQodz1l8SuNFwQR6bA8srDAe8jO2fEFbA==",
+      "identical_count": 20,
+      "line_endings_only": [
+        "README.md"
+      ],
+      "modified": [],
+      "local_only": [],
+      "upstream_only": []
+    },
+    {
+      "name": "@tintinweb/pi-subagents",
+      "version": "0.22.0",
+      "archive_sha256": "149192c14f88a529ae92d118ce6f464006b4ecf13c74f0b3cbfeb3ded758765d",
+      "integrity": "sha512-vkpH930uAi/Y8KOyc4+D7bSNgrL8xX4TAdMF6AWTqFjs2BTxuSobZ4ViA5jcL87FmyKb7O1X+r6ZPiEVTk3GQg==",
+      "identical_count": 193,
+      "line_endings_only": [],
+      "modified": [],
+      "local_only": [],
+      "upstream_only": []
+    },
+    {
+      "name": "pi-openai-toolkit",
+      "version": "0.24.0",
+      "archive_sha256": "2ccb5bbc74644f32a98ac0ae631866bbebf6628f96a0723edfc51304213a20e6",
+      "integrity": "sha512-+OXTieGbZPuDa3yPuPMkdhY0kjXzrdH+kFiSDdsw5sEI1HV2M/lhwy33m2nU1LOgNYTnv5D0sa76woum7QrsmQ==",
+      "identical_count": 55,
+      "line_endings_only": [],
+      "modified": [
+        "docs/internals.md",
+        "src/responses-websocket/transport.ts"
+      ],
+      "local_only": [
+        "src/responses-websocket/transport.upstream.ts"
+      ],
+      "upstream_only": []
+    }
+  ]
+}

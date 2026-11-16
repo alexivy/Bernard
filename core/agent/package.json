@@ -1,0 +1,47 @@
+{
+  "name": "bernard-agent",
+  "version": "0.7.3",
+  "description": "Bernard (Phantom): a single-entry long-term private secretary combining autonomous memory and conversation management",
+  "type": "module",
+  "private": true,
+  "bin": {
+    "pi-connect-adapter": "./bin/pi-connect-adapter.mjs",
+    "bernard": "./bin/bernard.mjs",
+    "bernard-mem-pi": "./bin/bernard-mem-pi.mjs",
+    "tada-pi": "./bin/tada.mjs"
+  },
+  "pi": {
+    "extensions": [
+      "./runtime/extension.ts"
+    ]
+  },
+  "files": [
+    "src",
+    "bin",
+    "docs",
+    "README.md",
+    "VALIDATION.md",
+    ".env.example",
+    "runtime",
+    "prompts"
+  ],
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "scripts": {
+    "start": "node bin/bernard.mjs",
+    "memory-pi": "node bin/bernard-mem-pi.mjs",
+    "test": "node --experimental-strip-types --test tests/*.test.ts",
+    "check": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@bernard/mem": "file:../bernard-mem",
+    "@earendil-works/pi-coding-agent": "1.5.2",
+    "@earendil-works/pi-ai": "1.5.2",
+    "typebox": "1.3.27"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.9.0"
+  }
+}
