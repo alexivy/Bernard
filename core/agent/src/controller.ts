@@ -13,7 +13,7 @@ export interface Worker {
   dispose(): void | Promise<void>;
 }
 export type WorkerFactory = (job: Job) => Promise<Worker>;
-type Running = { revision: number; cwd: string; runId:string; abort:AbortController; promise?: Promise<void>; worker?: Worker; abortRequested: boolean };
+type Running = { revision: number; cwd: string; runId:string; abort:AbortController; promise?: Promise<void>; worker?: Worker; abortRequested: boolean; executing?: boolean };
 
 export class Controller {
   protected active = new Map<string, Running>();
@@ -23,6 +23,13 @@ export class Controller {
   serializeCwd = true;
   get occupiedSlots():number {
     return new Set([...this.active.keys(),...this.store.occupiedIds()]).size;
+  }
+  /** Business runs only: claimed slots, result handoff and worker disposal are not execution. */
+  *executingTasks(): IterableIterator<{id:string;revision:number}> {
+    if (this.stopping) return;
+    for (const [id, entry] of this.active) {
+      if (entry.executing && !entry.abortRequested) yield { id, revision: entry.revision };
+    }
   }
   admissionStatus(receipt:string):{pending:number;failed:number;errors:{id:string;error:string}[];tasks:Job[]}{
     const row=this.store.db.prepare('SELECT response FROM receipts WHERE id=?').get(receipt);
@@ -98,8 +105,10 @@ export class Controller {
       if (entry.abortRequested || this.stopping || this.store.get(job.id)?.revision !== job.revision) return;
       const events = this.store.requirements(job.id, worker.appliedRevision);
       const pending = worker.run(events, job.revision);
+      entry.executing = true;
       this.store.applied(job.id, job.revision);
       const result = await pending;
+      entry.executing = false;
       const current = this.store.get(job.id);
       if (this.stopping || current?.revision !== job.revision || current.status !== "running") return;
       const directory = join(this.store.filename, "..", "results");
@@ -118,6 +127,7 @@ export class Controller {
         } else this.store.finish(job.id, job.revision, null, null, error instanceof Error ? error.message : String(error));
       }
     } finally {
+      entry.executing = false;
       try { await entry.worker?.dispose(); }
       finally {
         this.active.delete(job.id);

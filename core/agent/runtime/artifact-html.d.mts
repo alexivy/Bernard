@@ -1,0 +1,14 @@
+import type {PublishedArtifact} from './artifact-reader.mjs';
+export type HtmlInputFile={path:string;content?:string;base64?:string};
+export type HtmlManifest={entry:string;files:{path:string;type:string;size:number}[]};
+export type HtmlPackage={entry:string;files:(HtmlManifest['files'][number]&{base64:string})[]};
+export const HTML_LIMITS:Readonly<{files:number;bytes:number;path:number}>;
+export const HTML_BASE64_LIMIT:number;
+export function htmlPath(value:unknown):string;
+export function htmlUrlPath(path:string):string;
+export function freezeHtml(input:{entry?:string;files?:HtmlInputFile[];content?:string}):HtmlPackage;
+export function htmlBytes(file:{base64:string}):Buffer;
+export function htmlManifest(pkg:HtmlPackage):HtmlManifest;
+export function reviewHtml(pkg:HtmlPackage,path?:string):HtmlManifest&{path:string;content?:string;base64?:string};
+export function htmlContentType(file:{type:string}):string;
+export function artifactDownload(artifact:PublishedArtifact):{name:string;type:string;bytes:Buffer};

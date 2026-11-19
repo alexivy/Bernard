@@ -68,10 +68,10 @@ for(const outcome of ['speak','silent','approve-failure','cancel'])test('actual 
    await until(()=>events().some(e=>e.input_version===2&&e.text==='fresh public prefix'));
    assert.equal(requests[3].tools?.length??0,0);
    if(outcome==='approve-failure')db.exec("CREATE TRIGGER synthetic_approval_failure BEFORE UPDATE OF approved ON main_turns WHEN NEW.approved>0 BEGIN SELECT RAISE(ABORT,'synthetic approval failed'); END");
-   if(outcome==='cancel')await a.command('cancel');
+   if(outcome==='cancel')await a.command('cancel',{request_id:id,execution_id:id,runtime_epoch:snapshot.runtime_epoch});
    second.resolve();
   }
-  await until(()=>['delivered','suppressed','failed'].includes(db.prepare('SELECT status FROM main_turns WHERE id=?').get(id).status));
+  await until(()=>['delivered','suppressed','failed','cancelled'].includes(db.prepare('SELECT status FROM main_turns WHERE id=?').get(id).status));
   const row=db.prepare('SELECT * FROM main_turns WHERE id=?').get(id),run=db.prepare('SELECT * FROM main_input_executions WHERE execution_id=?').get(id);
   assert.equal(run.version,2);assert.equal(requests[2].tools.some(t=>t.function?.name==='bernard_main_reply_mode'),true);
   assert(JSON.stringify(requests[2].messages).includes('SYNTHETIC APPEND'));
@@ -82,7 +82,7 @@ for(const outcome of ['speak','silent','approve-failure','cancel'])test('actual 
    const decision=JSON.parse(row.payload).decision;assert.equal(decision.send,outcome==='speak');assert.equal(row.result,outcome==='speak'?'fresh public prefix final':'NO_REPLY');
    await until(()=>b.frames.some(f=>f.data?.event==='reply.commit'&&f.data.input_version===2));
    if(outcome==='silent')assert.equal(requests.length,3);
-  }else {assert.equal(row.approved,0);assert(!events().some(e=>e.event==='reply.commit'));await until(()=>events().some(e=>e.event==='reply.invalidate'&&e.state==='failed'));}
+  }else {assert.equal(row.approved,0);assert.equal(row.status,outcome==='cancel'?'cancelled':'failed');assert(!events().some(e=>e.event==='reply.commit'));await until(()=>events().some(e=>e.event==='reply.invalidate'&&e.state===(outcome==='cancel'?'cancelled':'failed')));}
  }catch(error){throw new Error('synthetic requests='+requests.length+'; states='+JSON.stringify(db?.prepare('SELECT status,error FROM main_turns').all())+'; local diagnostic='+log,{cause:error});}
  finally{first.resolve();second.resolve();clients.forEach(s=>s.destroy());await stop(child);db?.close();model.closeAllConnections();await new Promise(r=>model.close(r));}
 });

@@ -889,7 +889,7 @@ def environment(root, values, source=SOURCE, branch=None):
     if mcp_file.is_file():
         shared_mcp_names = set(re.findall(r'\$\{([A-Za-z_][A-Za-z0-9_]*)\}', mcp_file.read_text(encoding='utf-8')))
         env.update({name: values[name] for name in shared_mcp_names if name in values})
-    for flag, default in (('BERNARD_WEBCHAT_ACTIVITY', '1'), ('BERNARD_WEBCHAT_REPLY_PREVIEW', '0')):
+    for flag, default in (('BERNARD_WEBCHAT_ACTIVITY', '1'), ('BERNARD_WEBCHAT_REPLY_PREVIEW', '1')):
         value = values.get(flag, default).strip()
         if value not in ('0', '1'):
             raise ValueError(flag + ' 必须为 0 或 1')
@@ -1454,7 +1454,7 @@ def json_health(path):
         return json.loads(sock.makefile('rb').readline(200000)).get('ok') is True
 
 
-def supervise(root, values, env, config, *, with_ui=False):
+def supervise(root, values, env, config, *, with_ui=False, local_html_preview=False):
     state = root / '.bernard'
     if with_ui:
         missing = [token for token, _, _ in UI_SERVICES.values() if not values.get(token)]
@@ -1536,8 +1536,10 @@ def supervise(root, values, env, config, *, with_ui=False):
             # Pass no UI credentials through the broker/model environment.
             ui_env = {key: env[key] for key in ('PATH', 'LANG', 'LC_ALL', 'TERMUX_VERSION', 'PREFIX') if key in env}
             for name in UI_SERVICES:
-                spawn(name, [node, str(SOURCE / f'connect/{name}/bin/{name}.mjs'), '--root', str(root)],
-                      ui_env, show_address=True)
+                command = [node, str(SOURCE / f'connect/{name}/bin/{name}.mjs'), '--root', str(root)]
+                if name == 'webchat' and local_html_preview:
+                    command.append('--local-html-preview')
+                spawn(name, command, ui_env, show_address=True)
         save_json(state / 'launcher.json', {'pid': os.getpid(), 'run_root': str(root), 'children': {n: p.pid for n, p in children}})
         print(f"Bernard 已启动：http://{values.get('BERNARD_WEB_HOST', '127.0.0.1')}:{positive(values, 'BERNARD_WEB_PORT', 9820)}", flush=True)
         print('Web 使用 config/.env 中的 BERNARD_WEB_TOKEN 登录；main 在首次消息时启动原生 Pi 会话。', flush=True)
@@ -1600,8 +1602,12 @@ def main():
     modes.add_argument('--native', choices=('codex', 'claude'), help='run an original CLI with this instance native configuration; pass CLI arguments after --')
     modes.add_argument('--install', action='store_true', help='install dependencies and build ready-to-run Connect/Web beside source; no runtime configuration required')
     modes.add_argument('--install-deps', action='store_true', help='install npm, Go and Web dependencies beside source; no runtime configuration required')
+    parser.add_argument('--local-html-preview', action='store_true',
+                        help='仅与 --with-ui 一起使用：为本次启动的本机 Webchat 开启自包含单页 HTML 预览（默认关闭）')
     parser.add_argument('native_args', nargs=argparse.REMAINDER)
     args = parser.parse_args()
+    if args.local_html_preview and not args.with_ui:
+        parser.error('--local-html-preview 需要 --with-ui；请执行 start.sh --with-ui --local-html-preview')
     if args.clean_only and (args.clean or args.init or args.check or args.prepare or args.install_deps or args.setup_im or args.native or args.with_ui):
         parser.error('--clean-only 不能与其他操作同时使用')
     if args.native_args and not args.native:
@@ -1653,7 +1659,7 @@ def main():
         if args.prepare:
             print('模块配置已生成：' + str(config.parent))
         else:
-            supervise(root, values, env, config, with_ui=args.with_ui)
+            supervise(root, values, env, config, with_ui=args.with_ui, local_html_preview=args.local_html_preview)
 
 
 if __name__ == '__main__':

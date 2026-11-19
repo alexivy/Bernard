@@ -1,5 +1,7 @@
 #!/usr/bin/env node
-import {access} from 'node:fs/promises';
+import {access,readFile} from 'node:fs/promises';
+import {isAbsolute} from 'node:path';
+import {createHtmlPreview} from '../lib/html-preview.mjs';
 import {createCatalog} from '../lib/catalog.mjs';
 import {createConfigLoader} from '../lib/config.mjs';
 import {createBrokerClient} from '../lib/broker-client.mjs';
@@ -10,7 +12,7 @@ import {loadInstanceAccess} from '../../lib/instance-token.mjs';
 const help=`Bernard Webchat 0.1.0 — 独立聊天界面
 
 用法：
-  npm run webchat -- --root /absolute/run-directory [--port 端口]
+  npm run webchat -- --root /absolute/run-directory [--port 端口] [--local-html-preview]
   npm run webchat -- --demo [--port 9840]
 
 明确指定已有实例运行根；仅监听 127.0.0.1。
@@ -18,19 +20,27 @@ const help=`Bernard Webchat 0.1.0 — 独立聊天界面
 终端仅显示访问地址；Ctrl+C 仅停止 Webchat。
 --demo 使用合成消息，不读取实例或调用模型。
 页面由根 install.sh 构建，运行实例须已由更新后的 start.sh 准备并启动。
+HTML 交互预览默认关闭。--local-html-preview 在阅读区运行自包含的单页 HTML，不需要域名、证书或额外 Cookie。
+独立 HTTPS 预览仍可用 --preview-domain、--preview-port、--preview-cert、--preview-key 配置；详见 Webchat README。
 `;
-let webchat;
+const previewFlags=new Set(['--preview-domain','--preview-port','--preview-cert','--preview-key']);
+let webchat,preview;
 try{
-  const args=process.argv.slice(2);let root,port,demo=false;
+  const args=process.argv.slice(2),previewArgs=new Map();let root,port,demo=false,localHtmlPreview=false;
   for(let index=0;index<args.length;index++){
     const arg=args[index];
     if(arg==='--help'||arg==='-h'){process.stdout.write(help);process.exit(0);}
     if(arg==='--demo'){demo=true;continue;}
+    if(arg==='--local-html-preview'){localHtmlPreview=true;continue;}
     if(arg==='--root'&&args[index+1]){root=args[++index];continue;}
     if(arg==='--port'&&/^\d{1,5}$/.test(args[index+1]||'')){port=Number(args[++index]);continue;}
+    if(previewFlags.has(arg)&&args[index+1]&&!args[index+1].startsWith('--')&&!previewArgs.has(arg)){
+      previewArgs.set(arg,args[++index]);continue;
+    }
     throw Error('参数无效；使用 --help 查看用法。');
   }
   if((!root&&!demo)||(root&&demo))throw Error('请指定 --root 或 --demo，两者只选一个。');
+  if(demo&&localHtmlPreview)throw Error('--local-html-preview 仅适用于已有实例。');
   if(port!==undefined&&(port<0||port>65535))throw Error('端口须为 0 到 65535。');
   try{await access(new URL('../../../.build/webchat/index.html',import.meta.url));}catch{throw Error('缺少 Webchat 构建产物，请执行源码根 install.sh。');}
   let sources;
@@ -40,7 +50,20 @@ try{
     try{sources={catalog,sender:createBrokerClient({loadConfig:config.load}),instanceId:config.instanceId,token};}
     catch(error){catalog.close();throw error;}
   }
-  webchat=createWebchatServer(sources);
+  if(previewArgs.size){
+    try{
+      const domain=previewArgs.get('--preview-domain'),portText=previewArgs.get('--preview-port')||'',
+        certPath=previewArgs.get('--preview-cert')||'',keyPath=previewArgs.get('--preview-key')||'';
+      if(demo||previewArgs.size!==previewFlags.size||!/^\d{1,5}$/.test(portText)||!Number(portText)||!isAbsolute(certPath)||!isAbsolute(keyPath))throw Error();
+      const [cert,key]=await Promise.all([readFile(certPath),readFile(keyPath)]);
+      preview=createHtmlPreview({catalog:sources.catalog,domain,cert,key,port:Number(portText)});
+      await preview.start();
+    }catch{
+      await preview?.close().catch(()=>{});preview=undefined;
+      process.stderr.write('Webchat: 独立 HTTPS 预览未启动。请检查专用站点、证书和端口配置。\n');
+    }
+  }
+  webchat=createWebchatServer({...sources,preview,localHtmlPreview});
   await new Promise((resolve,reject)=>{webchat.server.once('error',reject);webchat.server.listen(port,'127.0.0.1',resolve);});
   const url=`http://127.0.0.1:${webchat.server.address().port}/${demo?'#token='+encodeURIComponent(webchat.token):''}`;
   process.stdout.write(`Bernard Webchat 0.1.0 · ${demo?'合成预览':'唯一 main 聊天'}\nLocal: ${url}\n${demo?'':'访问码：运行根 config/.env 的 BERNARD_WEBCHAT_TOKEN（不在终端输出）。\n'}`);

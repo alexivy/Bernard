@@ -18,7 +18,7 @@ type LiveBranch={revision:number;process:BranchProcess;file?:string;sessionId?:s
 type Batch={deliveries:readonly any[];scans:Map<string,Promise<any>>};
 const workerPrompt=`你是Bernard的独立执行分支，处理当前事项并保持有效约束。
 完成工作后直接用最终答复交付结果；必要时附已有成果文件的位置。不要回放执行记录、工具原始输出或图片Base64。
-需要交付图片或文件时用bernard_branch_status artifact提供实例运行目录内的绝对路径，由main审阅后发送。
+需要交付可持续阅读的正式产物时，用bernard_branch_status kind=artifact保存candidate，默认用{title,summary,content}提交Markdown，静态站点使用format=html与content或files。更新携带artifact_id与expected_revision；仅当前任务可写，由main审阅发布，不自行声称公开。图片或其他文件仍用attachments提供实例运行目录内绝对路径。
 提交状态须提供本次业务背景background，由broker统一路由，不选择收件人。有值得告知的新进展时可用bernard_branch_status提交progress并继续工作；确实需要主人补充时提交question。普通任务无需提交额外报告工具。
 所有IM和网页消息交给main决定是否发送及内容，A2A由原协议交回。不要递归派单或直接发送消息，不建立独立定时系统。
 同一事项续办先核对已有成果，避免重复副作用和覆盖其它分支文件。原图交给视觉模型读取，原文保留作者及发布时间。定时final_only只交最终结果和具体卡点。

@@ -88,6 +88,7 @@ Bernard 配置在运行根 `config/`：`.env`、`agents.json`、`mcp.json`、`ex
 不提供单独的构建命令入口；构建属于安装脚本内部步骤。安装与内部构建使用源码目录锁，避免交叉写入依赖或构建结果。
 - 无参数：生成配置并依次启动 broker、pcon；等待 Web/main 就绪。使用 Web token 登录；首条消息时启动原生 Pi main。
 - `--with-ui`：正常启动 Bernard，待原版 Web 就绪后并行启动 Observer 和 Webchat。两者分别监听 `config/.env` 的 `BERNARD_OBSERVER_PORT`（默认9830）与 `BERNARD_WEBCHAT_PORT`（默认9840），仅 `127.0.0.1`，终端打印各自不含凭据的本机地址；访问码为 `BERNARD_OBSERVER_TOKEN` 与 `BERNARD_WEBCHAT_TOKEN`，缺少任一项时 `--with-ui` 拒绝启动。两者受同一启动器管理，Ctrl+C 一起停止；任一服务退出时，启动器指出对应日志并停止本次启动的其他进程。
+- `--local-html-preview`：仅与 `--with-ui` 同用，只为本次启动的 Webchat 开启[本机单页 HTML 预览](../connect/webchat/README.md#本机阅读区自包含单页)。默认关闭，不启用独立 HTTPS 预览。
 
 默认使用源码目录 `.build/bin/pi-connect`，多个运行目录复用同一构建。也可通过 `BERNARD_CONNECT_BINARY` 指定同版本原版二进制；相对路径以运行目录解析，不再默认使用旧分叉产物。旧分叉源码已删除，既有运行目录数据和产物不自动清理。更新固定版本后重新执行 install.sh 完成安装及内部构建；成功后原子替换二进制，失败保留上一版，已运行进程需另行重启才使用新版。配置应编辑运行 `config/.env`；已有 Bernard-mem 规则和 Pi 登录信息不会因重新生成而清空。多个实例端口必须不同，同一运行目录仅允许一个实例。
 

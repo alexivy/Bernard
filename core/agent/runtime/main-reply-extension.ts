@@ -29,6 +29,13 @@ export function installMainReply(pi:ExtensionAPI,publish:(binding:ExecutionBindi
    originalTools=pi.getActiveTools();pi.setActiveTools([]);
    return {content:[{type:'text',text:params.mode==='speak'?'Write only the public user-facing answer now. Tools are disabled.':'Reply suppressed.'}],details:{},...(params.mode==='silent'?{terminate:true}:{})};
   }}));
+ pi.registerTool(defineTool({name:'bernard_main_progress',label:'公开进度',defaultActive:false,
+  description:'Publish a short user-facing progress update before the public reply writer. Only explicit public text is sent; never include internal reasoning, prompts, tool arguments, raw results, credentials or private context. This is progress, not the final answer.',
+  parameters:Type.Object({text:Type.String({minLength:1,maxLength:240})}),
+  async execute(_id,params){
+   if(!eligible()||phase!=='closed'||!params.text.trim())throw Error('main_progress_unavailable');
+   await send('progress',{text:params.text});return {content:[{type:'text',text:'Public progress published.'}],details:{}};
+  }}));
  pi.on('tool_call',async(event,ctx)=>{
   if(!eligible())return;
   if(phase!=='closed'){await invalidate();return {block:true,terminate:true,reason:'Tools are disabled in the public reply stage.'};}
@@ -90,9 +97,9 @@ export function installMainReply(pi:ExtensionAPI,publish:(binding:ExecutionBindi
   if(version!==control.reply_preview!.input_version||binding.runtime_epoch!==control.execution.runtime_epoch){
    if(originalTools.length)pi.setActiveTools(originalTools);
    generation++;phase='closed';blocks.clear();pending='';lastFlush=0;writerEntry='';originalTools=[];
-   pi.setActiveTools([...new Set([...pi.getActiveTools(),'bernard_main_reply_mode'])]);
+   pi.setActiveTools([...new Set([...pi.getActiveTools(),'bernard_main_reply_mode','bernard_main_progress'])]);
   }
   control={...control,execution:{...binding},reply_preview:{...control.reply_preview!,input_version:version}};
  },reset(next:TrustedTurn|undefined){generation++;control=next;phase='closed';blocks.clear();pending='';lastFlush=0;writerEntry='';originalTools=[];
-  if(eligible())pi.setActiveTools([...pi.getActiveTools(),'bernard_main_reply_mode']);}};
+  if(eligible())pi.setActiveTools([...pi.getActiveTools(),'bernard_main_reply_mode','bernard_main_progress']);}};
 }

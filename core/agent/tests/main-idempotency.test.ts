@@ -70,13 +70,13 @@ test('a repeated sender UUID executes only the first body and never repeats a na
     assert.equal(accepted.ok,true);assert.equal(accepted.data.request_id,id);assert.equal(accepted.data.duplicate,undefined);
     await until(()=>f.runner.calls.length===1);
     const repeated=await peer.submit({request_id:id,text:'a different second body',images:[{data:'synthetic different image'}]});
-    assert.equal(repeated.ok,true);assert.equal(repeated.data.duplicate,true);assert.equal(repeated.data.request_id,id);
+    assert.equal(repeated.ok,false);assert.equal(repeated.error,'main_request_payload_changed');
     assert.deepEqual(f.nativeInputs,['原生回复 synthetic first answer']);assert.equal(f.runner.calls.length,1);
     const row=f.db.prepare('SELECT payload FROM main_turns WHERE id=?').get(id)!;
     const payload=JSON.parse(String(row.payload));assert.equal(payload.message,'原生回复 synthetic first answer');assert.deepEqual(payload.images,[]);
     assert.equal(f.db.prepare('SELECT count(*) n FROM main_turns').get()!.n,1);
     f.runner.release();await until(()=>f.db.prepare('SELECT status FROM main_turns WHERE id=?').get(id)?.status==='delivered');
-    const completedRetry=await peer.submit({request_id:id,text:'third body after completion'});
+    const completedRetry=await peer.submit({request_id:id,text:'原生回复 synthetic first answer'});
     assert.equal(completedRetry.data.duplicate,true);assert.equal(completedRetry.data.status,'delivered');assert.equal(f.runner.calls.length,1);assert.equal(f.nativeInputs.length,1);
   }finally{await f.close();}
 });
@@ -88,7 +88,7 @@ test('UUID reuse is limited to the authenticated origin while configured Web ali
     await web.submit({request_id:id,text:'first Web input'});
     const denied=await im.submit({request_id:id,text:'cross-origin body'});
     assert.equal(denied.ok,false);assert.equal(denied.error,'main_request_id_unavailable');
-    const duplicate=await alias.submit({request_id:id,text:'same-origin alias body'});
+    const duplicate=await alias.submit({request_id:id,text:'first Web input'});
     assert.equal(duplicate.ok,true);assert.equal(duplicate.data.duplicate,true);assert.equal(duplicate.data.request_id,id);
     assert.equal(f.db.prepare('SELECT route FROM main_turns WHERE id=?').get(id)!.route,'bridge:web:synthetic');
     assert.deepEqual(f.nativeInputs,['first Web input']);

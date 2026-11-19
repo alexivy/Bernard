@@ -11,7 +11,7 @@ export type NativeInteractionRequest={executor:string;sessionRef:string;kind:'ap
  /** Adapter-verified lineage snapshot; never copied from native request payload. */
  messageContext?:MessageContext};
 type Origin={role:string;project:string;channel:string};
-type Pending={resolve:(response:NativeInteractionResponse)=>void;reject:(error:Error)=>void;cleanup:()=>void};
+type Pending={taskId:string;revision:number;resolve:(response:NativeInteractionResponse)=>void;reject:(error:Error)=>void;cleanup:()=>void};
 const hash=(value:string)=>createHash('sha256').update(value).digest('hex');
 const parse=(value:unknown)=>JSON.parse(String(value));
 const error=(reason:string)=>Object.assign(Error('native_interaction_'+reason),{code:'NATIVE_INTERACTION_CANCELLED'});
@@ -46,6 +46,10 @@ export class NativeInteractions {
   const pending=this.pending.get(id);if(!pending)return;
   this.pending.delete(id);pending.cleanup();pending.reject(error(reason));
  }
+ isWaiting(taskId:string,revision:number){
+  for(const [id,entry] of this.pending)if(entry.taskId===taskId&&entry.revision===revision&&this.isPending(id))return true;
+  return false;
+ }
  isPending(id:string){
   if(this.closed||!this.pending.has(id))return false;
   const row=this.store.db.prepare('SELECT * FROM native_interactions WHERE id=?').get(id);
@@ -77,7 +81,7 @@ export class NativeInteractions {
    request.nativeRequestId??null,request.kind,JSON.stringify(origin),JSON.stringify(request.choices),hash(code),filename,'pending',created,created);
   const promise=new Promise<NativeInteractionResponse>((resolve,reject)=>{
    const abort=()=>this.invalidate(id,'native_cancelled');
-   this.pending.set(id,{resolve,reject,cleanup:()=>request.signal.removeEventListener('abort',abort)});
+   this.pending.set(id,{taskId:job.id,revision:job.revision,resolve,reject,cleanup:()=>request.signal.removeEventListener('abort',abort)});
    request.signal.addEventListener('abort',abort,{once:true});
    if(request.signal.aborted)abort();
   });

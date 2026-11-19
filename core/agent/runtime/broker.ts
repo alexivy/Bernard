@@ -18,6 +18,7 @@ import { preparePlanAuthorization,verifiedIHubOrigin } from './authorization.ts'
 import { toolkitWebSocketPath } from '../../dependencies/toolkit-package.ts';
 import {roleModel} from './model-roles.ts';
 import {createMainService} from './main-service.ts';
+import {createBranchActivity} from './branch-activity.ts';
 import {ExecutionContexts} from './execution-context.ts';
 import {TeamRuntime} from './team-runtime.ts';
 import {eventKey,transaction} from './team-messages.ts';
@@ -135,6 +136,7 @@ const mainIngress=createMainService(store.db,state,(notice,approved)=>{
   (notice.kind!=='progress'||job.status==='running')&&(notice.kind!=='question'||job.status==='paused'||approved===true);
 },managerEnabled&&topology?{topology,resolve:(id,decision)=>router.resolveIHubManager(id,decision)}:undefined,activity);
 if(mainIngress){
+ mainIngress.setBranchActivity(createBranchActivity(store.db,()=>controller.executingTasks(),(id,revision)=>interactions.isWaiting(id,revision)));
  interactions.setNotifier(notice=>mainIngress.enqueue(notice),origin=>{
   const route=mainIngress.route(origin.channel);
   return origin.role==='front'&&mainIngress.accepts(origin.project,origin.channel)&&route&&route.channel!=='internal:main'?{...origin,channel:route.origin}:undefined;
@@ -204,6 +206,10 @@ async function api(data:any){
  if(['main_steer_context','main_steer_checkpoint'].includes(data.op)){
   if(!mainIngress||!data.execution)throw Error('main_execution_required');
   return mainIngress.steerRequest(data.execution,data.op,data);
+ }
+ if(data.op==='main_artifact'){
+  if(!mainIngress||!data.execution)throw Error('main_execution_required');
+  return mainIngress.artifactTool(data.execution,data.input,data.call_id);
  }
  if(data.op==='main_actions'){
   if(!mainIngress||!data.execution)throw Error('main_execution_required');

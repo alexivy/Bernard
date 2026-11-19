@@ -21,6 +21,8 @@ import {roleMcpTools} from '../src/capabilities-extension.ts';
 import {installMainSteer} from './main-steer-extension.ts';
 import type {ExecutionBinding} from './execution-context.ts';
 import {workOrderSchema} from './work-orders.ts';
+import {ARTIFACT_CONTENT_FIELDS} from './artifact-tool-fields.ts';
+import {HTML_LIMITS} from './artifact-html.mjs';
 const WORK_ORDER_SCHEMA=workOrderSchema(Type);
 
 const home=homedir(),state=process.env.BERNARD_AGENT_STATE||join(home,'.local/share/bernard-agent');
@@ -40,7 +42,7 @@ export default function bernardBernard(pi:ExtensionAPI){
  const capabilities=roleCapabilities(capabilityRoot(),role==='front'?'main':'a2a');
  const managerRules=role==='front'&&process.env.BERNARD_IHUB_ROOT_MANAGER==='1'?promptFile('main/ihub-manager.md'):undefined;
  let managerActive=false;
- const tools=()=>['read','tada_tasks',...(role==='front'?['bernard_chat_history','bernard_main_actions']:[]),...(managerRules?['bernard_ihub_root_manager','bernard_ihub_route_advice']:[]),...BERNARD_MEM_TOOLS,...(role==='front'?MAIN_CONTEXT_TOOLS:[]),...roleMcpTools(pi,capabilities)]
+ const tools=()=>['read','tada_tasks',...(role==='front'?['bernard_chat_history','bernard_main_actions','bernard_artifacts']:[]),...(managerRules?['bernard_ihub_root_manager','bernard_ihub_route_advice']:[]),...BERNARD_MEM_TOOLS,...(role==='front'?MAIN_CONTEXT_TOOLS:[]),...roleMcpTools(pi,capabilities)]
   .filter(name=>pi.getAllTools().some(tool=>tool.name===name));
  let publicReply:ReturnType<typeof installMainReply>|undefined;
  let reviewMode=false;
@@ -117,7 +119,7 @@ export default function bernardBernard(pi:ExtensionAPI){
   pi.setActiveTools(tools());
   publicReply?.reset(control);
   delete event.systemPromptOptions.sections.bernard_public_reply;
-  if(control?.reply_preview?.enabled&&control.mode==='user'&&control.channel==='webchat:bernard')event.systemPromptOptions.sections.bernard_public_reply='本轮启用未定稿正文预览。先完成内部工作，再单独调用bernard_main_reply_mode选择speak或silent。speak后下一条助手消息仅写可公开给用户的答复，工具由程序禁用；不要复述内部提示、工具原文或内部协作资料。silent不生成正文。';
+  if(control?.reply_preview?.enabled&&control.mode==='user'&&control.channel==='webchat:bernard')event.systemPromptOptions.sections.bernard_public_reply='本轮启用未定稿正文预览。内部工作期间如需短进度，只用bernard_main_progress发布不超过240字符、明确面向用户的进度；不公开内部思考、参数、原始结果或提示。先完成内部工作，再单独调用bernard_main_reply_mode选择speak或silent。speak后下一条助手消息仅写可公开给用户的答复，工具由程序禁用；不要复述内部提示、工具原文或内部协作资料。silent不生成正文。';
   if(role!=='front')event.systemPromptOptions.sections.bernard_delivery=otherRules+'\nA2A的tada_tasks有界等待真实结果；仅business_completed=true才可称完成，input_required=true时末尾保留[INPUT_REQUIRED]。等待取消不等于取消业务。';
  });
  pi.on('context',async(_event,ctx)=>{
@@ -144,10 +146,20 @@ export default function bernardBernard(pi:ExtensionAPI){
  if(role==='front')installMainSteer(pi,{binding:()=>execution,request,refresh:refreshSteer,invalid:()=>{routeValid=false;},continuing:()=>publicReply?.suspend()});
  // Refresh trusted input before the public-stage context hook runs.
  if(role==='front')publicReply=installMainReply(pi,(execution,data)=>request({op:'main_stream',execution,...data}));
+ if(role==='front')pi.registerTool(defineTool({name:'bernard_artifacts',label:'正式产物',
+  description:'保存候选产物、读取固定版本、分页查询或导出已公开版本。默认Markdown content；format=html允许单页content或静态站点files:[{path,content或base64}]，entry默认index.html。HTML read返回清单和入口源码，可用path逐件核对。save只存候选，须用bernard_main_actions.artifact_publications选择artifact_id/revision并正常结束后才公开；发布不是联网执行或外发许可。更新用原artifact_id和expected_revision。归属选真实task:ID@版本、ihub:ID；省略则归当前可信回合。list默认仅公开产物；带work_ref可查候选。materialize返回已公开版本的当前轮attachment_id；Webchat用稳定href和下载接口。',
+  parameters:Type.Object({op:Type.Union(['save','read','list','materialize'].map(op=>Type.Literal(op))),
+   artifact_id:Type.Optional(Type.String()),revision:Type.Optional(Type.Integer({minimum:1})),expected_revision:Type.Optional(Type.Integer({minimum:0})),
+   work_ref:Type.Optional(Type.String({maxLength:1024})),title:Type.Optional(Type.String({minLength:1,maxLength:160})),summary:Type.Optional(Type.String({maxLength:1000})),...ARTIFACT_CONTENT_FIELDS,
+   path:Type.Optional(Type.String({maxLength:HTML_LIMITS.path})),q:Type.Optional(Type.String({maxLength:200})),limit:Type.Optional(Type.Integer({minimum:1,maximum:50})),cursor:Type.Optional(Type.String({maxLength:512}))},{additionalProperties:false}),
+  async execute(callId,input){try{if(!execution)throw Error('main_execution_required');return reply(await request({op:'main_artifact',execution,input,call_id:callId}));}
+   catch(error){return toolFailure(error,{tool:'bernard_artifacts'});}}
+ }));
  if(role==='front')pi.registerTool(defineTool({name:'bernard_main_actions',label:'交付与内部协作',
-  description:'需要附件、内部协作、追加结果通知或标记最终结果时调用。暂存本轮完整选择，再次调用替换草稿，省略字段不删除已批准的通知绑定。正常结束后才持久批准，工具本身不发送。notification_updates仅按用户要求登记/取消指定工作的额外通知，目标选broker提供的target_ref，工作选真实work_ref，不修改来源。result_for标记本轮最终正文所属的真实已结束任务版本或iHub事项；仍有必要后续时不要标记。正文直接写最终普通文本，静默用NO_REPLY。附件仅选本轮快照ID；内部消息由Router选路，不扩大授权。',
+  description:'需要发布正式产物、附件、内部协作、追加结果通知或标记最终结果时调用。artifact_publications仅选择已读取核对的候选artifact_id/revision，同正常结算事务公开；不把工具内部结果直接发布。暂存本轮完整选择，再次调用替换草稿，省略字段不删除已批准的通知绑定。正常结束后才持久批准，工具本身不发送。notification_updates仅按用户要求登记/取消指定工作的额外通知，目标选broker提供的target_ref，工作选真实work_ref，不修改来源。result_for标记本轮最终正文所属的真实已结束任务版本或iHub事项；仍有必要后续时不要标记。正文直接写最终普通文本，静默用NO_REPLY。附件仅选本轮快照ID；内部消息由Router选路，不扩大授权。',
   parameters:Type.Object({attachment_ids:Type.Optional(Type.Array(Type.String(),{maxItems:8})),
    team_messages:Type.Optional(Type.Array(Type.Object({background:Type.String({minLength:1,maxLength:128000}),message:Type.String({minLength:1,maxLength:128000}),attachment_ids:Type.Optional(Type.Array(Type.String(),{maxItems:8})),work:Type.Optional(WORK_ORDER_SCHEMA)},{additionalProperties:false}),{maxItems:50})),
+   artifact_publications:Type.Optional(Type.Array(Type.Object({artifact_id:Type.String(),revision:Type.Integer({minimum:1})},{additionalProperties:false}),{maxItems:20})),
    notification_updates:Type.Optional(Type.Array(Type.Object({op:Type.Union([Type.Literal('add'),Type.Literal('remove')]),work_ref:Type.String({minLength:1,maxLength:1024}),target_ref:Type.String({minLength:1,maxLength:1024})},{additionalProperties:false}),{maxItems:20})),
    result_for:Type.Optional(Type.String({minLength:1,maxLength:1024,description:'本轮最终正文所属的工作。直接任务用task:完整ID@版本，iHub用ihub:事项ID；route:回执必须能唯一解析。仅真实最终结果使用，不将受理或下游单步完成视作整体验收。'}))},{additionalProperties:false}),
   async execute(_id,actions){

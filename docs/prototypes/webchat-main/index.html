@@ -1,0 +1,638 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bernard · 对话与产物交互原型</title>
+<style>
+:root { color-scheme: light; --canvas:#f2f5f6; --paper:#fff; --ink:#182c38; --muted:#5c6e78; --line:#dfe6e9; --accent:#28665f; --wash:#eaf2f0; --warn:#795515; --chat-width:43%; }
+* { box-sizing:border-box; }
+body { margin:0; background:var(--canvas); color:var(--ink); font:14px/1.65 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif; }
+button,input,textarea { font:inherit; }
+button { cursor:pointer; }
+button:disabled { cursor:not-allowed; opacity:.45; }
+button, input, textarea { -webkit-tap-highlight-color:transparent; }
+button:focus-visible,a:focus-visible,input:focus-visible,textarea:focus-visible,summary:focus-visible,[tabindex]:focus-visible { outline:2px solid var(--accent); outline-offset:3px; }
+button { color:inherit; }
+[hidden] { display:none!important; }
+svg.icon { width:18px; height:18px; fill:none; stroke:currentColor; stroke-width:1.65; stroke-linecap:round; stroke-linejoin:round; flex:none; vertical-align:middle; }
+.symbols { position:absolute; width:0; height:0; overflow:hidden; }
+.app { height:100dvh; min-height:660px; min-width:1020px; display:flex; flex-direction:column; }
+.topbar { height:70px; display:flex; align-items:center; justify-content:space-between; padding:0 28px; border-bottom:1px solid var(--line); background:var(--paper); flex:none; }
+.brand { display:flex; align-items:center; gap:12px; }
+.brand-mark { width:32px; height:34px; display:grid; place-items:center; background:var(--accent); color:white; font:italic 24px Georgia,serif; border-radius:7px 7px 12px 7px; }
+.brand strong { font-size:18px; font-weight:650; letter-spacing:-.5px; }
+.brand small { margin-left:14px; padding-left:14px; border-left:1px solid var(--line); color:var(--muted); font-size:12px; }
+.top-actions,.row { display:flex; align-items:center; gap:12px; }
+.status { display:flex; align-items:center; gap:7px; font-size:12px; color:var(--muted); }
+.status-dot { width:6px; height:6px; border-radius:50%; background:var(--accent); }
+.status.busy .status-dot { animation:pulse 1.4s infinite; }
+.prototype-label { color:var(--muted); background:var(--canvas); border:1px solid var(--line); border-radius:4px; padding:3px 8px; font-size:11px; }
+.btn { display:inline-flex; align-items:center; justify-content:center; gap:7px; border:1px solid var(--line); background:white; border-radius:6px; padding:6px 11px; font-size:12px; line-height:1.6; }
+.btn:hover:not(:disabled) { background:var(--canvas); border-color:#b5c5ca; }
+.btn.primary { background:var(--accent); color:white; border-color:var(--accent); }
+.btn.primary:hover { background:#1d514c; }
+.btn.quiet { border-color:transparent; background:transparent; color:var(--muted); }
+.btn.quiet:hover { color:var(--ink); background:#e9eff1; }
+.icon-btn { width:32px; height:32px; padding:0; }
+.workspace { display:grid; grid-template-columns:minmax(380px,var(--chat-width)) 6px minmax(480px,1fr); flex:1; min-height:0; }
+.chat { display:flex; flex-direction:column; min-height:0; min-width:0; background:#f8fafb; }
+.panel-heading { height:60px; flex:none; border-bottom:1px solid var(--line); display:flex; align-items:center; justify-content:space-between; padding:0 26px; background:rgba(255,255,255,.65); }
+.panel-heading h1,.panel-heading h2 { font-size:14px; margin:0; font-weight:600; }
+.panel-heading small { color:var(--muted); font-size:11px; }
+.messages { overflow:auto; flex:1; padding:25px 26px 18px; scroll-behavior:auto; }
+.thread-date { font-size:11px; color:var(--muted); text-align:center; margin-bottom:24px; }
+.message { margin-bottom:25px; }
+.message.user { display:flex; flex-direction:column; align-items:flex-end; padding-left:34px; }
+.user-body { white-space:pre-wrap; overflow-wrap:anywhere; background:#eaf0f3; border:1px solid #e2e9ec; padding:12px 16px; border-radius:12px 12px 3px 12px; font-size:13px; }
+.message-context { display:flex; align-items:center; gap:5px; font-size:10px; color:var(--muted); margin:7px 1px 0; }
+.message-context svg { width:12px; height:12px; }
+.assistant-label { display:flex; align-items:center; gap:8px; color:var(--muted); font-size:11px; margin-bottom:8px; }
+.assistant-label b { color:var(--accent); font-size:12px; font-weight:650; }
+.assistant-label .small-mark { width:20px; height:20px; color:var(--accent); font:italic 18px Georgia,serif; }
+.assistant-body { font-size:13px; line-height:1.85; white-space:pre-wrap; overflow-wrap:anywhere; }
+.artifact-link { width:100%; display:flex; text-align:left; align-items:center; gap:12px; padding:12px 13px; border:1px solid #cdded9; background:white; border-radius:7px; margin-top:12px; }
+.artifact-link:hover { border-color:var(--accent); background:#f9fcfb; }
+.file-mark { width:33px; height:38px; display:grid; place-items:center; background:var(--wash); color:var(--accent); border-radius:4px; flex:none; }
+.artifact-link strong { display:block; font-size:12px; font-weight:600; }
+.artifact-link small { display:block; color:var(--muted); font-size:10px; margin-top:2px; }
+.artifact-link .open-label { margin-left:auto; font-size:11px; color:var(--accent); white-space:nowrap; }
+.execution { margin:12px 0; border-left:2px solid #d0dfdb; padding-left:12px; font-size:11px; }
+.execution summary { cursor:pointer; color:var(--muted); user-select:none; }
+.execution[open] summary { margin-bottom:10px; }
+.tool-step { display:flex; align-items:flex-start; gap:8px; padding:5px 0; }
+.step-icon { width:14px; height:18px; flex:none; color:var(--accent); }
+.tool-step.running .step-icon { animation:pulse 1s infinite; }
+.tool-step.failed .step-icon,.error-text { color:#a64135; }
+.tool-name { font-size:11px; color:var(--ink); }
+.tool-detail { font-size:10px; color:var(--muted); }
+.step-time { margin-left:auto; color:var(--muted); font-size:10px; padding-top:2px; white-space:nowrap; }
+.execution .result-note { margin-top:6px; font-size:10px; color:var(--muted); }
+.stream-cursor::after { content:""; display:inline-block; width:2px; height:13px; margin-left:4px; background:var(--accent); vertical-align:-2px; animation:pulse .7s infinite; }
+.composer-zone { padding:10px 23px 17px; flex:none; background:#f8fafb; }
+.suggestions { display:flex; gap:7px; flex-wrap:wrap; margin:0 0 10px; }
+.suggestions button { border:1px solid var(--line); background:transparent; border-radius:20px; color:var(--muted); padding:4px 10px; font-size:10px; }
+.suggestions button:hover { color:var(--accent); border-color:#a9c7bf; }
+.composer { border:1px solid #cbd7dc; border-radius:10px; background:white; box-shadow:0 3px 12px #182c3805; padding:11px 13px 10px; }
+.reading-context { display:flex; align-items:center; gap:6px; color:var(--accent); font-size:10px; padding:0 0 8px; border-bottom:1px solid #edf1f2; overflow:hidden; }
+.reading-context span { text-overflow:ellipsis; white-space:nowrap; overflow:hidden; }
+.reading-context .icon { width:13px; height:13px; }
+.reading-context.no-doc { color:var(--muted); }
+textarea { display:block; width:100%; height:64px; max-height:150px; resize:vertical; border:0; outline:none; background:transparent; padding:12px 0 6px; color:var(--ink); font-size:13px; line-height:1.6; }
+textarea:focus-visible { outline:0; }
+textarea::placeholder { color:#7b8a93; }
+.composer:focus-within { border-color:var(--accent); box-shadow:0 0 0 2px #28665f0b; }
+.composer-bottom { display:flex; align-items:center; justify-content:space-between; gap:10px; }
+.composer-bottom small { font-size:10px; color:var(--muted); }
+.send { width:30px; height:30px; border:0; border-radius:6px; background:var(--accent); color:white; display:grid; place-items:center; }
+.stop { font-size:11px; }
+.composer-note { margin:7px 0 0; text-align:center; color:#72818a; font-size:10px; }
+.splitter { background:#e8edef; border-left:1px solid var(--line); border-right:1px solid var(--line); cursor:col-resize; display:flex; align-items:center; justify-content:center; }
+.splitter::after { content:""; width:2px; height:26px; border-radius:2px; background:#a5b8be; }
+.splitter:hover,.splitter:focus-visible { background:#cfdfda; }
+.reader { position:relative; min-width:0; min-height:0; display:flex; flex-direction:column; background:var(--paper); }
+.reader .panel-heading { padding:0 22px; gap:12px; background:white; }
+.breadcrumb { color:var(--muted); display:flex; align-items:center; gap:8px; font-size:11px; overflow:hidden; }
+.breadcrumb span { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.breadcrumb .icon { width:15px; }
+.reader-tools { display:flex; align-items:center; gap:4px; flex:none; }
+.reader-tools button { font-size:11px; }
+.update-banner { margin:14px 26px 0; padding:10px 13px; border:1px solid #d6c598; background:#fbf7ec; border-radius:6px; display:flex; align-items:center; gap:10px; color:var(--warn); font-size:11px; flex:none; }
+.update-banner strong { font-weight:600; }
+.update-banner small { display:block; color:#786649; font-size:10px; }
+.update-banner .btn { margin-left:auto; border-color:#d6c598; color:var(--warn); background:white; white-space:nowrap; }
+.doc-scroll { flex:1; overflow:auto; padding:35px 42px 70px; scroll-behavior:smooth; }
+.document { max-width:710px; margin:0 auto; }
+.doc-meta { display:flex; align-items:center; flex-wrap:wrap; gap:10px; color:var(--muted); font-size:10px; margin-bottom:17px; }
+.doc-meta .version { border:1px solid var(--line); border-radius:4px; padding:0 6px; color:var(--ink); }
+.doc-meta .sample { margin-left:auto; color:#7a8790; }
+.document h1 { font:600 29px/1.45 "Iowan Old Style","Songti SC","STSong",serif; letter-spacing:.3px; margin:0 0 14px; }
+.document h2 { font-size:17px; font-weight:600; margin:33px 0 12px; padding-top:8px; }
+.document h3 { font-size:14px; margin:24px 0 8px; }
+.document p,.document li { font-size:13px; line-height:1.95; color:#354b57; }
+.document p { margin:12px 0; }
+.document ul { padding-left:20px; }
+.document li { margin:5px 0; padding-left:3px; }
+.document strong { color:var(--ink); font-weight:600; }
+.document blockquote { margin:22px 0; padding:4px 18px; border-left:3px solid var(--accent); background:#f2f7f5; }
+.document blockquote p { color:var(--accent); }
+.document code { background:#f0f3f5; border-radius:3px; font:11px ui-monospace,monospace; padding:2px 5px; }
+.document hr { height:1px; border:0; background:var(--line); margin:26px 0; }
+.doc-footer { margin-top:38px; padding-top:15px; border-top:1px solid var(--line); font-size:10px; color:var(--muted); }
+.reader-footer { height:34px; border-top:1px solid var(--line); flex:none; display:flex; align-items:center; justify-content:space-between; padding:0 24px; color:var(--muted); font-size:10px; background:#fbfcfc; }
+.library { position:absolute; right:18px; top:54px; z-index:10; width:360px; max-height:calc(100% - 75px); overflow:auto; background:white; border:1px solid #ccd9dd; border-radius:9px; box-shadow:0 15px 50px #183d4425; padding:16px; }
+.library-head { display:flex; align-items:center; justify-content:space-between; margin-bottom:12px; }
+.library-head strong { font-size:13px; }
+.search-box { display:flex; align-items:center; gap:7px; border:1px solid var(--line); border-radius:5px; padding:6px 9px; }
+.search-box .icon { width:14px; color:var(--muted); }
+.search-box input { width:100%; border:0; outline:0; font-size:11px; background:transparent; }
+.library-group { margin-top:17px; }
+.library-group h3 { font-size:10px; color:var(--muted); font-weight:500; margin:0 0 7px 8px; }
+.library-item { display:flex; align-items:center; gap:9px; text-align:left; width:100%; padding:10px 9px; border:0; border-radius:5px; background:transparent; }
+.library-item:hover { background:#f1f5f6; }
+.library-item.selected { background:var(--wash); color:var(--accent); }
+.library-item strong { display:block; font-weight:500; font-size:12px; }
+.library-item small { display:block; color:var(--muted); font-size:10px; }
+.library-item .badge { margin-left:auto; font-size:10px; white-space:nowrap; color:var(--accent); }
+.library-empty { padding:20px 8px; font-size:12px; color:var(--muted); }
+.workspace.reader-closed { grid-template-columns:1fr; }
+.workspace.reader-closed .reader,.workspace.reader-closed .splitter { display:none; }
+.workspace.reader-closed .chat { width:100%; max-width:860px; margin:0 auto; border-left:1px solid var(--line); border-right:1px solid var(--line); }
+.demo-bar { height:48px; flex:none; display:flex; align-items:center; gap:7px; padding:0 20px; border-top:1px solid var(--line); background:#edf2f4; }
+.demo-label { font-size:10px; color:var(--muted); margin-right:8px; white-space:nowrap; }
+.demo-bar button { font-size:10px; padding:4px 9px; }
+.demo-bar .spacer { flex:1; }
+.demo-bar .notice { font-size:10px; color:var(--muted); }
+.toast { position:fixed; z-index:30; bottom:66px; left:50%; transform:translateX(-50%); background:var(--ink); color:white; padding:9px 17px; border-radius:6px; font-size:12px; box-shadow:0 5px 20px #182c3825; }
+dialog { width:660px; max-height:85vh; border:1px solid var(--line); border-radius:12px; padding:0; color:var(--ink); box-shadow:0 20px 80px #182c3838; }
+dialog::backdrop { background:#182c384a; }
+.dialog-head { display:flex; align-items:center; justify-content:space-between; padding:19px 24px; border-bottom:1px solid var(--line); }
+.dialog-head h2 { margin:0; font-size:16px; }
+.dialog-body { padding:20px 26px 25px; }
+.dialog-body p,.dialog-body li { font-size:12px; color:var(--muted); }
+.im-thread { border:1px solid var(--line); border-radius:8px; padding:20px; background:#f8fafb; max-height:320px; overflow:auto; }
+.im-thread .message { margin-bottom:17px; }
+.im-thread .message:last-child { margin-bottom:0; }
+.im-actions { display:flex; gap:8px; margin-top:15px; }
+.im-caption { margin-top:16px; font-size:10px; color:var(--muted); }
+@keyframes pulse { 50% { opacity:.3; } }
+@media (prefers-reduced-motion:reduce) { *,*::before,*::after { animation:none!important; scroll-behavior:auto!important; } }
+</style>
+</head>
+<body>
+<svg class="symbols" aria-hidden="true"><defs>
+<symbol id="i-doc" viewBox="0 0 24 24"><path d="M14 3H6a1 1 0 0 0-1 1v16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8Z"/><path d="M14 3v5h5M8 12h8M8 16h6"/></symbol>
+<symbol id="i-books" viewBox="0 0 24 24"><path d="M4 4h4v16H4zM11 4h4v16h-4zM18 5l3 14M2 21h20"/></symbol>
+<symbol id="i-down" viewBox="0 0 24 24"><path d="m7 10 5 5 5-5"/></symbol>
+<symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></symbol>
+<symbol id="i-send" viewBox="0 0 24 24"><path d="M12 19V5m-6 6 6-6 6 6"/></symbol>
+<symbol id="i-search" viewBox="0 0 24 24"><circle cx="10" cy="10" r="6"/><path d="m15 15 5 5"/></symbol>
+<symbol id="i-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="13" rx="2"/><path d="M16 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h3"/></symbol>
+<symbol id="i-download" viewBox="0 0 24 24"><path d="M12 3v12m-4-4 4 4 4-4M4 16v4h16v-4"/></symbol>
+<symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 7v5h-5M4 17v-5h5M19 10a7 7 0 0 0-12-5L4 8m16 8-3 3A7 7 0 0 1 5 14"/></symbol>
+<symbol id="i-eye" viewBox="0 0 24 24"><path d="M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/></symbol>
+<symbol id="i-chat" viewBox="0 0 24 24"><path d="M20 15a3 3 0 0 1-3 3H9l-5 3V6a3 3 0 0 1 3-3h10a3 3 0 0 1 3 3Z"/><path d="M8 8h8M8 12h5"/></symbol>
+</defs></svg>
+<div class="app">
+<header class="topbar">
+  <div class="brand"><div class="brand-mark" aria-hidden="true">B</div><strong>Bernard</strong><small>唯一 main</small></div>
+  <div class="top-actions"><div class="status" id="main-status" role="status"><span class="status-dot"></span><span id="status-text">等待你的消息</span></div><span class="prototype-label">交互原型 · 本地模拟</span><button class="btn" id="open-reader"><svg class="icon"><use href="#i-books"/></svg>产物 <span id="artifact-count">4</span></button><button class="btn quiet" id="help-button">使用说明</button></div>
+</header>
+<main class="workspace" id="workspace">
+  <section class="chat" aria-label="与 main 对话">
+    <div class="panel-heading"><h1>对话</h1><small>在同一个 main 里，继续推进不同事项</small></div>
+    <div class="messages" id="messages" role="log" aria-label="对话记录"><div class="thread-date">本轮讨论 · 示例内容</div></div>
+    <div class="composer-zone">
+      <div class="suggestions"><button id="suggest-edit">试试修改当前文档</button><button id="suggest-question">追问当前文档</button></div>
+      <form class="composer" id="composer">
+        <div class="reading-context" id="reading-context"><svg class="icon"><use href="#i-eye"/></svg><span id="context-text"></span></div>
+        <textarea id="message-input" aria-label="发给 main 的消息" placeholder="和 main 继续聊，也可以粘贴文档片段…"></textarea>
+        <div class="composer-bottom"><small>Enter 发送，Shift + Enter 换行</small><button type="button" class="btn stop" id="stop-button" hidden>停止演示</button><button type="submit" class="send" id="send-button" aria-label="发送消息"><svg class="icon"><use href="#i-send"/></svg></button></div>
+      </form>
+      <div class="composer-note">仅发送消息时附带阅读上下文，浏览本身不触发 main。</div>
+    </div>
+  </section>
+  <div class="splitter" id="splitter" role="separator" aria-label="调整对话与产物宽度" aria-orientation="vertical" aria-valuemin="30" aria-valuemax="55" aria-valuenow="43" tabindex="0"></div>
+  <section class="reader" id="reader" aria-label="产物阅读区">
+    <div class="panel-heading">
+      <div class="breadcrumb"><svg class="icon"><use href="#i-doc"/></svg><span id="matter-name"></span><span aria-hidden="true">/</span><span>产物</span></div>
+      <div class="reader-tools"><button class="btn" id="library-toggle" aria-expanded="false" aria-controls="library"><svg class="icon"><use href="#i-books"/></svg>全部产物<svg class="icon"><use href="#i-down"/></svg></button><button class="btn quiet icon-btn" id="copy-doc" title="复制当前版本 Markdown" aria-label="复制当前版本 Markdown"><svg class="icon"><use href="#i-copy"/></svg></button><button class="btn quiet icon-btn" id="download-doc" title="下载当前版本" aria-label="下载当前版本"><svg class="icon"><use href="#i-download"/></svg></button><button class="btn quiet icon-btn" id="close-reader" title="收起阅读区" aria-label="收起阅读区"><svg class="icon"><use href="#i-close"/></svg></button></div>
+    </div>
+    <div id="update-banner" class="update-banner" role="status" hidden><svg class="icon"><use href="#i-refresh"/></svg><div><strong id="update-title">这份文档有新版本</strong><small id="update-description"></small></div><button class="btn" id="refresh-doc">刷新</button></div>
+    <div class="doc-scroll" id="doc-scroll"><article class="document"><div class="doc-meta"><span class="version" id="doc-version">v1</span><span>Markdown</span><span id="doc-source"></span><span class="sample">演示文档</span></div><div id="doc-content"></div><div class="doc-footer">有意见时，复制相关内容到左侧，直接和 main 讨论。</div></article></div>
+    <div class="reader-footer"><span id="reading-status">正在阅读</span><span>打开文档不会启动新会话</span></div>
+    <section class="library" id="library" role="dialog" aria-label="按事项查找产物" hidden>
+      <div class="library-head"><strong>全部产物</strong><button class="btn quiet icon-btn" id="library-close" aria-label="关闭产物目录"><svg class="icon"><use href="#i-close"/></svg></button></div>
+      <label class="search-box"><svg class="icon"><use href="#i-search"/></svg><input type="search" id="artifact-search" placeholder="搜索事项或文档" aria-label="搜索事项或文档"></label>
+      <div id="library-items"></div>
+    </section>
+  </section>
+</main>
+<footer class="demo-bar" aria-label="原型演示控制">
+  <span class="demo-label">演示控制</span><button class="btn" id="demo-update">当前文档有更新</button><button class="btn" id="demo-arrival">其他事项产物到达</button><button class="btn" id="demo-failure">模拟工具失败</button><button class="btn" id="demo-im"><svg class="icon"><use href="#i-chat"/></svg>IM 交付示例</button><span class="spacer"></span><span class="notice">无模型连接，无真实外发</span><button class="btn quiet" id="reset-demo">重置演示</button>
+</footer>
+</div>
+<div class="toast" id="toast" role="status" hidden></div>
+<dialog id="help-dialog" aria-labelledby="help-title"><div class="dialog-head"><h2 id="help-title">先用产物讨论，再决定怎么做</h2><button class="btn quiet icon-btn" data-close="help-dialog" aria-label="关闭使用说明"><svg class="icon"><use href="#i-close"/></svg></button></div><div class="dialog-body"><p>这是独立的交互原型。页面里的文档、工具调用和流式文字都是本地模拟，不会操作 Bernard，也不会向 IM 发送任何内容。</p><ul><li>在“全部产物”中按事项切换文档，左侧仍是同一个 main。</li><li>点击“试试修改当前文档”并发送，体验文字逐步出现和工具执行记录。</li><li>点击“当前文档有更新”，观察右侧保留旧版，点击刷新才加载新版。</li><li>点击“其他事项产物到达”，观察左侧出现链接但右侧不被切走。</li><li>复制或下载的是你正在阅读的版本。片段定位直接复制粘贴，不做自动选区识别。</li><li>拖动分栏中线调整宽度；聚焦中线后也可按左右方向键。</li></ul><p>本轮不包含正式数据接入、生产级 Markdown 解析、历史版本列表、在线编辑或审批流程。刷新整个页面会重置演示。</p></div></dialog>
+<dialog id="im-dialog" aria-labelledby="im-title"><div class="dialog-head"><h2 id="im-title">同一份产物，在 IM 中按需展开</h2><button class="btn quiet icon-btn" data-close="im-dialog" aria-label="关闭 IM 示例"><svg class="icon"><use href="#i-close"/></svg></button></div><div class="dialog-body"><p>不另建产物面板。先给简短通知，需要时再回复相关内容或发送文件。</p><div class="im-thread" id="im-thread"></div><div class="im-actions"><button class="btn" id="im-excerpt">追问职责划分</button><button class="btn" id="im-file">索取完整文件</button></div><div class="im-caption">此处仅演示对话。文件按钮只下载本地示例，不会真的发送 IM；正式文件投递取决于渠道能力。</div></div></dialog>
+<script>
+'use strict';
+const $ = (id) => document.getElementById(id);
+const icon = (name) => `<svg class="icon" aria-hidden="true"><use href="#i-${name}"/></svg>`;
+const escapeHtml = (text) => String(text).replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const docs = {
+  architecture: { title:'Bernard 架构说明', matter:'Bernard 架构演进', source:'branch 产出，main 整理', visible:true, versions:[`# Bernard 架构说明
+
+让信息充分流动，让每个执行者只处理必要的上下文。
+
+> 核心方向：由唯一 main 汇集信息、理解意图并委派事项，由 iHub 协调不同视角，branch 负责具体执行与产出。
+
+## 设计出发点
+
+当多个事项并行推进时，缺少上下文会影响判断，过多上下文又会使重点淹没。系统要解决的不是把所有信息塞进同一条对话，而是在需要的时候，把合适的信息交给合适的执行者。
+
+人的注意力也需要同样的保护。对话负责确认意图、解释取舍和推动下一步，长篇成果则以独立文档承载。
+
+## 各层的职责
+
+### main：保持连续理解
+
+汇集跨事项的重要信息，理解当前意图，交办具体工作，并把适合人阅读的结果带回来。人不需要每次从头解释背景。
+
+main 面向人表达的重点是：**发生了什么、有什么需要判断、下一步准备做什么。** 它不必在聊天中重复所有执行细节。
+
+### iHub：协调不同视角
+
+当业务、安全、性能和兼容性等视角给出不同判断时，协调它们之间的约束和取舍，推动形成可以执行的共同方案。
+
+### branch：完成具体工作
+
+在明确目标与必要上下文下推进工作，返回结论、依据、待确认项，以及可以独立阅读的产物。
+
+## 从消息转向可持续阅读的产物
+
+- 一份现状说明、一份调整方案和一份实施计划，可以属于同一个事项。
+- 各份文档独立更新，后续产物不会覆盖前面的产物。
+- 阅读中的文档保持稳定；有新版本时提示，由人决定何时刷新。
+- 其他事项完成时只增加通知和入口，不打断当前阅读。
+
+## 仍然通过对话作出判断
+
+打开文档只是浏览动作。需要沟通时，把相关片段复制到左侧并提出意见；main 根据当时的文档上下文接续沟通，不要求人切换到另一个会话。
+
+---
+
+本文为界面演示内容，用于体验阅读和讨论，不作为现有实现的完整架构审计。`] },
+  direction: { title:'下一版交互调整方案', matter:'Bernard 架构演进', source:'branch 产出，main 整理', visible:true, versions:[`# 下一版交互调整方案
+
+把详细信息留在产物里，把人的注意力留给判断。
+
+> 这次重点调整 main 的交互承载方式，不因打开文档增加模型调用，也不为事项另开 main 会话。
+
+## 对话区与阅读区
+
+左侧保留唯一 main 的连续对话；右侧展示可长期阅读的 Markdown 文档，两侧独立滚动。人可以在多个事项的产物之间切换，而不丢失正在进行的沟通。
+
+## 文档如何抵达
+
+main 简短说明产出了什么，并提供打开入口。具体内容由文档承载，不在消息中重复长篇全文。
+
+同一事项可能有多个产物。现状说明、设计方案和实施计划并列保留，每份文档独立更新。
+
+## 如何讨论和修订
+
+- 发消息时附带当前阅读的文档和版本。
+- 具体段落由人手动复制粘贴，不读取选区或滚动位置。
+- 修改完成后，main 简短解释改动。
+- 右侧提示有新版本，由人点击刷新。
+
+## main 的执行过程
+
+文字随生成逐步出现。调用工具时显示名称、用途和开始、完成或失败的状态。简短进度说明与真实发生的事件保持一致，不使用随机百分比或假装已完成的进度条。
+
+## IM 保持简洁
+
+长篇产物先简短告知；人追问时提供相关内容，索取完整产物时根据渠道能力发送文件。适合一句话说明的内容仍然直接回答。
+
+## 这版不做什么
+
+不做文档在线编辑、批注、历史版本浏览或新的审批流程。先验证多事项沟通与产物阅读能否保持清晰。`] },
+  plan: { title:'交互落地检查清单', matter:'Bernard 架构演进', source:'branch 产出，main 确认展示', visible:true, versions:[`# 交互落地检查清单
+
+这份文档展示同一个事项中另一类可以独立保留的产物。
+
+## 阅读体验
+
+- 产物按事项归类，能从消息链接和文档目录两处进入。
+- 文档切换不会生成新的对话消息或触发模型。
+- 聊天与文档分别保持自己的滚动位置。
+
+## 更新体验
+
+- 新版本到达时，当前正文仍停留在正在阅读的版本。
+- 左侧解释改动，右侧提供刷新按钮。
+- 复制和下载对应正在阅读的版本。
+- 其他事项的产物到达不会切走当前文档。
+
+## 沟通体验
+
+- 发送消息后，消息记录中能看到当时的阅读上下文。
+- 后续切换文档，不改变已发消息的上下文。
+- 工具过程可以展开查看，结束后不挤占大段聊天空间。
+
+## 原型与正式实现的边界
+
+本页仅验证前端交互。正式实现还需要产物接口、版本标识、真实事件流、来源约束和渠道投递支持。`] },
+  delivery: { title:'通知与产物投递约定', matter:'通知投递体验', source:'branch 产出，main 整理', visible:true, versions:[`# 通知与产物投递约定
+
+同一份产物，在不同渠道中采用合适的呈现方式。
+
+## webchat
+
+对于较长内容，main 提供简短说明和产物链接。打开后可以持续阅读，并在旁边继续讨论。
+
+用户正在阅读另一事项时，只增加通知，不强制切换文档。当前文档有更新时提示刷新，不静默替换正文。
+
+## IM
+
+先说明完成了什么，以及最重要的结论；不默认将整份长文拆成多条消息发送。
+
+人追问时，从产物中提取对应内容。人索取完整产物时，在渠道支持的情况下发送文件。没有文件能力时明确说明限制，不声称已经送达。
+
+## 简短回复仍然是消息
+
+一句话可以讲清的事，直接回答。产物机制服务于阅读，不要求每个回答都建立一份文件。
+
+## 演示边界
+
+这是一份用于切换事项的示例文档，不对应任何实际账号或真实投递记录。`] },
+  search: { title:'搜索交互评估', matter:'搜索体验优化', source:'branch 产出，main 确认展示', visible:false, versions:[`# 搜索交互评估
+
+这份产物用于演示：其他事项的结果到达，不应打断正在阅读的内容。
+
+> 结论：先改善结果的可辨识性，再扩展更多筛选条件。
+
+## 当前问题
+
+仅凭标题不容易区分相近内容；人打开多条结果后，仍然需要记忆每条结果属于哪个事项。
+
+## 建议
+
+- 显示文档所属事项，帮助快速识别上下文。
+- 用简短摘要说明内容差异，避免反复打开比较。
+- 没有结果时明确显示空状态，不展示无关内容填充页面。
+
+## 与当前讨论的关系
+
+它属于另一个事项。它的通知可以出现在同一个 main 对话中，但只有主动点击链接，右侧才会切换到这里。`] }
+};
+let currentDoc = 'architecture';
+let readerOpen = true;
+const readVersions = Object.fromEntries(Object.keys(docs).map((id) => [id, 1]));
+const scrollPositions = {};
+let currentRun = null;
+let runSequence = 0;
+let toastTimer;
+let imVersion = 1;
+
+function inlineMarkdown(text) {
+  return escapeHtml(text).replace(/\*\*(.+?)\*\*/g,'<strong>$1</strong>').replace(/`([^`]+)`/g,'<code>$1</code>');
+}
+function renderMarkdown(markdown) {
+  let result = '', paragraph = [], inList = false;
+  const flush = () => { if (paragraph.length) { result += `<p>${inlineMarkdown(paragraph.join(' '))}</p>`; paragraph = []; } };
+  const closeList = () => { if (inList) { result += '</ul>'; inList = false; } };
+  for (const line of markdown.split('\n')) {
+    const heading = line.match(/^(#{1,3}) (.*)$/);
+    if (!line.trim()) { flush(); closeList(); }
+    else if (heading) { flush(); closeList(); const n = heading[1].length; result += `<h${n}>${inlineMarkdown(heading[2])}</h${n}>`; }
+    else if (line.startsWith('- ')) { flush(); if (!inList) { result += '<ul>'; inList = true; } result += `<li>${inlineMarkdown(line.slice(2))}</li>`; }
+    else if (line.startsWith('> ')) { flush(); closeList(); result += `<blockquote><p>${inlineMarkdown(line.slice(2))}</p></blockquote>`; }
+    else if (line === '---') { flush(); closeList(); result += '<hr>'; }
+    else { closeList(); paragraph.push(line); }
+  }
+  flush(); closeList(); return result;
+}
+function toast(message) {
+  clearTimeout(toastTimer); $('toast').textContent = message; $('toast').hidden = false;
+  toastTimer = setTimeout(() => { $('toast').hidden = true; }, 3000);
+}
+function contextSnapshot() {
+  return readerOpen ? { id:currentDoc, version:readVersions[currentDoc], title:docs[currentDoc].title, matter:docs[currentDoc].matter } : null;
+}
+function updateContext() {
+  const context = contextSnapshot();
+  $('context-text').textContent = context ? `正在阅读：${context.title} · v${context.version}` : '未打开产物 · 普通对话';
+  $('reading-context').classList.toggle('no-doc', !context);
+  $('demo-update').disabled = !readerOpen;
+}
+function updateBanner() {
+  const doc = docs[currentDoc], version = readVersions[currentDoc], latest = doc.versions.length;
+  $('update-banner').hidden = version === latest;
+  $('update-title').textContent = `这份文档有新版本 v${latest}`;
+  $('update-description').textContent = `你仍在阅读 v${version}，内容尚未替换。`;
+  $('refresh-doc').textContent = `刷新到 v${latest}`;
+  $('reading-status').textContent = `正在阅读 v${version}${version < latest ? `，最新为 v${latest}` : '，已是最新版本'}`;
+}
+function renderDocument() {
+  const doc = docs[currentDoc];
+  $('matter-name').textContent = doc.matter;
+  $('doc-version').textContent = `v${readVersions[currentDoc]}`;
+  $('doc-source').textContent = doc.source;
+  $('doc-content').innerHTML = renderMarkdown(doc.versions[readVersions[currentDoc] - 1]);
+  updateBanner(); updateContext();
+}
+function openDocument(id) {
+  if (!docs[id]?.visible) return;
+  scrollPositions[currentDoc] = $('doc-scroll').scrollTop;
+  currentDoc = id; readerOpen = true;
+  $('workspace').classList.remove('reader-closed');
+  renderDocument();
+  $('doc-scroll').scrollTop = scrollPositions[id] || 0;
+  setLibrary(false); renderLibrary();
+}
+function setLibrary(open) {
+  $('library').hidden = !open; $('library-toggle').setAttribute('aria-expanded', String(open));
+  if (open) { renderLibrary(); $('artifact-search').focus(); }
+}
+function renderLibrary() {
+  const query = $('artifact-search').value.trim().toLowerCase();
+  const groups = new Map();
+  for (const [id, doc] of Object.entries(docs)) {
+    if (!doc.visible || !`${doc.title} ${doc.matter}`.toLowerCase().includes(query)) continue;
+    if (!groups.has(doc.matter)) groups.set(doc.matter, []);
+    groups.get(doc.matter).push([id,doc]);
+  }
+  $('artifact-count').textContent = Object.values(docs).filter((doc) => doc.visible).length;
+  $('library-items').innerHTML = [...groups].map(([matter,entries]) => `<section class="library-group"><h3>${escapeHtml(matter)}</h3>${entries.map(([id,doc]) => `<button class="library-item ${id === currentDoc && readerOpen ? 'selected' : ''}" data-doc="${id}" ${id === currentDoc && readerOpen ? 'aria-current="true"' : ''}>${icon('doc')}<span><strong>${escapeHtml(doc.title)}</strong><small>Markdown · 最新 v${doc.versions.length}</small></span><span class="badge">${readVersions[id] < doc.versions.length ? '有更新' : id === currentDoc && readerOpen ? '阅读中' : ''}</span></button>`).join('')}</section>`).join('') || '<div class="library-empty">没有匹配的产物，请换个关键词。</div>';
+}
+function mutateMessages(action, force = false) {
+  const panel = $('messages');
+  const atBottom = panel.scrollHeight - panel.scrollTop - panel.clientHeight < 85;
+  action();
+  if (force || atBottom) panel.scrollTop = panel.scrollHeight;
+}
+function addUser(text, context) {
+  const message = document.createElement('div'); message.className = 'message user';
+  message.innerHTML = `<div class="user-body">${escapeHtml(text)}</div>${context ? `<div class="message-context">${icon('doc')}发送时：${escapeHtml(context.title)} v${context.version}</div>` : ''}`;
+  mutateMessages(() => $('messages').append(message), true);
+}
+function addAssistant(text = '') {
+  const message = document.createElement('div'); message.className = 'message assistant';
+  message.innerHTML = '<div class="assistant-label"><span class="small-mark" aria-hidden="true">B</span><b>main</b></div><div class="assistant-body"></div>';
+  message.querySelector('.assistant-body').textContent = text;
+  mutateMessages(() => $('messages').append(message)); return message;
+}
+function addArtifactLink(message, id, subtitle) {
+  const doc = docs[id]; const button = document.createElement('button');
+  button.className = 'artifact-link'; button.dataset.openDoc = id;
+  button.innerHTML = `<span class="file-mark">${icon('doc')}</span><span><strong>${escapeHtml(doc.title)}</strong><small>${escapeHtml(subtitle || `${doc.matter} · Markdown`)}</small></span><span class="open-label">打开文档</span>`;
+  button.addEventListener('click', () => openDocument(id));
+  mutateMessages(() => message.append(button));
+}
+function publishUpdate(id, announce = true) {
+  const doc = docs[id], version = doc.versions.length + 1;
+  const next = doc.versions[0].replace('\n\n', `\n\n> v${version} 演示修订：先呈现结论，再展开职责和依据。\n\n`) + '\n\n## 本次演示补充\n\nmain 负责理解意图与沟通决策，具体事项的推进和记录由承办方负责。本段只用于演示文档修订，不代表已经修改系统行为。';
+  doc.versions.push(next);
+  if (announce) {
+    const message = addAssistant(`《${doc.title}》已更新到 v${version}。这次把结论移到前面，并补充了职责边界说明。你正在阅读的内容没有被替换。`);
+    addArtifactLink(message,id,`${doc.matter} · 新版本 v${version}`);
+  }
+  if (id === currentDoc) updateBanner();
+  renderLibrary(); return version;
+}
+function setBusy(busy) {
+  $('main-status').classList.toggle('busy',busy);
+  $('status-text').textContent = busy ? 'main 正在处理 · 模拟' : '等待你的消息';
+  $('stop-button').hidden = !busy; $('send-button').hidden = busy;
+  $('message-input').disabled = busy; $('demo-failure').disabled = busy;
+  $('suggest-edit').disabled = busy; $('suggest-question').disabled = busy;
+  $('demo-update').disabled = busy || !readerOpen;
+}
+function pause(run, duration) {
+  return new Promise((resolve) => {
+    const finish = () => { clearTimeout(run.timer); run.resume = null; resolve(!run.cancelled); };
+    run.resume = finish; run.timer = setTimeout(finish,duration);
+  });
+}
+async function streamText(run, element, text) {
+  element.classList.add('stream-cursor');
+  for (let end = 0; end < text.length; end += 3) {
+    if (run.cancelled) break;
+    mutateMessages(() => { element.textContent = text.slice(0,end + 3); });
+    if (!await pause(run,45)) break;
+  }
+  element.classList.remove('stream-cursor');
+  return !run.cancelled;
+}
+function makeStep(details, title, description) {
+  const row = document.createElement('div'); row.className = 'tool-step running';
+  row.innerHTML = `<span class="step-icon">◌</span><div><div class="tool-name">${escapeHtml(title)}</div><div class="tool-detail">${escapeHtml(description)}</div></div><span class="step-time">执行中</span>`;
+  mutateMessages(() => details.append(row)); return row;
+}
+function finishStep(row, state, description, start) {
+  row.classList.remove('running'); row.classList.add(state);
+  row.querySelector('.step-icon').textContent = state === 'failed' ? '×' : state === 'cancelled' ? '–' : '✓';
+  row.querySelector('.tool-detail').textContent = description;
+  row.querySelector('.step-time').textContent = state === 'cancelled' ? '已停止' : `${((performance.now() - start) / 1000).toFixed(1)}s`;
+}
+async function startRun(text, options = {}) {
+  if (currentRun || !text.trim()) return;
+  const context = Object.hasOwn(options,'context') ? options.context : contextSnapshot();
+  if (!options.retry) addUser(text,context);
+  $('message-input').value = '';
+  const run = { id:++runSequence, cancelled:false, timer:null, resume:null, activeStep:null };
+  currentRun = run; setBusy(true);
+  const message = addAssistant(); const body = message.querySelector('.assistant-body');
+  const details = document.createElement('details'); details.className = 'execution'; details.open = true;
+  details.innerHTML = '<summary>正在处理 · 模拟执行过程</summary>';
+  const summary = details.querySelector('summary');
+  const edit = Boolean(context && /修改|调整|改成|改为|不对|删|补充|补上|重写/.test(text));
+  const finish = () => { if (currentRun === run) { currentRun = null; setBusy(false); } };
+  try {
+    if (!await streamText(run, body, context ? `我先看一下《${context.title}》v${context.version}，再回应你的意见。` : '我先整理你的问题，再给出简短答复。')) return;
+    mutateMessages(() => message.append(details));
+    let started = performance.now();
+    run.activeStep = makeStep(details,context ? 'read_artifact · 读取文档' : 'read_context · 查看当前对话',context ? `${context.title}，版本 v${context.version}` : '读取本轮演示消息');
+    if (!await pause(run,1100)) return;
+    if (options.fail) {
+      finishStep(run.activeStep,'failed','模拟读取失败：产物服务暂时不可用。没有修改或生成新版本。',started); run.activeStep = null;
+      summary.textContent = '读取失败 · 1 项操作';
+      const error = document.createElement('div'); error.className = 'assistant-body error-text'; error.textContent = '暂时没能读到产物，因此没有继续修改。你可以重试，或把相关段落粘贴给我。';
+      const retry = document.createElement('button'); retry.className = 'btn'; retry.textContent = '重试读取'; retry.style.marginTop = '10px';
+      retry.addEventListener('click',() => { if (currentRun) { toast('请先等待当前演示完成。'); return; } retry.disabled = true; startRun(text,{context,retry:true}); });
+      mutateMessages(() => { message.append(error,retry); }); return;
+    }
+    finishStep(run.activeStep,'done','已读取（模拟），只使用发送时的文档上下文。',started); run.activeStep = null;
+    if (!await pause(run,400)) return;
+    const progress = document.createElement('div'); progress.className = 'assistant-body';
+    mutateMessages(() => message.append(progress));
+    if (!await streamText(run,progress,edit ? '接下来调整文档的呈现顺序，并补充职责边界；保留你当前正在阅读的版本。' : '我会把回答留在对话里，不因为一次追问就生成新的产物。')) return;
+    let version;
+    if (edit) {
+      started = performance.now();
+      run.activeStep = makeStep(details,'save_artifact · 保存新版本',`${context.title}，保留正在阅读的版本`);
+      if (!await pause(run,1400)) return;
+      version = publishUpdate(context.id,false);
+      finishStep(run.activeStep,'done',`已保存 v${version}（模拟），等待主动刷新。`,started); run.activeStep = null;
+    }
+    const answer = document.createElement('div'); answer.className = 'assistant-body'; answer.style.marginTop = '12px';
+    mutateMessages(() => message.append(answer));
+    const response = edit ? `《${context.title}》已更新到 v${version}。这次把结论放到开头，并补充了职责边界说明。右侧不会自动替换，你方便时再刷新。` : context ? `关于《${context.title}》，我会基于你发消息时的 v${context.version} 继续讨论。原型没有连接模型，这里只演示“读取文档、简短说明、逐步回复”的交互，不会真正分析或执行你的输入。` : '这条消息不附带文档上下文。原型中仅演示普通对话与逐步回复，不连接模型，也不会执行真实操作。';
+    if (!await streamText(run,answer,response)) return;
+    if (edit) addArtifactLink(message,context.id,`新版本 v${version} · 点击打开，不自动切换`);
+    summary.textContent = `已完成 · ${edit ? 2 : 1} 项工具操作 · 模拟`;
+    details.open = false;
+  } finally {
+    if (run.cancelled) {
+      if (run.activeStep) finishStep(run.activeStep,'cancelled','演示已停止，未继续执行。',performance.now());
+      summary.textContent = '已停止 · 模拟执行';
+      const note = document.createElement('div'); note.className = 'tool-detail'; note.textContent = '已停止后续演示；停止前已经生成的版本会保留。';
+      mutateMessages(() => message.append(note));
+    }
+    finish();
+  }
+}
+function stopRun() {
+  if (!currentRun) return;
+  currentRun.cancelled = true;
+  currentRun.resume?.();
+}
+function downloadDoc(id,version) {
+  const blob = new Blob([docs[id].versions[version - 1]],{type:'text/markdown;charset=utf-8'});
+  const url = URL.createObjectURL(blob), link = document.createElement('a');
+  link.href = url; link.download = `${docs[id].title}-v${version}.md`; link.click();
+  setTimeout(() => URL.revokeObjectURL(url),1000);
+}
+function showIM() {
+  imVersion = docs.architecture.versions.length;
+  $('im-thread').innerHTML = `<div class="message assistant"><div class="assistant-label"><b>main</b></div><div class="assistant-body">架构说明已整理好，当前为 v${imVersion}。核心是明确 main、iHub 和 branch 的职责。需要的话，我可以展开具体部分，或把完整文档发给你。</div></div>`;
+  $('im-excerpt').disabled = false; $('im-file').disabled = false;
+  $('im-dialog').showModal();
+}
+$('composer').addEventListener('submit',(event) => { event.preventDefault(); startRun($('message-input').value); });
+$('message-input').addEventListener('keydown',(event) => { if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) { event.preventDefault(); $('composer').requestSubmit(); } });
+$('stop-button').addEventListener('click',stopRun);
+$('suggest-edit').addEventListener('click',() => { $('message-input').value = readerOpen ? '请修改这份文档，把结论放到前面，并补充各层的职责边界。' : '请简短说明这次交互调整的重点。'; $('message-input').focus(); });
+$('suggest-question').addEventListener('click',() => { $('message-input').value = readerOpen ? '这份文档中最需要我确认的是什么？' : '继续讨论一下下一步。'; $('message-input').focus(); });
+$('library-toggle').addEventListener('click',() => setLibrary($('library').hidden));
+$('library-close').addEventListener('click',() => { setLibrary(false); $('library-toggle').focus(); });
+$('artifact-search').addEventListener('input',renderLibrary);
+$('library-items').addEventListener('click',(event) => { const button = event.target.closest('[data-doc]'); if (button) openDocument(button.dataset.doc); });
+$('open-reader').addEventListener('click',() => { if (!readerOpen) openDocument(currentDoc); setLibrary(true); });
+$('close-reader').addEventListener('click',() => { scrollPositions[currentDoc] = $('doc-scroll').scrollTop; readerOpen = false; setLibrary(false); $('workspace').classList.add('reader-closed'); updateContext(); $('open-reader').focus(); });
+$('refresh-doc').addEventListener('click',() => { const oldScroll = $('doc-scroll').scrollTop; readVersions[currentDoc] = docs[currentDoc].versions.length; renderDocument(); $('doc-scroll').scrollTop = oldScroll; renderLibrary(); toast(`已加载《${docs[currentDoc].title}》v${readVersions[currentDoc]}`); });
+$('copy-doc').addEventListener('click',async () => { const id = currentDoc, version = readVersions[id]; try { await navigator.clipboard.writeText(docs[id].versions[version-1]); toast(`已复制正在阅读的 v${version}`); } catch { toast('浏览器不允许复制，请选中文档内容手动复制，或下载 Markdown。'); } });
+$('download-doc').addEventListener('click',() => downloadDoc(currentDoc,readVersions[currentDoc]));
+$('demo-update').addEventListener('click',() => { if (readerOpen && !currentRun) publishUpdate(currentDoc); });
+$('demo-arrival').addEventListener('click',() => {
+  docs.search.visible = true;
+  const message = addAssistant('另一事项的《搜索交互评估》已完成，建议先改善结果的可辨识性。你可以之后再看，当前阅读不变。');
+  addArtifactLink(message,'search','搜索体验优化 · 新产物');
+  renderLibrary(); $('demo-arrival').disabled = true; toast('新产物已加入目录，没有切换当前文档。');
+});
+$('demo-failure').addEventListener('click',() => startRun(readerOpen ? '帮我查看这份产物。' : '请查看当前上下文。',{fail:true}));
+$('demo-im').addEventListener('click',showIM);
+$('im-excerpt').addEventListener('click',() => { $('im-thread').insertAdjacentHTML('beforeend','<div class="message user"><div class="user-body">职责是怎么划分的？</div></div><div class="message assistant"><div class="assistant-label"><b>main</b></div><div class="assistant-body">main 汇集信息、理解意图并委派事项；iHub 协调不同视角之间的分歧；branch 完成具体工作并返回产物。</div></div>'); $('im-excerpt').disabled = true; $('im-thread').scrollTop = $('im-thread').scrollHeight; });
+$('im-file').addEventListener('click',() => { const message = document.createElement('div'); message.className = 'message assistant'; message.innerHTML = '<div class="assistant-label"><b>main</b></div><div class="assistant-body">完整产物会以文件形式交付。以下是本地文件卡片示例，并非真实 IM 发送。</div>'; const file = document.createElement('button'); file.className = 'artifact-link'; file.innerHTML = `<span class="file-mark">${icon('doc')}</span><span><strong>Bernard 架构说明-v${imVersion}.md</strong><small>演示附件 · 点击下载本地示例</small></span>${icon('download')}`; file.addEventListener('click',() => downloadDoc('architecture',imVersion)); message.append(file); $('im-thread').insertAdjacentHTML('beforeend','<div class="message user"><div class="user-body">把完整文档发给我。</div></div>'); $('im-thread').append(message); $('im-file').disabled = true; $('im-thread').scrollTop = $('im-thread').scrollHeight; });
+$('help-button').addEventListener('click',() => $('help-dialog').showModal());
+document.querySelectorAll('[data-close]').forEach((button) => button.addEventListener('click',() => $(button.dataset.close).close()));
+$('reset-demo').addEventListener('click',() => location.reload());
+document.addEventListener('keydown',(event) => { if (event.key === 'Escape' && !$('library').hidden) { setLibrary(false); $('library-toggle').focus(); } });
+document.addEventListener('click',(event) => { if (!$('library').hidden && !event.target.closest('#library, #library-toggle, #open-reader')) setLibrary(false); });
+let dragging = false;
+function setSplit(value) { const ratio = Math.max(30,Math.min(55,value)); document.documentElement.style.setProperty('--chat-width',`${ratio}%`); $('splitter').setAttribute('aria-valuenow',String(Math.round(ratio))); }
+$('splitter').addEventListener('pointerdown',(event) => { if (event.button !== 0) return; dragging = true; $('splitter').setPointerCapture(event.pointerId); document.body.style.userSelect = 'none'; });
+$('splitter').addEventListener('pointermove',(event) => { if (!dragging) return; const rect = $('workspace').getBoundingClientRect(); setSplit((event.clientX - rect.left) / rect.width * 100); });
+const stopDragging = () => { dragging = false; document.body.style.userSelect = ''; };
+$('splitter').addEventListener('pointerup',stopDragging); $('splitter').addEventListener('lostpointercapture',stopDragging);
+$('splitter').addEventListener('keydown',(event) => { if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') { event.preventDefault(); setSplit(Number($('splitter').getAttribute('aria-valuenow')) + (event.key === 'ArrowRight' ? 2 : -2)); } });
+
+addUser('请把架构职责整理成一份方便阅读的说明，后面我们对着文档讨论。',null);
+const first = addAssistant('架构说明已整理好，重点是各层职责和产物如何承载长内容。文档在右侧，调整方案与检查清单也可以从“全部产物”中找到。');
+addArtifactLink(first,'architecture','Bernard 架构演进 · Markdown · v1');
+addAssistant('你可以先阅读；有要调整的地方，把相关片段粘贴过来即可。打开或切换文档不会打断当前对话。');
+renderDocument(); renderLibrary();
+</script>
+</body>
+</html>

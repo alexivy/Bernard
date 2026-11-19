@@ -55,7 +55,7 @@ delete env.BERNARD_BRANCH_ID;
   resume:()=>{const row=db.prepare('SELECT session_file FROM main_state WHERE id=1').get();return row?.session_file?String(row.session_file):previousMainSession(config.cwd,config.previous_owner_route);},
   save:value=>{if(value.sessionFile&&value.sessionId)db.prepare('INSERT INTO main_state(id,session_file,session_id) VALUES(1,?,?) ON CONFLICT(id) DO UPDATE SET session_file=excluded.session_file,session_id=excluded.session_id').run(value.sessionFile,value.sessionId);},
  });
- const preview=process.env.BERNARD_WEBCHAT_REPLY_PREVIEW==='1';
+ const preview=process.env.BERNARD_WEBCHAT_REPLY_PREVIEW!=='0'&&process.env.BERNARD_WEBCHAT_REPLY_PREVIEW!=='false';
  const ingress=new MainIngress({hostActivity,db,token,preview,history,activity:process.env.BERNARD_WEBCHAT_ACTIVITY!=='0',root:config.cwd,attachmentRoot:join(directory,'attachments'),project:config.project,routes:config.routes,runner,current,ihubManager,steer:process.env.BERNARD_MAIN_STEER!=='0',
   validatePrompt:id=>{
    const control=JSON.parse(readFileSync(turn,'utf8')),ack=JSON.parse(readFileSync(turn+'.prompt.ack','utf8')),source=JSON.parse(readFileSync(turn+'.bernard.ack','utf8'));

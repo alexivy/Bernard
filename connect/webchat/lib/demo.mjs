@@ -15,7 +15,8 @@ export function createDemoSources(){
     const page=after?rows.slice(0,limit):rows.slice(-limit);
     return {messages:page.map(({seq,...item})=>item),after:cursor(after?(page.at(-1)?.seq??decode(after)):sequence),
       before:page.length?cursor(page[0].seq):null,hasMore:rows.length>page.length};
-  },getUserMessage:id=>messages.find(message=>message.id===id&&message.role==='user'),close(){}};
+  },getUserMessage:id=>messages.find(message=>message.id===id&&message.role==='user'),
+    listArtifacts:()=>({artifacts:[],nextCursor:null}),getArtifact:()=>null,close(){}};
   const sender={status:()=>({status:'connected',connected:true}),async submit(id,text){
     if(!messages.some(message=>message.id===id)){
       append('user',text,id);

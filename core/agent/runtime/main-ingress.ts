@@ -1,4 +1,7 @@
 import {MainStream} from './main-stream.ts';
+import type {createBranchActivity} from './branch-activity.ts';
+import {Artifacts} from './artifacts.ts';
+import {readingReference,sameReadingReference,readingContextNote} from './artifact-reader.mjs';
 import type {HostActivity,ActivityRelease} from './host-activity.ts';
 import {putWorkOrder} from './work-orders.ts';
 import {TeamMessages,eventKey,transaction} from './team-messages.ts';
@@ -85,7 +88,7 @@ export class MainIngress {
  private sends=new Map<string,Promise<void>>();
  private wake?:ReturnType<typeof setTimeout>;
  private stopping=false;
- private active?:{id:string;peer?:Peer;ui:Set<string>;errorReported?:boolean};
+ private active?:{id:string;peer?:Peer;ui:Set<string>;errorReported?:boolean;cancelRequested?:boolean;started?:boolean;settled?:boolean;cancelPromise?:Promise<Frame>};
  private o:Options;
  readonly stream:MainStream;
  readonly executionContexts:ExecutionContexts;
@@ -93,6 +96,7 @@ export class MainIngress {
  readonly steer:MainSteer;
  readonly delegations:MainDelegations;
  readonly notifications:MainNotifications;
+ readonly artifacts:Artifacts;
  private reviewRules:string;
  private userInputHandler?:(origin:{role:'front';project:string;channel:string},text:string)=>{handled:boolean;accepted?:boolean;reason?:string};
  constructor(o:Options){
@@ -107,6 +111,7 @@ export class MainIngress {
   this.delegations=new MainDelegations(o.db);
   for(const column of ['attempts','approved'])if(!o.db.prepare('PRAGMA table_info(main_turns)').all().some(c=>c.name===column))o.db.exec(`ALTER TABLE main_turns ADD COLUMN ${column} INTEGER NOT NULL DEFAULT 0`);
   this.notifications=new MainNotifications(o.db,()=>this.o.routes);
+  this.artifacts=new Artifacts(o.db);
   o.db.prepare("UPDATE main_turns SET status='decided' WHERE status='sending'").run();
   // A crash during a mutating prompt has unknown side effects. Never replay it.
   o.db.prepare("UPDATE main_turns SET status='interrupted',error='main_outcome_unknown' WHERE status='running' OR (kind='user' AND status='pending' AND COALESCE(json_extract(payload,'$.reply_mode'),'')!='deferred')").run();
@@ -130,6 +135,8 @@ export class MainIngress {
   try{return this.notifications.info(ref,this.executionContexts.read(binding.id).origin);}
   catch(error){if(!(error instanceof NoticeError))throw error;return {work_ref:ref,available:false,error:error.message};}
  }
+ private branchActivity?:ReturnType<typeof createBranchActivity>;
+ setBranchActivity(read:NonNullable<MainIngress['branchActivity']>){this.branchActivity=read;}
  setUserInputHandler(handler:NonNullable<MainIngress['userInputHandler']>){this.userInputHandler=handler;}
  private current(notice:MainNotice,approved=false){
   if(notice.failure_of){
@@ -171,7 +178,7 @@ export class MainIngress {
  }
  validateToolExecution(binding:ExecutionBinding){
   const ctx=this.executionContexts.forRequest(binding);
-  if(this.active?.id!==binding.id||ctx.prompt_status!=='ready')throw Error('execution_turn_not_ready');
+  if(this.active?.id!==binding.id||this.active.cancelRequested||ctx.prompt_status!=='ready')throw Error('execution_turn_not_ready');
   this.steer.validate(binding);
  }
  validateHistoryExecution(binding:ExecutionBinding,fixed:unknown){
@@ -180,13 +187,37 @@ export class MainIngress {
   const grant=ctx.origin.role==='front'&&ctx.origin.project===this.o.project?historyGrant(this.o.history,ctx.origin.channel,this.o.project):undefined;
   if(!grant||JSON.stringify(grant)!==JSON.stringify(fixed))throw Error('history_scope_denied');
  }
+ private attachmentPool(payload:Frame):(Frame&{id:string})[]{return [...new Map([...(payload.notice?.attachments||[]),...(payload.attachments||[])].map((a:Frame&{id:string})=>[a.id,a])).values()];}
+ artifactTool(binding:ExecutionBinding,input:Frame,callId:string){
+  this.validateToolExecution(binding);
+  if(typeof callId!=='string'||!callId||callId.length>512||!input||typeof input!=='object'||Array.isArray(input))throw Error('artifact_invalid_tool_input');
+  const context=this.executionContexts.read(binding.id);
+  const fields:Record<string,string[]>={save:['artifact_id','expected_revision','work_ref','title','summary','content','format','entry','files'],read:['artifact_id','revision','path'],list:['work_ref','q','limit','cursor'],materialize:['artifact_id','revision']};
+  if(!Object.hasOwn(fields,input.op)||Object.keys(input).some(key=>key!=='op'&&!fields[input.op].includes(key)))throw Error('artifact_invalid_tool_input');
+  if(input.op==='save'){
+   const {op,work_ref,...candidate}=input;
+   return this.artifacts.saveMain(context,candidate as any,work_ref,callId);
+  }
+  if(input.op==='read')return this.artifacts.readMain(context,input.artifact_id,input.revision,input.path);
+  if(input.op==='list')return this.artifacts.listMain(context,input);
+  const row=this.o.db.prepare("SELECT payload FROM main_turns WHERE id=? AND status='running'").get(binding.id);
+  if(!row)throw Error('execution_turn_not_active');
+  const payload=parse(row.payload),exported=this.artifacts.materialize(context,input.artifact_id,input.revision,this.o.root);
+  const [attachment]=this.snapshot([exported.attachment]);
+  const pool=this.attachmentPool(payload);
+  if(!pool.some(a=>a.id===attachment.id)&&pool.length>=8)throw Error('too_many_or_invalid_attachments');
+  payload.attachments=[...new Map([...(payload.attachments||[]),attachment].map(a=>[a.id,a])).values()];
+  this.o.db.prepare('UPDATE main_turns SET payload=? WHERE id=?').run(JSON.stringify(payload),binding.id);
+  return {artifact_id:exported.artifact.id,revision:exported.artifact.revision,attachment_id:attachment.id,name:attachment.name};
+ }
  stageActions(binding:ExecutionBinding,actions:unknown){
   this.validateToolExecution(binding);
   const row=this.o.db.prepare("SELECT route,payload FROM main_turns WHERE id=? AND status='running'").get(binding.id);
   if(!row)throw Error('execution_turn_not_active');
   const payload=parse(row.payload);
-  const selected=parseMainActions(actions,payload.notice?.attachments||payload.attachments||[]);
+  const selected=parseMainActions(actions,this.attachmentPool(payload));
   this.notifications.validate(this.executionContexts.read(binding.id),payload,selected);
+  this.artifacts.validatePublications(this.executionContexts.read(binding.id),selected.artifact_publications||[]);
   if(payload.schedule&&(selected.team_messages.length||selected.attachment_ids.length))throw Error('scheduled_main_requires_task_submission');
   if(selected.attachment_ids.length&&row.route==='internal:main')throw Error('main_external_route_unbound');
   if(selected.attachment_ids.length&&this.route(String(row.route))?.delivery==='catalog')throw new NoticeError('main_catalog_attachments_unsupported');
@@ -236,7 +267,7 @@ export class MainIngress {
  private streamRoute(route:Route|undefined){return route?.channel==='webchat:bernard'&&route.origin==='webchat:bernard'&&route.delivery==='catalog';}
  publishPreview(binding:ExecutionBinding,data:Frame){
   const ctx=this.executionContexts.forRequest(binding);
-  if(this.active?.id!==binding.id||ctx.prompt_status!=='ready')throw Error('execution_turn_not_ready');
+  if(this.active?.id!==binding.id||this.active.cancelRequested||ctx.prompt_status!=='ready')throw Error('execution_turn_not_ready');
   if(ctx.mode!=='user'||!this.streamRoute(this.route(ctx.origin.channel)))throw Error('main_preview_route_denied');
   const run=this.steer.get(binding.id);
   if(run){
@@ -277,27 +308,68 @@ export class MainIngress {
   });
  }
  private answer(peer:Peer,command:Frame,data?:Frame,error?:string){peer.send({type:'response',id:command.id,command:command.type,success:!error,...(error?{error}:{data:data||{}})});}
+ private async cancelRequest(peer:Peer,command:Frame){
+  if(!this.streamRoute(peer.route))throw Error('main_cancel_route_denied');
+  const id=command.request_id;
+  if(typeof id!=='string'||!/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(id))throw Error('main_cancel_target_required');
+  if(command.runtime_epoch!==undefined&&command.runtime_epoch!==this.stream.epoch)throw Error('main_cancel_stale');
+  const row=this.o.db.prepare('SELECT route,kind,status,approved,payload FROM main_turns WHERE id=?').get(id);
+  if(!row||row.kind!=='user'||parse(row.payload).type!=='prompt'||!this.streamRoute(this.route(String(row.route)))||row.route!==peer.route.channel)throw Error('main_cancel_target_denied');
+  const input=this.o.db.prepare("SELECT execution_id,status FROM main_inputs WHERE input_id=? AND status!='fallback' ORDER BY seq DESC LIMIT 1").get(id);
+  const executionId=String(input?.execution_id||id);
+  if(command.execution_id!==undefined&&command.execution_id!==executionId)throw Error('main_cancel_stale');
+  if(row.status==='cancelled')return {request_id:id,execution_id:executionId,runtime_epoch:this.stream.epoch,status:'cancelled'};
+  if(row.status==='pending'&&!input){
+   const payload=parse(row.payload);payload.execution={id,runtimeEpoch:this.stream.epoch,state:'cancelled',tools:[]};
+   this.o.db.prepare("UPDATE main_turns SET status='cancelled',payload=?,error='main_cancelled_before_start' WHERE id=? AND status='pending'").run(JSON.stringify(payload),id);
+   this.owners.delete(id);return {request_id:id,runtime_epoch:this.stream.epoch,status:'cancelled'};
+  }
+  const active=this.active;
+  if(!active||active.id!==executionId||active.settled||Number(row.approved)>0||!['running','steering'].includes(String(row.status)))throw Error('main_cancel_stale');
+  const root=this.o.db.prepare('SELECT route,status FROM main_turns WHERE id=?').get(executionId);
+  if(root?.route!==peer.route.channel||root.status!=='running'||!this.stream.matches(executionId))throw Error('main_cancel_stale');
+  // A steered request is part of the active execution, not an independent queue
+  // entry. Require that explicit execution target before stopping the whole run.
+  if(id!==executionId&&command.execution_id!==executionId)throw Error('main_cancel_execution_required');
+  if(!active.cancelRequested){
+   active.cancelRequested=true;this.steer.requestCancel(executionId);this.stream.requestCancel(executionId);
+   if(active.started)active.cancelPromise=this.o.runner.control({type:'abort'});
+  }
+  await active.cancelPromise;
+  const saved=this.o.db.prepare('SELECT status FROM main_turns WHERE id=?').get(executionId);
+  return {request_id:id,execution_id:executionId,runtime_epoch:this.stream.epoch,status:saved?.status==='cancelled'?'cancelled':saved?.status==='failed'?'failed':'cancelling'};
+ }
  private async command(peer:Peer,command:Frame){
   try{
+   if(command.type==='branch_activity'){
+    const route=this.route(peer.route.channel);
+    if(this.stopping||!this.streamRoute(route)||!this.branchActivity||typeof command.scope!=='string'||!/^[0-9a-f]{64}$/.test(command.scope))throw Error('branch_activity_unavailable');
+    this.answer(peer,command,this.branchActivity({project:this.o.project,channel:route!.origin,session:command.scope},command.open,command.watch));return;
+   }
    if(command.type==='get_state'){
     const state=await this.o.runner.state();
     this.answer(peer,command,{...state,isStreaming:!peer.deferred&&[...this.owners.values()].includes(peer)});return;
    }
    if(command.type==='prompt'){
     if(typeof command.message!=='string'||Buffer.byteLength(JSON.stringify(command))>48*1024*1024)throw Error('invalid_main_prompt');
-    // A frontend may retain one UUID across retries after a lost receipt. The
-    // caller's ID is the deduplication key; message text is never compared.
+    // A lost receipt retries the exact original text and reference, never a new
+    // payload hidden behind the old UUID. Do not re-resolve a duplicate reference.
+    const reading=readingReference(command.readingContext);
+    if(reading&&peer.route.delivery!=='catalog')throw Error('artifact_reading_route_denied');
     const requested=command.request_id;
     if(requested!==undefined&&(typeof requested!=='string'||!/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(requested)))throw Error('invalid_main_request_id');
     const id=requested||randomUUID();
     const existing=requested&&this.o.db.prepare('SELECT route,payload,status FROM main_turns WHERE id=?').get(id);
     if(existing){
      if(this.route(String(existing.route))?.origin!==peer.route.origin||parse(existing.payload).type!=='prompt')throw Error('main_request_id_unavailable');
+     const original=parse(existing.payload);
+     if(original.message!==command.message||!sameReadingReference(original.readingContext,reading))throw Error('main_request_payload_changed');
      this.answer(peer,command,{request_id:id,delivery:peer.deferred?'deferred':'stream',duplicate:true,status:existing.status});return;
     }
     this.o.db.prepare('INSERT INTO main_routes(origin,channel) VALUES(?,?) ON CONFLICT(origin) DO UPDATE SET channel=excluded.channel').run(peer.route.origin,peer.route.channel);
     const accepted=(this.o.now||Date.now)();
-    const payload:Frame={type:'prompt',message:command.message,images:command.images||[],accepted_time_valid:Number.isSafeInteger(accepted)&&accepted>=0,...(peer.deferred?{reply_mode:'deferred'}:{})};
+    const readingContext=this.artifacts.freezeReading(reading,this.o.project);
+    const payload:Frame={type:'prompt',message:command.message,...(readingContext?{readingContext}:{}),images:command.images||[],accepted_time_valid:Number.isSafeInteger(accepted)&&accepted>=0,...(peer.deferred?{reply_mode:'deferred'}:{})};
     this.o.db.prepare("INSERT INTO main_turns(id,route,kind,payload,status,created) VALUES(?,?,'user',?,'pending',?)")
      .run(id,peer.route.channel,JSON.stringify(payload),Number.isSafeInteger(accepted)?accepted:0);
     const native=this.userInputHandler?.({role:'front',project:this.o.project,channel:peer.route.origin},command.message);
@@ -312,6 +384,9 @@ export class MainIngress {
     if(command._requestId)this.answer(peer,{...command,id:command._requestId});return;
    }
    if(command.type==='abort'){
+    if(command.request_id!==undefined||peer.route.delivery==='catalog'){
+     this.answer(peer,command,await this.cancelRequest(peer,command));return;
+    }
     for(const [id,owner] of this.owners){
      if(owner!==peer||id===this.active?.id)continue;
      // An input already attached to a run is not a cancellable queue item.
@@ -443,10 +518,11 @@ export class MainIngress {
    if(catalog&&payload.decision.send)payload.delivered=['text'];
    const ctx=this.executionContexts.read(id);
    this.notifications.commit(ctx,payload,payload.decision);
+   this.artifacts.publish(ctx,payload.decision.artifact_publications||[]);
    const message_ids:string[]=[];
    for(const [index,m] of (payload.decision.team_messages||[]).entries()){
     const related=(payload.delivery_ids||[]).map((delivery:number)=>String(db.prepare('SELECT message_id FROM team_deliveries WHERE delivery_id=?').get(delivery)!.message_id));
-    const attachments=(payload.notice?.attachments||payload.attachments||[]).filter((a:any)=>m.attachment_ids.includes(a.id));
+    const attachments=(this.attachmentPool(payload)).filter((a:any)=>m.attachment_ids.includes(a.id));
     const message=this.team.accept({producer_key:eventKey('main-result',ctx.session_id||id,ctx.turn_id||id,index),sender_kind:'main',execution_context_id:id,origin:ctx.origin,kind:'message',background:m.background,message:m.message,attachments,
      related_message_ids:related,in_reply_to:related.length===1?related[0]:undefined});
     if(m.work)putWorkOrder(db,'message:'+message,m.work,attachments);
@@ -592,7 +668,7 @@ export class MainIngress {
    for(const aid of decision.attachment_ids){
     if(payload.delivered.includes(aid))continue;
     if(!valid()){obsolete();return;}
-    const attachment=(payload.notice?.attachments||payload.attachments||[]).find((a:Frame)=>a.id===aid);
+    const attachment=(this.attachmentPool(payload)).find((a:Frame)=>a.id===aid);
     if(!attachment||hash(readFileSync(attachment.path))!==attachment.sha256)throw new NoticeError('attachment_snapshot_changed');
     await this.o.deliver(route.channel,'',[attachment]);commit(aid);
    }
@@ -645,7 +721,7 @@ export class MainIngress {
     const owner=this.owners.get(id),peer=owner?.deferred?undefined:owner;
     const deferred=payload.reply_mode==='deferred';
     let failure:string|undefined;
-    let runStatus:'completed'|'failed'='failed',runError:unknown;
+    let runStatus:'completed'|'failed'='failed',runError:unknown,cancelled=false;
     this.active={id,peer:owner,ui:new Set()};
     try{
      this.o.db.prepare("UPDATE main_turns SET status='running' WHERE id=?").run(id);
@@ -659,15 +735,22 @@ export class MainIngress {
      const envelopes=(payload.delivery_ids||[]).map((delivery:number)=>deliveryText(this.o.db.prepare('SELECT * FROM team_deliveries WHERE delivery_id=?').get(delivery))).join('\n\n');
      const nativeResult=payload.native_interaction_result;
      const nativeNote=nativeResult?.handled?'\n\n[BERNARD_NATIVE_REPLY_RESULT]\n'+JSON.stringify(nativeResult)+'\n此结果由已认证的真人输入入口产生。accepted=true仅表示已将该答复交还仍存活的原生回调，不表示操作已执行或任务完成；失败应说明该请求不可用。不要对此答复再次派单、恢复任务或自行批准其他请求。':'';
-     const deliveryNote=route.channel==='internal:main'?'\n[BERNARD_MAIN_DELIVERY]\n本轮没有绑定外部收件渠道，只能在原授权内进行内部协调；不选择外发附件，最终只输出NO_REPLY。不得猜测收件人或沿用其他轮次的渠道。':route.delivery==='catalog'?'\n[BERNARD_MAIN_DELIVERY]\n本轮回复由独立 Webchat 读取已批准正文，写入后即可交付，不经过 Connect 或 IM。本渠道当前只支持文字，不选择外发附件；有附件需求时在正文说明本渠道未提供附件。':'';
+     const deliveryNote=route.channel==='internal:main'?'\n[BERNARD_MAIN_DELIVERY]\n本轮没有绑定外部收件渠道，只能在原授权内进行内部协调；不选择外发附件，最终只输出NO_REPLY。不得猜测收件人或沿用其他轮次的渠道。':route.delivery==='catalog'?'\n[BERNARD_MAIN_DELIVERY]\n本轮回复由独立 Webchat 读取已批准正文，写入后即可交付，不经过 Connect 或 IM。本渠道不发送通用附件，不选择attachment_ids；正式产物通过bernard_artifacts保存并用main_actions.artifact_publications批准，正文可给出稳定href供阅读和下载。':'';
      const ihubManager=!!this.o.ihubManager&&iHubManagerAllowed(row.kind,payload);
      const ihubRoute=iHubManagerRoute(n);
      const ihubNote=ihubManager&&ihubRoute?'\n[BERNARD_IHUB_MANAGER_REVIEW]\n这是 broker 绑定的路由待裁决回合。请为本事项给出建议，建议将由 sRouter 执行。':'';
-     const prompt=(envelopes?envelopes+'\n\n':'')+(input?payload.message+nativeNote+deliveryNote:this.reviewRules+deliveryNote+ihubNote+'\n'+JSON.stringify({...facts,background:n.background}));
+     const prompt=(envelopes?envelopes+'\n\n':'')+(input?payload.message+readingContextNote(payload.readingContext)+nativeNote+deliveryNote:this.reviewRules+deliveryNote+ihubNote+'\n'+JSON.stringify({...facts,background:n.background}));
      const streaming=row.kind==='user'&&this.streamRoute(route);
      if(streaming)this.stream.begin(id);
      this.o.prepare(route,prompt,{id,mode,execution,...(scheduled?{scheduled:true as const}:{}),...(ihubManager?{ihubManager:true as const}:{})});
      const text=await this.o.runner.run({type:'prompt',message:prompt,images:payload.images||[]},frame=>{
+      if(frame.type==='agent_start'&&this.active?.id===id){
+       this.active.started=true;
+       // Cancellation can race initial Pi startup. Do not send abort before
+       // prompt acceptance and then accidentally start an uncancelled prompt.
+       if(this.active.cancelRequested&&!this.active.cancelPromise){this.active.cancelPromise=this.o.runner.control({type:'abort'});void this.active.cancelPromise.catch(()=>{});}
+      }
+      if(frame.type==='agent_settled'&&this.active?.id===id)this.active.settled=true;
       if(streaming&&this.stream.matches(id))this.stream.activity(frame);
       if(frame.type==='agent_end'){
        const last=(frame.messages||[]).filter((m:Frame)=>m.role==='assistant').at(-1);
@@ -677,6 +760,7 @@ export class MainIngress {
       if(row.kind==='user'&&!deferred)this.visible(peer,frame);
       if((row.kind!=='user'||deferred)&&frame.type==='extension_ui_request'&&['select','confirm','input','editor'].includes(frame.method))void this.o.runner.control({type:'extension_ui_response',id:frame.id,cancelled:true}).catch(()=>{});
      });
+     if(this.active?.cancelRequested)throw Error(this.active.settled?'main_turn_cancelled':'main_cancel_unconfirmed');
      const assembled=this.o.validatePrompt?.(id)||{ok:true,session_id:'',turn_id:''};
      if(!this.o.validatePrompt||!assembled.ok)this.executionContexts.assembled(id,assembled.session_id,assembled.turn_id,assembled.ok);
      if(!assembled.ok||failure||this.executionContexts.read(id).prompt_status!=='ready')throw new NoticeError('main_prompt_or_turn_failed');
@@ -685,9 +769,10 @@ export class MainIngress {
      const latest=parse(this.o.db.prepare('SELECT payload FROM main_turns WHERE id=?').get(id)!.payload);
      payload.actions=latest.actions;payload.actions_version=latest.actions_version;payload.actions_required=latest.actions_required;
      payload.ihub_management=latest.ihub_management;
+     payload.attachments=latest.attachments;
      const handedOff=scheduled&&this.hasScheduledHandoff(id);
      const finalText=handedOff?'NO_REPLY':streaming?this.stream.finalText(id,text):text;
-     payload.decision=parseMainDecision(finalText,payload.notice?.attachments||payload.attachments||[],latest.actions||{});
+     payload.decision=parseMainDecision(finalText,this.attachmentPool(payload),latest.actions||{});
      if(scheduled&&!handedOff&&!payload.decision.send)throw new NoticeError('scheduled_main_handoff_required');
      if(payload.decision.send&&route.channel==='internal:main')throw new NoticeError('main_external_route_unbound');
      payload.delivered=[];
@@ -705,11 +790,16 @@ export class MainIngress {
      }
      this.deliverReady();
     }catch(error){
-     if(row.kind==='user'&&this.streamRoute(route))this.stream.complete(id,false);
+     cancelled=!!this.active?.cancelRequested&&this.active.settled===true;
+     if(row.kind==='user'&&this.streamRoute(route))this.stream.complete(id,false,true,cancelled);
      runError=error;
      // A saved decision, including silence, is immutable even if event emission fails.
      const saved=this.o.db.prepare('SELECT approved FROM main_turns WHERE id=?').get(id);
      if(Number(saved?.approved)>0){runStatus='completed';runError=undefined;continue;}
+     if(cancelled){
+      this.o.db.prepare("UPDATE main_turns SET status='cancelled',error='main_turn_cancelled',due=0 WHERE id=? AND status='running'").run(id);
+      continue;
+     }
      this.o.db.prepare("UPDATE main_turns SET status='failed',error=?,attempts=attempts+1,due=0 WHERE id=? AND status='running'").run(String((error as Error).message).slice(0,500),id);
      if(input&&deferred&&(!scheduled||!this.hasScheduledHandoff(id))){
       // Fault feedback is separate from a model decision, never a false silent success.
@@ -723,7 +813,16 @@ export class MainIngress {
      }else if(!deferred)this.fault(row,payload);
 
     }finally{
-     this.steer.finish(id,runStatus==='completed');
+     this.steer.finish(id,runStatus==='completed',cancelled);
+     const execution=this.stream.trace(id);
+     if(execution){
+      // Persist only the already constructed public whitelist, alongside the
+      // existing turn. Never store native args/results as a browser trace.
+      for(const target of [id,...this.o.db.prepare("SELECT input_id FROM main_inputs WHERE execution_id=? AND version>1 AND status!='fallback'").all(id).map(input=>String(input.input_id))]){
+       const stored=this.o.db.prepare('SELECT payload FROM main_turns WHERE id=?').get(target);if(!stored)continue;
+       this.o.db.prepare('UPDATE main_turns SET payload=? WHERE id=?').run(JSON.stringify({...parse(stored.payload),execution}),target);
+      }
+     }
      for(const input of this.o.db.prepare("SELECT input_id FROM main_inputs WHERE execution_id=? AND version>1 AND status!='fallback'").all(id)){
       const recipient=this.owners.get(String(input.input_id));
       if(recipient&&!recipient.deferred&&!recipient.socket.destroyed){

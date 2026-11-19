@@ -79,7 +79,7 @@ test('catalog background approval completes without a frontend or Connect while 
   const row=f.ingress.status(ack.event_id)!;
   assert(Number(row.approved)>0);assert.equal(row.attempts,0);
   assert.deepEqual(JSON.parse(row.payload).delivered,['text']);
-  assert.match(f.runner.calls[0].message,/独立 Webchat/);assert.match(f.runner.calls[0].message,/只支持文字/);
+  assert.match(f.runner.calls[0].message,/独立 Webchat/);assert.match(f.runner.calls[0].message,/不发送通用附件/);
   assert.equal(f.external.length,0);
   for(const channel of ['feishu:owner','bridge:web:synthetic']){
    const legacy=f.ingress.enqueue({notification_id:channel,project:'synthetic',session_key:channel,kind:'completed',message:'Synthetic legacy result'});

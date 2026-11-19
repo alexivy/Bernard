@@ -67,6 +67,7 @@ workspaces/
 *.tgz
 *.bundle
 
+.DS_Store
 .idea/
 .local/
 AGENTS.md

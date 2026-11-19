@@ -100,7 +100,7 @@ test('invalid message bodies, query fields and unsupported control endpoints can
   const id=randomUUID(),accepted=await f.http('/api/messages',{method:'POST',headers,value:{id,text:'  visible user text  '}});
   assert.equal(accepted.status,200);assert.equal(JSON.parse(accepted.text).message.text,'visible user text');
   const duplicate=await f.http('/api/messages',{method:'POST',headers,value:{id,text:'changed duplicate text'}});
-  assert.equal(JSON.parse(duplicate.text).message.text,'visible user text');assert.equal(f.calls.length,1);
+  assert.equal(duplicate.status,409);assert.equal(JSON.parse(duplicate.text).code,'WEBCHAT_REQUEST_CONFLICT');assert.equal(f.calls.length,1);
 });
 
 test('receipt mismatch and internal failures remain retryable without exposing raw errors; close owns only injected resources',async t=>{
@@ -143,7 +143,9 @@ test('multiple HTTP sessions share one broker connection and a lost HTTP receipt
   const lost=fetch(app.base+'/api/messages',{method:'POST',signal:abort.signal,headers:{cookie:first.cookie,origin:app.base,'content-type':'application/json'},body:JSON.stringify({id,text:'original before lost HTTP receipt'})}).catch(error=>error);
   await until(()=>!!db.prepare('SELECT 1 FROM main_turns WHERE id=?').get(id));abort.abort();assert.equal((await lost).name,'AbortError');
   const restored=await app.http('/api/messages',{method:'POST',headers:{cookie:second.cookie},value:{id,text:'changed retry text'}});
-  assert.equal(restored.status,200);assert.equal(JSON.parse(restored.text).message.text,'original before lost HTTP receipt');
+  assert.equal(restored.status,409);assert.equal(JSON.parse(restored.text).code,'WEBCHAT_REQUEST_CONFLICT');
+  const retried=await app.http('/api/messages',{method:'POST',headers:{cookie:second.cookie},value:{id,text:'original before lost HTTP receipt'}});
+  assert.equal(retried.status,200);assert.equal(JSON.parse(retried.text).message.text,'original before lost HTTP receipt');
   assert.equal(db.prepare('SELECT count(*) AS count FROM main_turns WHERE id=?').get(id).count,1);assert.equal(submissions,5);
   const history=await app.http('/api/messages',{headers:{cookie:second.cookie}});assert.equal(JSON.parse(history.text).messages.length,5);
   assert(!history.text.includes('synthetic-private-ingress-token'));

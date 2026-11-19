@@ -3,7 +3,7 @@ import type {Frame} from './main-pi.ts';
 
 export function conversationCommand(frame:Frame):Frame{
  const p=frame.params||{};
- const types:Record<string,string>={state:'get_state',submit:'prompt',cancel:'abort',respond:'extension_ui_response',commands:'get_commands',models:'get_available_models',stats:'get_session_stats'};
+ const types:Record<string,string>={state:'get_state',submit:'prompt',cancel:'abort',branch_activity:'branch_activity',respond:'extension_ui_response',commands:'get_commands',models:'get_available_models',stats:'get_session_stats'};
  const type=types[frame.method]||'unsupported';
  return {...p,id:frame.id,type,...(type==='prompt'?{message:p.text,images:p.images||[]}:{}),
   ...(type==='extension_ui_response'?{id:p.interaction_id}:{}),_requestId:frame.id,_method:frame.method};

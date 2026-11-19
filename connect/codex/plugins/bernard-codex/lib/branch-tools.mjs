@@ -7,12 +7,16 @@ import {loadEntry,openMemory} from './backend.mjs';
 import {ROOT} from './config.mjs';
 import {ToolFailure,safeErrorText} from '../../../../../core/agent/src/tool-errors.ts';
 import {reviewToolWrite} from '@bernard/mem';
+import {HTML_LIMITS,HTML_BASE64_LIMIT} from '../../../../../core/agent/runtime/artifact-html.mjs';
 
 const object=(properties,required=[])=>({type:'object',properties,required,additionalProperties:false});
 const string={type:'string'},integer={type:'integer',minimum:0};
 const extra=[
-  {name:'bernard_branch_status',description:'报告重要进展、提问或附件，背景和内容交Bernard路由；不选择收件人。正常完成直接最终答复。',inputSchema:object({
+  {name:'bernard_branch_status',description:'报告重要进展、提问或附件，背景和内容交Bernard路由；不选择收件人。kind=artifact的candidate用title、summary及Markdown content；format=html时可用单页content或files:[{path,content或base64}]，entry默认index.html。更新带artifact_id和expected_revision，仅main审阅批准后公开；公开不等于联网执行许可。正常完成直接最终答复。',inputSchema:object({
     kind:{enum:['progress','question','artifact']},background:string,message:string,phase:string,
+    candidate:object({artifact_id:string,expected_revision:integer,title:{type:'string',maxLength:160},summary:{type:'string',maxLength:1000},content:{type:'string',maxLength:128000},
+      format:{type:'string',enum:['markdown','html']},entry:{type:'string',maxLength:HTML_LIMITS.path},files:{type:'array',maxItems:HTML_LIMITS.files,
+        items:object({path:{type:'string',maxLength:HTML_LIMITS.path},content:{type:'string',maxLength:HTML_LIMITS.bytes},base64:{type:'string',maxLength:HTML_BASE64_LIMIT}},['path'])}},['title','summary']),
     attachments:{type:'array',maxItems:8,items:object({kind:{enum:['image','file']},path:string,name:string},['kind','path'])}},['kind','background','message'])},
   {name:'bernard_review_read',description:'读取复盘所需的本地原文件；按offset分页，不执行文件。',inputSchema:object({path:string,offset:integer,limit:{type:'integer',minimum:1,maximum:20000}},['path'])},
   {name:'bernard_verified_tool',description:'把已有成功证据且已读取核对的脚本或模板原样保存到实例工具目录；不执行或改写原件，不能保存推测工具。',inputSchema:object({source_path:string,relative_path:string},['source_path','relative_path'])},
@@ -28,7 +32,7 @@ function validate(schema,value,label='arguments'){
   }else if(schema.type==='array'){
     if(!Array.isArray(value)||value.length>(schema.maxItems??Infinity))throw new ToolFailure('INVALID_ARGUMENTS',label+'需要符合工具契约的数组。',{effect:'none'});
     for(const item of value)validate(schema.items,item,label+'[]');
-  }else if(schema.type==='string'&&(typeof value!=='string'||value.length>80000)||schema.type==='integer'&&
+  }else if(schema.type==='string'&&(typeof value!=='string'||value.length>(schema.maxLength??80000))||schema.type==='integer'&&
     (!Number.isSafeInteger(value)||value<(schema.minimum??0)||value>(schema.maximum??Number.MAX_SAFE_INTEGER)))
     throw new ToolFailure('INVALID_ARGUMENTS',label+'类型或长度不正确。',{effect:'none'});
 }

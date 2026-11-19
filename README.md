@@ -68,6 +68,8 @@ Bernard-mem 是与任务台账分离的独立 Node 库和 CLI，不依赖启动 
 
 在运行目录执行 `/absolute/path/to/Bernard/start.sh --with-ui`，可随实例一起启动 Observer（9830）和 Webchat（9840）。两个页面均监听本机，请打开终端打印的临时访问地址。按 Ctrl+C 一起停止。
 
+HTML 产物的本机交互预览默认关闭。需要时在运行目录执行 `/absolute/path/to/Bernard/start.sh --with-ui --local-html-preview`，仅为本次启动的 Webchat 开启；登录后仍须手动打开已发布的固定版本，仅限不含私有数据或凭据的自包含单页 HTML。详见 [Webchat 本机预览与浏览器限制](connect/webchat/README.md#本机阅读区自包含单页)。
+
 默认链路为原版 pi-connect → `pi-connect-adapter` → broker → 唯一 main；所有已绑定 IM 和 Web 接续该 main，后台结果经审阅后按原事项渠道投递。Router、branch 和 A2A 沿用原路径。纯 Web 启动仍被当前原版限制，至少需一个 IM；旧 Connect 托管模式不再使用。Web 使用原版页面，暂不提供旧 SOUL 名称定制和全量交流聚合。原版 Web/bridge 监听所有接口，WEB_HOST 仅用于访问及健康检查，部署前须配置网络访问控制。
 
 可另行启动本机只读 [Bernard Observer](connect/observer/README.md)：在源码目录执行 `npm run observer -- --root /absolute/run-directory`，查看三种 branch 的已保存工作过程、Broker / Router / Main 的消息流转，以及选定共享根中的当前 Bernard-mem 知识、笔记和 Topic（独立启动 Observer 时也须传入同一 `BERNARD_MEM_MEMORY_ROOT`）。运行记录复用 `ExecutionContext` 并按精确 ID 关联，Main 原生过程限定到对应单轮；旧上下文字段或历史关联缺失时明确显示缺口，其他已有业务信息仍可查看，模型处理完成与外部交付分别记录。运行列表只筛选 ID、类型、状态等轻量元数据，不检索正文。记忆支持 `& | ! ()` 布尔条件召回；列表及详情分区每页 20 项、原生过程每页 30 条、预览 600 字符、正文按需最多 16000 字符。用 `npm run observer -- --demo` 可预览合成数据；观察台不编辑记忆、不启动或控制任务，不并入默认服务。

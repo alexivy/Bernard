@@ -2,10 +2,12 @@ import {DatabaseSync} from 'node:sqlite';
 import {lstatSync,realpathSync} from 'node:fs';
 import {join,resolve} from 'node:path';
 import {createHash} from 'node:crypto';
+import {ARTIFACT_LIMITS,ARTIFACT_ID,listPublishedArtifacts,readPublishedArtifact,readingReference} from '../../../core/agent/runtime/artifact-reader.mjs';
+import {cleanExecution} from '../frontend/stream.mjs';
 
 export const CATALOG_LIMITS=Object.freeze({messages:50,statuses:300,pageBytes:1024*1024,textChars:262144,textBytes:768*1024});
 export const DEFAULT_WEB_ROUTES=Object.freeze(['webchat:bernard','bridge:web:bernard','bridge:web-admin:bernard']);
-const statusFor=value=>['failed','interrupted','cancelled','steer_blocked'].includes(value)?'failed':
+const statusFor=value=>value==='cancelled'?'cancelled':['failed','interrupted','steer_blocked'].includes(value)?'failed':
   ['decided','sending','delivered','suppressed','completed'].includes(value)?'completed':
   ['pending','running','steering'].includes(value)?'accepted':'unknown';
 const safePayload="CASE WHEN json_valid(payload) THEN payload ELSE '{}' END";
@@ -120,9 +122,17 @@ export function createCatalog(instanceRoot,{allowedRoutes=DEFAULT_WEB_ROUTES}={}
   }
   function message(row){
     const role=row.role_order===0?'user':'assistant',expression=role==='user'?userText:assistantText;
-    const value=db.prepare(`SELECT substr(${expression},1,?) AS text FROM main_turns WHERE rowid=?`).get(CATALOG_LIMITS.textChars+1,row.rid).text;
-    const clipped=clippedText(value);
-    return {id:role==='user'?row.id:'assistant:'+row.id,role,text:clipped.text,createdAt:new Date(row.created).toISOString(),status:statusFor(row.status),requestId:row.id,...(clipped.truncated?{truncated:true}:{})};
+    const value=db.prepare(`SELECT substr(${expression},1,?) AS text,substr(${json('$.readingContext')},1,4096) AS reading,substr(${json('$.execution')},1,131072) AS execution FROM main_turns WHERE rowid=?`).get(CATALOG_LIMITS.textChars+1,row.rid);
+    const clipped=clippedText(value.text);
+    let readingContext;
+    if(role==='user'&&value.reading){try{
+      const ref=JSON.parse(value.reading);
+      if(ARTIFACT_ID.test(ref.artifactId)&&Number.isSafeInteger(ref.revision)&&ref.revision>0&&typeof ref.title==='string'&&ref.title.length<=ARTIFACT_LIMITS.title&&typeof ref.workId==='string'&&ref.workId.length<=1024)
+        readingContext={artifactId:ref.artifactId,revision:ref.revision,title:ref.title,workId:ref.workId};
+    }catch{}}
+    let execution;
+    if(value.execution){try{execution=cleanExecution(JSON.parse(value.execution));if(execution?.id!==row.id)execution=undefined;}catch{}}
+    return {id:role==='user'?row.id:'assistant:'+row.id,role,text:clipped.text,createdAt:new Date(row.created).toISOString(),status:statusFor(row.status),requestId:row.id,...(readingContext?{readingContext}:{}),...(execution?{execution}:{}),...(clipped.truncated?{truncated:true}:{})};
   }
   function fill(rows,limit){
     const selected=[];let bytes=4096;
@@ -143,8 +153,20 @@ export function createCatalog(instanceRoot,{allowedRoutes=DEFAULT_WEB_ROUTES}={}
     }
     return merged;
   }
+  function artifactRead(operation){return read(()=>{try{return operation();}catch(error){
+    if(['artifact_invalid_reference','artifact_invalid_query','artifact_invalid_cursor','artifact_invalid_reading_context'].includes(error.code))fail('WEBCHAT_INVALID_QUERY','产物查询参数或阅读引用无效。',400);
+    throw error;
+  }});}
   return {
     root,
+    listArtifacts(input={}){return artifactRead(()=>listPublishedArtifacts(db,input,source));},
+    getArtifact(id,revision){return artifactRead(()=>readPublishedArtifact(db,id,revision));},
+    resolveReadingContext(value){return artifactRead(()=>{
+      const ref=readingReference(value);if(!ref)return undefined;
+      const artifact=readPublishedArtifact(db,ref.artifactId,ref.revision,'bernard',{metadataOnly:true});
+      if(!artifact)fail('WEBCHAT_ARTIFACT_NOT_FOUND','产物尚未公开或版本不存在。',404);
+      return {...ref,title:artifact.title,workId:artifact.workId};
+    });},
     assertSource(){return read(()=>true);},
     listRecentStatuses(limit=CATALOG_LIMITS.statuses){
       if(!Number.isSafeInteger(limit)||limit<1||limit>CATALOG_LIMITS.statuses)

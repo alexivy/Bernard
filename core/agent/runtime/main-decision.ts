@@ -1,13 +1,15 @@
 import {NoticeError,NOTICE_TEXT_LIMIT,validateNoticeText} from './notice-contract.ts';
 import {parseWorkOrder,type WorkOrder} from './work-orders.ts';
 import type {NotificationUpdate} from './main-notifications.ts';
+import type {ArtifactPublication} from './artifacts.ts';
+import {artifactReference} from './artifact-reader.mjs';
 export type MainTeamMessage={background:string;message:string;attachment_ids:string[];work?:WorkOrder};
-export type MainActions={attachment_ids:string[];team_messages:MainTeamMessage[];notification_updates?:NotificationUpdate[];result_for?:string};
+export type MainActions={attachment_ids:string[];team_messages:MainTeamMessage[];artifact_publications?:ArtifactPublication[];notification_updates?:NotificationUpdate[];result_for?:string};
 export type MainDecision=MainActions&{send:boolean;message:string};
 /** Tool arguments select side effects; final assistant text is never parsed as control data. */
 export function parseMainActions(value:any,attachments:readonly {id:string}[]=[]):MainActions {
  const invalid=():never=>{throw new NoticeError('invalid_main_decision');};
- if(!value||Array.isArray(value)||typeof value!=='object'||Object.keys(value).some(k=>!['attachment_ids','team_messages','notification_updates','result_for'].includes(k)))return invalid();
+ if(!value||Array.isArray(value)||typeof value!=='object'||Object.keys(value).some(k=>!['attachment_ids','team_messages','notification_updates','result_for','artifact_publications'].includes(k)))return invalid();
  const known=new Set(attachments.map(a=>a.id));
  const ids=(v:any)=>{const a=v===undefined?[]:v;if(!Array.isArray(a)||new Set(a).size!==a.length||a.some((id:any)=>typeof id!=='string'||!known.has(id)))return invalid();return a as string[];};
  const selected=ids(value.attachment_ids);
@@ -30,7 +32,17 @@ export function parseMainActions(value:any,attachments:readonly {id:string}[]=[]
   });
  }
  if(value.result_for!==undefined&&!ref(value.result_for))return invalid();
- return {attachment_ids:selected,team_messages:messages,...(updates?{notification_updates:updates}:{}),...(value.result_for!==undefined?{result_for:value.result_for}:{})};
+ let publications:ArtifactPublication[]|undefined;
+ if(value.artifact_publications!==undefined){
+  if(!Array.isArray(value.artifact_publications)||value.artifact_publications.length>20)return invalid();
+  const seen=new Set<string>();
+  publications=value.artifact_publications.map((item:any)=>{
+   if(!item||typeof item!=='object'||Array.isArray(item)||Object.keys(item).sort().join(',')!=='artifact_id,revision'||item.revision===undefined||seen.has(item.artifact_id))return invalid();
+   try{artifactReference(item.artifact_id,item.revision);}catch{return invalid();}
+   seen.add(item.artifact_id);return {artifact_id:item.artifact_id,revision:item.revision};
+  });
+ }
+ return {attachment_ids:selected,team_messages:messages,...(publications?{artifact_publications:publications}:{}),...(updates?{notification_updates:updates}:{}),...(value.result_for!==undefined?{result_for:value.result_for}:{})};
 }
 export function parseMainDecision(text:string,attachments:readonly {id:string}[]=[],actions:unknown={}):MainDecision {
  if(typeof text!=='string'||text.length>NOTICE_TEXT_LIMIT)throw new NoticeError('invalid_main_reply');

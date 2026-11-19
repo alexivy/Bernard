@@ -22,6 +22,13 @@ class LauncherTests(unittest.TestCase):
             (root / 'config').mkdir()
             binary = root / 'synthetic-connect'
             binary.touch()
+            values = {**self.values(), 'BERNARD_CONNECT_BINARY': str(binary),
+                      'BERNARD_OBSERVER_TOKEN': 'synthetic-observer-0000000000',
+                      'BERNARD_WEBCHAT_TOKEN': 'synthetic-webchat-0000000000'}
+            (root / 'config/.env').write_text(''.join(f'{key}={value}\n' for key, value in values.items()))
+            env = {'PATH': os.environ.get('PATH', ''), 'BERNARD_MAIN_HOST': 'broker',
+                   'BERNARD_MAIN_INGRESS_TOKEN': 'synthetic-private-ingress', 'BERNARD_WEB_TOKEN': values['BERNARD_WEB_TOKEN']}
+            config = root / 'synthetic.toml'
             started, handlers = [], {}
 
             class Child:
@@ -57,19 +64,24 @@ class LauncherTests(unittest.TestCase):
                  patch.object(launcher.subprocess, 'Popen', side_effect=spawn), \
                  patch.object(launcher.signal, 'signal', side_effect=lambda kind, handler: handlers.update({kind: handler})), \
                  patch.object(launcher.os, 'killpg'), patch.object(launcher, 'save_json', side_effect=saved), \
+                 patch.object(launcher.os, 'umask'), patch.object(launcher.Path, 'cwd', return_value=root), \
+                 patch.object(launcher, 'require_dependencies'), patch.object(launcher, 'prepare', return_value=(env, config)), \
                  patch('builtins.print'):
-                launcher.supervise(root, {'BERNARD_CONNECT_BINARY': str(binary), 'BERNARD_WEB_TOKEN': 'synthetic-pcon-secret',
-                                          'BERNARD_OBSERVER_TOKEN': 'synthetic-observer-0000000000',
-                                          'BERNARD_WEBCHAT_TOKEN': 'synthetic-webchat-0000000000'},
-                                   {'PATH': os.environ.get('PATH', ''), 'BERNARD_MAIN_HOST': 'broker',
-                                    'BERNARD_MAIN_INGRESS_TOKEN': 'synthetic-private-ingress',
-                                    'BERNARD_WEB_TOKEN': 'synthetic-pcon-secret'}, root / 'synthetic.toml', with_ui=True)
-            self.assertEqual(len(started), 4)
-            for (command, options), service in zip(started[2:], ('observer', 'webchat')):
-                self.assertEqual(command[-2:], ['--root', str(root)])
-                self.assertEqual(command[1], str(SOURCE / f'connect/{service}/bin/{service}.mjs'))
-                self.assertEqual(options['cwd'], root)
-                self.assertEqual(options['env'], {'PATH': os.environ.get('PATH', '')})
+                flag = '--local-html-preview'
+                for args in ([], ['--with-ui'], ['--with-ui', flag]):
+                    with self.subTest(args=args), patch('sys.argv', ['start.sh', *args]):
+                        started.clear()
+                        launcher.main()
+                        self.assertEqual(len(started), 4 if args else 2)
+                        self.assertEqual([options['cwd'] for _, options in started], [root] * len(started))
+                        self.assertEqual([command[1] for command, _ in started if flag in command],
+                                         [str(SOURCE / 'connect/webchat/bin/webchat.mjs')] if flag in args else [])
+                        for (command, options), service in zip(started[2:], ('observer', 'webchat')):
+                            expected = [str(SOURCE / f'connect/{service}/bin/{service}.mjs'), '--root', str(root)]
+                            if service == 'webchat' and flag in args:
+                                expected.append(flag)
+                            self.assertEqual(command[1:], expected)
+                            self.assertEqual(options['env'], {'PATH': env['PATH']})
             with self.assertRaisesRegex(ValueError, 'BERNARD_OBSERVER_TOKEN'):
                 launcher.supervise(root, {'BERNARD_CONNECT_BINARY': str(binary), 'BERNARD_WEB_TOKEN': 'synthetic-pcon-secret'},
                                    {}, root / 'synthetic.toml', with_ui=True)
@@ -97,21 +109,31 @@ class LauncherTests(unittest.TestCase):
             result = subprocess.run([str(SOURCE / 'start.sh'), '--help'], cwd=tmp, capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn('--with-ui', result.stdout)
+            flag = '--local-html-preview'
+            self.assertIn(flag, result.stdout)
+            self.assertIn('仅与 --with-ui 一起使用', result.stdout)
+            self.assertIn('默认关闭', result.stdout)
+            for args in ([flag], ['--prepare', flag]):
+                with self.subTest(args=args):
+                    result = subprocess.run([str(SOURCE / 'start.sh'), *args], cwd=tmp, capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertIn('start.sh --with-ui --local-html-preview', result.stderr)
+                    self.assertEqual(list(Path(tmp).iterdir()), [])
             for other in ('--init', '--check', '--prepare', '--clean-only'):
                 with self.subTest(other=other):
                     result = subprocess.run([str(SOURCE / 'start.sh'), '--with-ui', other], cwd=tmp, capture_output=True, text=True)
                     self.assertEqual(result.returncode, 2, result.stderr)
                     self.assertEqual(list(Path(tmp).iterdir()), [])
 
-    def test_webchat_visibility_flags_are_explicit_and_preview_defaults_off(self):
+    def test_webchat_visibility_flags_are_explicit_and_preview_defaults_on(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
-            with patch.dict(os.environ, {'BERNARD_WEBCHAT_REPLY_PREVIEW': '1'}):
+            with patch.dict(os.environ, {'BERNARD_WEBCHAT_REPLY_PREVIEW': '0'}):
                 env = launcher.environment(root, {})
-                self.assertEqual(env['BERNARD_WEBCHAT_REPLY_PREVIEW'], '0')
+                self.assertEqual(env['BERNARD_WEBCHAT_REPLY_PREVIEW'], '1')
                 self.assertEqual(env['BERNARD_WEBCHAT_ACTIVITY'], '1')
-            env = launcher.environment(root, {'BERNARD_WEBCHAT_REPLY_PREVIEW': '1', 'BERNARD_WEBCHAT_ACTIVITY': '0'})
-            self.assertEqual(env['BERNARD_WEBCHAT_REPLY_PREVIEW'], '1')
+            env = launcher.environment(root, {'BERNARD_WEBCHAT_REPLY_PREVIEW': '0', 'BERNARD_WEBCHAT_ACTIVITY': '0'})
+            self.assertEqual(env['BERNARD_WEBCHAT_REPLY_PREVIEW'], '0')
             self.assertEqual(env['BERNARD_WEBCHAT_ACTIVITY'], '0')
             with self.assertRaises(ValueError):
                 launcher.environment(root, {'BERNARD_WEBCHAT_REPLY_PREVIEW': 'true'})

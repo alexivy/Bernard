@@ -1,4 +1,4 @@
-import { memo } from 'react';
+import { memo, useMemo } from 'react';
 import ReactMarkdown, { defaultUrlTransform, type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 
@@ -9,6 +9,14 @@ function safeUrl(url: string) {
   const scheme = /^([a-z][a-z0-9+.-]*):/i.exec(safe)?.[1]?.toLowerCase();
   return safe && (!scheme || ['http', 'https', 'mailto'].includes(scheme)) ? safe : undefined;
 }
+
+export function artifactReference(href: string) {
+  const match = /^\/artifacts\/([A-Za-z0-9_-]{1,160})\?revision=([1-9][0-9]*)$/.exec(href);
+  if (!match || !Number.isSafeInteger(Number(match[2]))) return null;
+  return { id: match[1], revision: Number(match[2]) };
+}
+
+type OpenArtifact = (id: string, revision: number) => void;
 
 const components: Components = {
   a: ({ href, title, children }) => href
@@ -27,9 +35,15 @@ const components: Components = {
 };
 const plugins = [remarkGfm];
 
-/** No raw-HTML parser or executable Markdown plugins; React escapes HTML as text. */
-export const MarkdownMessage = memo(function MarkdownMessage({ text }: { text: string }) {
+/** 不解析原始 HTML，外部图片也不在阅读时自动加载。 */
+export const MarkdownMessage = memo(function MarkdownMessage({ text, onOpenArtifact }: { text: string; onOpenArtifact?: OpenArtifact }) {
+  const renderers = useMemo<Components>(() => onOpenArtifact ? { ...components, a: ({ href, title, children }: React.ComponentPropsWithoutRef<'a'>) => {
+    const artifact = href && artifactReference(href);
+    return artifact ? <button className="artifact-link" onClick={() => onOpenArtifact(artifact.id, artifact.revision)}>
+      <span className="artifact-link-mark" aria-hidden="true">▤</span><span><strong>{children}</strong><small>产物 · v{artifact.revision}</small></span><span className="artifact-link-open">打开产物 ↗</span>
+    </button> : href ? <a href={href} title={title} target="_blank" rel="noreferrer noopener">{children}</a> : <span>{children}</span>;
+  } } : components, [onOpenArtifact]);
   return <div className="markdown-content">
-    <ReactMarkdown remarkPlugins={plugins} components={components} urlTransform={safeUrl}>{text}</ReactMarkdown>
+    <ReactMarkdown remarkPlugins={plugins} components={renderers} urlTransform={safeUrl}>{text}</ReactMarkdown>
   </div>;
 });

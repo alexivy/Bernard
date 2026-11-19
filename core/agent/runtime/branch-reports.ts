@@ -5,25 +5,28 @@ import type {TaskStore,Job} from '../src/store.ts';
 import type {Config} from '../src/config.ts';
 import {eventKey,digest,transaction} from './team-messages.ts';
 import {ExecutionContexts} from './execution-context.ts';
+import {Artifacts,type ArtifactCandidate} from './artifacts.ts';
 import {enqueueBranchNotice} from './branch-notices.ts';
 import {NOTICE_TEXT_LIMIT,validateNoticeText,snapshotAttachments} from './notice-contract.ts';
 
-export type BranchReport={kind:'progress'|'question'|'complete'|'failed'|'artifact';message:string;background?:string;phase?:string;attachments?:{kind:'image'|'file';path:string;name?:string}[]};
+export type BranchReport={kind:'progress'|'question'|'complete'|'failed'|'artifact';message:string;background?:string;phase?:string;candidate?:ArtifactCandidate;attachments?:{kind:'image'|'file';path:string;name?:string}[]};
 export type MessageContext={related?:string[];origin?:any};
 
 /** The broker owns report policy; native tools supply only business fields. */
 export class BranchReportHost {
   readonly store:TaskStore;
   readonly config:Config;
+  readonly artifacts:Artifacts;
   private contextForJob?:(job:Job)=>MessageContext|undefined;
   constructor(store:TaskStore,config:Config){
-    this.store=store;this.config=config;
+    this.store=store;this.config=config;this.artifacts=new Artifacts(store.db);
     store.db.exec(`CREATE TABLE IF NOT EXISTS branch_report_calls(producer_key TEXT PRIMARY KEY,payload_digest TEXT NOT NULL,report_id INTEGER NOT NULL,message_id TEXT);
       CREATE TABLE IF NOT EXISTS branch_reports(task_id TEXT,revision INTEGER,kind TEXT,message TEXT,phase TEXT,created INTEGER);`);
   }
   setContextResolver(resolve:(job:Job)=>MessageContext|undefined){this.contextForJob=resolve;}
   report(job:Job,sessionRef:string,callId:string,report:BranchReport,onQuestion?:(message:string)=>void,context?:MessageContext,producerScope=sessionRef){
-    if(!report||typeof report!=='object'||Array.isArray(report)||Object.keys(report).some(key=>!['kind','message','background','phase','attachments'].includes(key)))throw Error('branch_report_invalid_fields');
+    if(!report||typeof report!=='object'||Array.isArray(report)||Object.keys(report).some(key=>!['kind','message','background','phase','attachments','candidate'].includes(key)))throw Error('branch_report_invalid_fields');
+    if(report.candidate!==undefined&&report.kind!=='artifact')throw Error('branch_candidate_requires_artifact');
     if(!['progress','question','artifact'].includes(report.kind))throw Error('阶段状态格式无效。');
     validateNoticeText(report.message);
     if(!report.background?.trim())throw Error('team_background_required');
@@ -33,19 +36,33 @@ export class BranchReportHost {
       if(previous){
         if(previous.task_id!==job.id||previous.revision!==job.revision)throw Error('branch_report_binding_mismatch');
         if(previous.payload_digest!==fingerprint)throw Error('team_producer_payload_conflict');
-        return {created:false,result:{accepted:true,message_id:previous.message_id}};
+        const artifact=this.store.db.prepare('SELECT artifact_id,revision FROM artifact_calls WHERE producer_key=?').get('branch:'+key);
+        return {created:false,result:{accepted:true,message_id:previous.message_id,...(artifact?{artifact:this.artifacts.receipt(String(artifact.artifact_id),Number(artifact.revision))}:{})}};
       }
       const current=this.store.get(job.id);
       if(current?.status!=='running'||current.revision!==job.revision)throw Error('分支要求已变化，请停止旧执行。');
       if(!sessionRef||current.session_file!==sessionRef)throw Error('branch_report_session_mismatch');
       const saved=this.store.db.prepare('INSERT INTO branch_reports VALUES(?,?,?,?,?,?)').run(job.id,job.revision,report.kind,report.message,report.phase||'',Date.now());
       new ExecutionContexts(this.store.db).recordReport(job.id,job.revision,Number(saved.lastInsertRowid));
-      const messageId=this.notice(job,report,Number(saved.lastInsertRowid),key,context);
+      const artifact=report.candidate?this.artifacts.saveBranch(current,report.candidate,key):undefined;
+      let notice=report;
+      if(artifact){
+        const reference='\n\n待main审阅的候选产物（尚未公开）：'+JSON.stringify(artifact);
+        const marker='\n[阶段说明已截短，完整说明保留在分支报告账本。]';
+        let message=report.message;
+        if(message.length+reference.length>NOTICE_TEXT_LIMIT){
+          message=message.slice(0,NOTICE_TEXT_LIMIT-reference.length-marker.length).replace(/[\uD800-\uDBFF]$/,'')+marker;
+        }
+        // The original report is already durable; reserve space for the exact
+        // candidate reference rather than losing it or rolling back a valid save.
+        notice={...report,message:message+reference};
+      }
+      const messageId=this.notice(job,notice,Number(saved.lastInsertRowid),key,context);
       this.store.db.prepare('INSERT INTO branch_report_calls VALUES(?,?,?,?)').run(key,fingerprint,Number(saved.lastInsertRowid),messageId||null);
       if(report.kind==='question'){
         this.store.db.prepare("UPDATE tasks SET pause_reason='waiting_reply',waiting_message_id=? WHERE id=? AND revision=?").run(messageId||null,job.id,job.revision);
       }
-      return {created:true,result:{accepted:true,message_id:messageId}};
+      return {created:true,result:{accepted:true,message_id:messageId,...(artifact?{artifact}:{})}};
     });
     // Native interruption is irreversible; run it only after the report and its
     // reply correlation are durable, and never repeat it for a replayed tool call.
