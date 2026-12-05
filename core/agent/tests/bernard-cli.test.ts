@@ -5,10 +5,10 @@ import { mkdtempSync,writeFileSync,readFileSync,readdirSync,existsSync } from 'n
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { fakeResponses,routeReply } from './fake-responses.ts';
+import { fakeResponses } from './fake-responses.ts';
 
-test('Bernard launcher loads both plugins, smart-routes over RPC and executes a real native tool', {timeout:20000}, async()=>{
-  let main=0,worker=0,router=0,reviews=0;
+test('Bernard launcher loads both plugins, dispatches directly over RPC and executes a real native tool', {timeout:20000}, async()=>{
+  let main=0,worker=0,reviews=0;
   const server=await fakeResponses(p=>{
     if(JSON.stringify(p.input).includes('[BERNARD_MEMORY_REVIEW]')){
       const received=readdirSync(join(cwd,'sessions')).filter(name=>name.endsWith('.jsonl')).some(name=>
@@ -18,7 +18,6 @@ test('Bernard launcher loads both plugins, smart-routes over RPC and executes a 
       assert.ok(!p.tools?.some(tool=>['tada_tasks','bash'].includes(tool.name)));
       return {text:'没有新增可复用经验。'};
     }
-    if(p.tools?.some(tool=>tool.name==='tada_route')){router++;return routeReply(p,{target_id:'branch'});}
     if(p.model==='mock-main')return main++===0?{tool:{name:'tada_tasks',args:{op:'submit',title:'RPC文件验证',message:'写cli-proof.txt并返回路径'}}}:{text:'已受理文件任务。'};
     return worker++===0?{tool:{name:'write',args:{path:'cli-proof.txt',content:'Bernard native success'}}}:{text:'真实文件已写入。'};
   });
@@ -38,7 +37,7 @@ test('Bernard launcher loads both plugins, smart-routes over RPC and executes a 
     const dates=readdirSync(join(cwd,'branch'));assert.equal(dates.length,1);assert.match(dates[0],/^\d{8}$/);
     assert.equal(readFileSync(join(cwd,'branch',dates[0],id.slice(-12),'cli-proof.txt'),'utf8'),'Bernard native success');
     while(reviews<1){if(exited||Date.now()>end)throw Error('post-handoff review did not start');await new Promise(resolve=>setTimeout(resolve,20));}
-    assert.equal(main,2);assert.equal(router,1);assert.equal(worker,2);assert.equal(reviews,1);
+    assert.equal(main,2);assert.equal(worker,2);assert.equal(reviews,1);
     assert.ok(!JSON.stringify(notice.message).includes('没有新增可复用经验'));
   }finally{
     child.kill('SIGTERM');await Promise.race([endPromise,new Promise<void>(resolve=>setTimeout(()=>{child.kill('SIGKILL');resolve();},2000).unref())]);await server.close();

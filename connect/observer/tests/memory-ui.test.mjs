@@ -4,6 +4,7 @@ import {readFileSync} from 'node:fs';
 import vm from 'node:vm';
 
 const publicRoot=new URL('../public/',import.meta.url);
+const endpoint={version:1,generation:'0'.repeat(24),advertisedOrigin:'http://127.0.0.1:9830',apiBase:'/api/observer/'+('0'.repeat(24))+'/',instanceName:'Hybrid Super Agent'};
 function fixture(handler){
   const elements=new Map(),intervals=[],calls=[];
   class Element {
@@ -26,17 +27,17 @@ function fixture(handler){
   elements.get('topic-browser').open=true; // Mirrors the actual default-open HTML.
   for(const kind of ['user','assistant','thinking','tool','system']){const input=elements.get('event-kind-'+kind);input.value=kind;input.checked=['user','assistant'].includes(kind);}
   const document={hidden:false,activeElement:null,getElementById:id=>{if(!elements.has(id))throw Error('Missing DOM ID '+id);return elements.get(id);},createElement:tag=>new Element(tag),createTextNode:text=>String(text),addEventListener(){}};
-  const context={document,URLSearchParams,AbortController,TextDecoder,Intl,Date,Map,Set,console,location:{hash:'',pathname:'/',search:''},history:{replaceState(){}},sessionStorage:{getItem(){return null;},setItem(){},removeItem(){}},setTimeout,clearTimeout,setInterval:fn=>{intervals.push(fn);return intervals.length;},fetch:async(path,options)=>{calls.push(path);const result=await handler(path,options);return new Response(JSON.stringify(result?.data??result),{status:result?.status??200,headers:{'content-type':'application/json'}});}};
+  const context={document,URL,URLSearchParams,AbortController,TextDecoder,Intl,Date,Map,Set,console,location:{hash:'',origin:endpoint.advertisedOrigin},__BERNARD_OBSERVER_ENDPOINT__:endpoint,setTimeout,clearTimeout,setInterval:fn=>{intervals.push(fn);return intervals.length;},fetch:async(url,options)=>{const path=url.replace(endpoint.apiBase,'/api/');calls.push(path);const result=await handler(path,options);return new Response(JSON.stringify(result?.data??result),{status:result?.status??200,headers:{'content-type':'application/json'}});}};
   const memory=readFileSync(new URL('memory.js',publicRoot),'utf8').replace('export function createMemoryView','function createMemoryView');
   const flows=readFileSync(new URL('flows.js',publicRoot),'utf8').replace(/^import .*;\s*$/gm,'').replace('export function createFlowsView','function createFlowsView');
   const timeline=readFileSync(new URL('timeline.js',publicRoot),'utf8').replace('export function createTimeline','function createTimeline');
-  const app=readFileSync(new URL('app.js',publicRoot),'utf8').replace(/^import .*;\s*$/gm,'');
+  const app=readFileSync(new URL('app.js',publicRoot),'utf8').replace(/^import .*;\s*$/gm,'').replace(/\nconnect\(\);\s*$/,'');
   vm.runInNewContext(`${timeline}\nconst createMemoryView=(()=>{${memory};return createMemoryView;})();\nconst createFlowsView=(()=>{${flows};return createFlowsView;})();\n${app}\nglobalThis.testApp={state,connect,activateView,disconnect};`,context);
   return {elements,intervals,calls,app:context.testApp};
 }
 const documents=Array.from({length:23},(_,i)=>({id:'synthetic-'+i,kind:i%2?'notebook':'knowledge',title:'synthetic title '+i,introduction:'synthetic metadata',topics:['system#synthetic'],revision:1,updated:1}));
 const wait=async predicate=>{for(let i=0;i<30;i++){if(predicate())return;await new Promise(resolve=>setImmediate(resolve));}assert.fail('UI state did not settle');};
-async function connect(f){f.app.state.token='synthetic-token';await f.app.connect();await wait(()=>!f.app.state.taskController);}
+async function connect(f){await f.app.connect();await wait(()=>!f.app.state.taskController);}
 
 test('memory UI combines Topic conditions and bounds lists and continuously loads body chunks while suspending branch polling',async()=>{
   const f=fixture(path=>{

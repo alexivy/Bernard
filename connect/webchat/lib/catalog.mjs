@@ -1,9 +1,11 @@
+import {registerPublicReplyFilter} from '../../../core/agent/runtime/public-reply-filter.mjs';
 import {DatabaseSync} from 'node:sqlite';
 import {lstatSync,realpathSync} from 'node:fs';
 import {join,resolve} from 'node:path';
 import {createHash} from 'node:crypto';
 import {ARTIFACT_LIMITS,ARTIFACT_ID,listPublishedArtifacts,readPublishedArtifact,readingReference} from '../../../core/agent/runtime/artifact-reader.mjs';
 import {cleanExecution} from '../frontend/stream.mjs';
+import {createWebInputStore,publicWebInputs,WEB_INPUT_SHA} from '../../../core/agent/runtime/webchat-attachments.mjs';
 
 export const CATALOG_LIMITS=Object.freeze({messages:50,statuses:300,pageBytes:1024*1024,textChars:262144,textBytes:768*1024});
 export const DEFAULT_WEB_ROUTES=Object.freeze(['webchat:bernard','bridge:web:bernard','bridge:web-admin:bernard']);
@@ -14,8 +16,9 @@ const safePayload="CASE WHEN json_valid(payload) THEN payload ELSE '{}' END";
 const json=name=>`json_extract(${safePayload},'${name}')`;
 const jsonType=name=>`json_type(${safePayload},'${name}')`;
 const userText=json('$.message'),assistantText=json('$.decision.message');
-const userCondition=`${json('$.type')}='prompt' AND ${jsonType('$.message')}='text' AND length(${userText})>0`;
-const assistantCondition=`typeof(approved)='integer' AND approved BETWEEN 1 AND 9007199254740991 AND ${jsonType('$.decision.send')}='true' AND ${jsonType('$.decision.message')}='text' AND length(${assistantText})>0`;
+const privateTurn="kind='web_attachment'";
+const userCondition=`${jsonType('$.message')}='text' AND ((${json('$.type')}='prompt' AND length(${userText})>0) OR (${privateTurn} AND ${json('$.type')}='attachment_prompt'))`;
+const assistantCondition=`typeof(approved)='integer' AND approved BETWEEN 1 AND 9007199254740991 AND ${jsonType('$.decision.send')}='true' AND ${jsonType('$.decision.message')}='text' AND length(${assistantText})>0 AND CASE WHEN kind IN ('review','scheduled') THEN NOT bernard_withheld_reply(kind,${assistantText},${json('$.publicReplyVersion')}) ELSE 1 END`;
 const safeRow="typeof(id)='text' AND length(id) BETWEEN 1 AND 512 AND typeof(created)='integer' AND created BETWEEN 0 AND 8640000000000000 AND rowid BETWEEN 1 AND 9007199254740991";
 const fail=(code,message,status=503)=>{throw Object.assign(new Error(message),{code,status});};
 const encode=value=>Buffer.from(JSON.stringify(value)).toString('base64url');
@@ -23,6 +26,13 @@ const integer=value=>Number.isSafeInteger(value)&&value>=0;
 const pair=value=>Array.isArray(value)&&value.length===2&&value.every(integer);
 const fingerprint=value=>createHash('sha256').update(JSON.stringify(value)).digest('hex').slice(0,32);
 const compare=(left,right)=>left.created-right.created||left.rid-right.rid||left.role_order-right.role_order;
+const attachmentError=code=>({web_input_changed:'附件原件无法核对，未交给模型。',web_input_disabled:'Webchat 附件来源不可用，未处理附件。',
+  web_input_model_vision:'当前 main 模型或网关不支持图片，未生成回复。',web_input_model_transport:'当前 main 模型请求失败或超时，未生成回复。',
+  web_input_model_outcome_unknown:'上游处理结果未确认，系统已停止自动尝试。',
+  web_input_model_bad_request:'模型网关拒绝了附件请求（HTTP 400），未生成回复。',
+  web_input_model_destination:'模型目的地或授权范围已变化，已停止尝试。',
+  web_input_retry_exhausted:'附件问答已用完自动尝试预算，未生成回复。',
+  web_input_model_failed:'当前 main 模型没有返回可用的附件回复。',main_outcome_unknown:'服务中断，附件处理结果未确认；不会自动重跑。'})[code];
 
 function routesFor(value){
   if(!Array.isArray(value)||!value.length||value.length>8||value.some(route=>typeof route!=='string'||!route.length||route.length>200||/[\x00-\x20\x7f]/.test(route)||/^(?:internal|a2a):/.test(route)))
@@ -64,7 +74,7 @@ function clippedText(value){
  * time chooses between stream heads, but never defines a cursor boundary: late approval of
  * an old row must not hide intervening users when the browser reloads an evicted page.
  */
-export function createCatalog(instanceRoot,{allowedRoutes=DEFAULT_WEB_ROUTES}={}){
+export function createCatalog(instanceRoot,{allowedRoutes=DEFAULT_WEB_ROUTES,attachmentSubject}={}){
   const routes=routesFor(allowedRoutes);
   let root;
   try{
@@ -90,12 +100,21 @@ export function createCatalog(instanceRoot,{allowedRoutes=DEFAULT_WEB_ROUTES}={}
       return info;
     }catch(error){if(error.code?.startsWith('WEBCHAT_'))throw error;fail('WEBCHAT_NOT_CONNECTED','实例账本不存在或不可读取。');}
   }
-  const initial=paths(),source=fingerprint([root,initial.dev,initial.ino,initial.birthtimeMs,routes]);
+  if(attachmentSubject!==undefined&&!WEB_INPUT_SHA.test(attachmentSubject))fail('WEBCHAT_INVALID_SOURCE','附件主体无效。');
+  const inputStore=createWebInputStore(root);
+  const inputScope=attachmentSubject?`route='webchat:bernard' AND ${json('$.webSubject')}='${attachmentSubject}'`:'0';
+  // Both kinds occupy the assistant cursor, but an intermediate append has no decision or approval.
+  const parentTextCondition=`kind='parent_text' AND status='published' AND approved=0 AND (${inputScope}) AND ${jsonType('$.text')}='text' AND length(${json('$.text')})>0 AND ${jsonType('$.afterApproval')}='integer'`;
+  const published=`((kind!='parent_text' AND ${assistantCondition}) OR (${parentTextCondition}))`;
+  const sequence=`CASE WHEN kind='parent_text' THEN ${json('$.afterApproval')} ELSE approved END`;
+  const initial=paths(),source=fingerprint([root,initial.dev,initial.ino,initial.birthtimeMs,routes,...(attachmentSubject?[attachmentSubject]:[])]);
   let db,closed=false,invalidated=false;
   const same=info=>info.dev===initial.dev&&info.ino===initial.ino&&info.birthtimeMs===initial.birthtimeMs;
-  const routeCondition=`route IN (${routes.map(()=>'?').join(',')}) AND ${safeRow}`;
+  const reviewScope=attachmentSubject?`${json('$.webActivitySubject')}='${attachmentSubject}'`:'0';
+  const routeCondition=`route IN (${routes.map(()=>'?').join(',')}) AND ${safeRow} AND (${jsonType('$.webActivitySubject')} IS NULL OR ${jsonType('$.webActivitySubject')}='null' OR ${reviewScope}) AND ((${jsonType('$.webSubject')} IS NULL AND kind IS NOT 'web_attachment') OR (${inputScope}))`;
+  const publicError=attachmentSubject?`CASE WHEN ${privateTurn} THEN substr(error,1,64) ELSE NULL END AS error`:'NULL AS error';
   try{
-    db=new DatabaseSync(filename,{readOnly:true});
+    db=new DatabaseSync(filename,{readOnly:true});registerPublicReplyFilter(db);
     db.exec('PRAGMA query_only=ON; PRAGMA busy_timeout=100;');
     db.prepare('SELECT rowid,id,route,payload,status,created,approved FROM main_turns LIMIT 0').all();
     if(!same(paths()))fail('WEBCHAT_SOURCE_CHANGED','实例账本已被替换，请重新启动聊天服务。',409);
@@ -114,25 +133,41 @@ export function createCatalog(instanceRoot,{allowedRoutes=DEFAULT_WEB_ROUTES}={}
       fail('WEBCHAT_READ_FAILED','暂时无法读取聊天记录。');
     }
   }
-  const descriptor=(role,extra='')=>`SELECT rowid AS rid,id,created,substr(coalesce(status,''),1,48) AS status,approved,${role==='user'?0:1} AS role_order FROM main_turns WHERE ${routeCondition} AND ${role==='user'?userCondition:assistantCondition} ${extra}`;
+  const descriptor=(role,extra='')=>`SELECT rowid AS rid,id,kind,${publicError},created,substr(coalesce(status,''),1,48) AS status,${role==='user'?'0':sequence} AS pub_seq,${role==='user'?0:1} AS role_order FROM main_turns WHERE ${routeCondition} AND ${role==='user'?userCondition:published} ${extra}`;
   function upper(){
     const u=db.prepare(`SELECT max(rowid) AS n FROM main_turns WHERE ${routeCondition} AND ${userCondition}`).get(...routes).n||0;
-    const a=db.prepare(`SELECT approved,rowid AS rid FROM main_turns WHERE ${routeCondition} AND ${assistantCondition} ORDER BY approved DESC,rowid DESC LIMIT 1`).get(...routes);
-    return {v:1,kind:'live',source,u,a:a?[a.approved,a.rid]:[0,0]};
+    const a=db.prepare(descriptor('assistant')+' ORDER BY pub_seq DESC,rid DESC LIMIT 1').get(...routes);
+    return {v:1,kind:'live',source,u,a:a?[a.pub_seq,a.rid]:[0,0]};
   }
   function message(row){
+    if(row.kind==='parent_text'){
+      const raw=db.prepare(`SELECT ${json('$.text')} AS text FROM main_turns WHERE rowid=?`).get(row.rid);
+      return {id:row.id,role:'assistant',text:raw.text,createdAt:new Date(row.created).toISOString(),intermediate:true};
+    }
     const role=row.role_order===0?'user':'assistant',expression=role==='user'?userText:assistantText;
     const value=db.prepare(`SELECT substr(${expression},1,?) AS text,substr(${json('$.readingContext')},1,4096) AS reading,substr(${json('$.execution')},1,131072) AS execution FROM main_turns WHERE rowid=?`).get(CATALOG_LIMITS.textChars+1,row.rid);
     const clipped=clippedText(value.text);
     let readingContext;
     if(role==='user'&&value.reading){try{
       const ref=JSON.parse(value.reading);
-      if(ARTIFACT_ID.test(ref.artifactId)&&Number.isSafeInteger(ref.revision)&&ref.revision>0&&typeof ref.title==='string'&&ref.title.length<=ARTIFACT_LIMITS.title&&typeof ref.workId==='string'&&ref.workId.length<=1024)
-        readingContext={artifactId:ref.artifactId,revision:ref.revision,title:ref.title,workId:ref.workId};
+      if((ref.kind===undefined||ref.kind==='artifact')&&ARTIFACT_ID.test(ref.artifactId)&&Number.isSafeInteger(ref.revision)&&ref.revision>0&&typeof ref.title==='string'&&ref.title.length<=ARTIFACT_LIMITS.title&&typeof ref.workId==='string'&&ref.workId.length<=1024)
+        readingContext={kind:'artifact',artifactId:ref.artifactId,revision:ref.revision,title:ref.title,workId:ref.workId,viewMode:'reading'};
+      else if(ref.kind==='document'&&ARTIFACT_ID.test(ref.documentId)&&Number.isSafeInteger(ref.revision)&&ref.revision>0&&typeof ref.title==='string'&&ref.title.length<=ARTIFACT_LIMITS.title&&ref.viewMode==='reading')
+        readingContext={kind:'document',documentId:ref.documentId,revision:ref.revision,title:ref.title,viewMode:'reading'};
     }catch{}}
     let execution;
     if(value.execution){try{execution=cleanExecution(JSON.parse(value.execution));if(execution?.id!==row.id)execution=undefined;}catch{}}
-    return {id:role==='user'?row.id:'assistant:'+row.id,role,text:clipped.text,createdAt:new Date(row.created).toISOString(),status:statusFor(row.status),requestId:row.id,...(readingContext?{readingContext}:{}),...(execution?{execution}:{}),...(clipped.truncated?{truncated:true}:{})};
+    let attachmentFields;
+    if(row.kind==='web_attachment'){
+      const raw=role==='user'&&db.prepare(`SELECT substr(${json('$.webParts')},1,8192) AS parts FROM main_turns WHERE rowid=?`).get(row.rid)?.parts;
+      let attachments;
+      if(raw)try{attachments=publicWebInputs(JSON.parse(raw));}catch{}
+      const attachmentFailure=role==='user'&&attachmentError(row.error);
+      const handoffInput=role==='user'&&db.prepare(`SELECT 1 AS found FROM main_turns WHERE rowid=? AND ${jsonType('$.webHandoff')}='array'`).get(row.rid);
+      attachmentFields={privateInput:true,...(handoffInput?{handoffInput:true}:{}),...(attachments?.length?{attachments}:{}),...(attachmentFailure?{attachmentFailure}:{})};
+    }
+    if(role==='user'&&row.kind!=='web_attachment'&&attachmentError(row.error))attachmentFields={attachmentFailure:attachmentError(row.error)};
+    return {id:role==='user'?row.id:'assistant:'+row.id,role,text:clipped.text,createdAt:new Date(row.created).toISOString(),status:statusFor(row.status),requestId:row.id,...(readingContext?{readingContext}:{}),...(execution?{execution}:{}),...(clipped.truncated?{truncated:true}:{}),...attachmentFields};
   }
   function fill(rows,limit){
     const selected=[];let bytes=4096;
@@ -154,25 +189,33 @@ export function createCatalog(instanceRoot,{allowedRoutes=DEFAULT_WEB_ROUTES}={}
     return merged;
   }
   function artifactRead(operation){return read(()=>{try{return operation();}catch(error){
-    if(['artifact_invalid_reference','artifact_invalid_query','artifact_invalid_cursor','artifact_invalid_reading_context'].includes(error.code))fail('WEBCHAT_INVALID_QUERY','产物查询参数或阅读引用无效。',400);
+    if(['artifact_invalid_reference','artifact_invalid_query','artifact_invalid_cursor','artifact_invalid_reading_context'].includes(error.code))fail('WEBCHAT_INVALID_QUERY','方案查询参数或阅读引用无效。',400);
     throw error;
   }});}
   return {
     root,
     listArtifacts(input={}){return artifactRead(()=>listPublishedArtifacts(db,input,source));},
-    getArtifact(id,revision){return artifactRead(()=>readPublishedArtifact(db,id,revision));},
+    getArtifact(id,revision,options){return artifactRead(()=>readPublishedArtifact(db,id,revision,'bernard',options));},
     resolveReadingContext(value){return artifactRead(()=>{
       const ref=readingReference(value);if(!ref)return undefined;
       const artifact=readPublishedArtifact(db,ref.artifactId,ref.revision,'bernard',{metadataOnly:true});
-      if(!artifact)fail('WEBCHAT_ARTIFACT_NOT_FOUND','产物尚未公开或版本不存在。',404);
+      if(!artifact)fail('WEBCHAT_ARTIFACT_NOT_FOUND','方案尚未公开或版本不存在。',404);
       return {...ref,title:artifact.title,workId:artifact.workId};
     });},
     assertSource(){return read(()=>true);},
     listRecentStatuses(limit=CATALOG_LIMITS.statuses){
       if(!Number.isSafeInteger(limit)||limit<1||limit>CATALOG_LIMITS.statuses)
         fail('WEBCHAT_INVALID_QUERY','每次最多读取 300 条最近消息状态。',400);
-      return read(()=>db.prepare(`SELECT id,substr(coalesce(status,''),1,48) AS status FROM main_turns WHERE ${routeCondition} AND ${userCondition} ORDER BY rowid DESC LIMIT ?`)
-        .all(...routes,limit).map(row=>({id:row.id,status:statusFor(row.status)})));
+      return read(()=>db.prepare(`SELECT id,kind,${publicError},substr(coalesce(status,''),1,48) AS status FROM main_turns WHERE ${routeCondition} AND ${userCondition} ORDER BY rowid DESC LIMIT ?`)
+        .all(...routes,limit).map(row=>({id:row.id,status:statusFor(row.status),...(attachmentError(row.error)?{attachmentFailure:attachmentError(row.error)}:{})})));
+    },
+    getInputAttachment(requestId,index){
+      if(!Number.isInteger(index)||index<0||index>3)return null;
+      return read(()=>{
+        const row=db.prepare(`SELECT ${json('$.webBatch')} AS batch,substr(${json('$.webParts')},1,8192) AS parts FROM main_turns WHERE ${routeCondition} AND ${privateTurn} AND id=?`).get(...routes,requestId);
+        if(!row)return null;
+        try{return inputStore.read(row.batch,JSON.parse(row.parts),index);}catch{return null;}
+      });
     },
     getUserMessage(requestId){
       if(typeof requestId!=='string'||!requestId.length||requestId.length>512||/[\x00-\x1f\x7f]/.test(requestId))
@@ -188,19 +231,19 @@ export function createCatalog(instanceRoot,{allowedRoutes=DEFAULT_WEB_ROUTES}={}
         if(after!==null){
           const cursor=decode(after,source,'live');
           const users=db.prepare(descriptor('user','AND rowid>?')+' ORDER BY rowid ASC LIMIT ?').all(...routes,cursor.u,limit+1);
-          const assistants=db.prepare(descriptor('assistant','AND (approved>? OR (approved=? AND rowid>?))')+' ORDER BY approved ASC,rowid ASC LIMIT ?').all(...routes,cursor.a[0],cursor.a[0],cursor.a[1],limit+1);
+          const assistants=db.prepare(descriptor('assistant','AND (pub_seq>? OR (pub_seq=? AND rowid>?))')+' ORDER BY pub_seq ASC,rowid ASC LIMIT ?').all(...routes,cursor.a[0],cursor.a[0],cursor.a[1],limit+1);
           const merged=merge(users,assistants,limit);
           const selected=fill(merged,limit),next={...cursor,a:[...cursor.a]};
-          for(const {row} of selected){if(row.role_order===0)next.u=row.rid;else next.a=[row.approved,row.rid];}
+          for(const {row} of selected){if(row.role_order===0)next.u=row.rid;else next.a=[row.pub_seq,row.rid];}
           // The preceding prefix is the input live cursor, regardless of this page's timestamps.
           const history=selected.length?encode({...cursor,kind:'history'}):null;
           return {messages:selected.map(value=>value.item),after:encode(next),before:history,hasMore:selected.length<merged.length};
         }
         const cursor=before===null?upper():decode(before,source,'history');
         const users=db.prepare(descriptor('user','AND rowid<=?')+' ORDER BY rowid DESC LIMIT ?').all(...routes,cursor.u,limit+1);
-        const assistants=db.prepare(descriptor('assistant','AND (approved<? OR (approved=? AND rowid<=?))')+' ORDER BY approved DESC,rowid DESC LIMIT ?').all(...routes,cursor.a[0],cursor.a[0],cursor.a[1],limit+1);
+        const assistants=db.prepare(descriptor('assistant','AND (pub_seq<? OR (pub_seq=? AND rowid<=?))')+' ORDER BY pub_seq DESC,rowid DESC LIMIT ?').all(...routes,cursor.a[0],cursor.a[0],cursor.a[1],limit+1);
         const rows=merge(users,assistants,limit,true),selected=fill(rows,limit),next={...cursor,kind:'history',a:[...cursor.a]};
-        for(const {row} of selected){if(row.role_order===0)next.u=row.rid-1;else next.a=[row.approved,row.rid-1];}
+        for(const {row} of selected){if(row.role_order===0)next.u=row.rid-1;else next.a=[row.pub_seq,row.rid-1];}
         const hasMore=selected.length<rows.length;
         return {messages:selected.map(value=>value.item).reverse(),after:encode({v:1,kind:'live',source,u:cursor.u,a:cursor.a}),
           before:hasMore?encode(next):null,hasMore};

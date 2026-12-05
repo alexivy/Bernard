@@ -1,17 +1,22 @@
-import {installTeamMessaging} from '../runtime/team-messages.ts';
+import {installTeamMessaging,transaction} from '../runtime/team-messages.ts';
 import { DatabaseSync } from "node:sqlite";
 import { mkdirSync, existsSync, realpathSync, readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 import {recordTaskNativeExecutorOptions,bindAdmissionNativeExecutorOptions} from '../runtime/native-execution-options.mjs';
+import {bindAdmissionRuntimeSnapshot} from '../runtime/runtime-bindings.ts';
+import {recordBranchActivity} from '../runtime/display-events.ts';
+import type {RuntimeRequest,RuntimeSnapshot} from '../runtime/runtime-profiles.ts';
 
 export type Status = "queued" | "running" | "paused" | "cancelled" | "completed" | "failed";
-export type Action = { op: "start" | "update" | "pause" | "resume" | "cancel"; task_id?: string; title?: string; instruction?: string; cwd?: string; executor?:string;native_options?:Record<string,unknown> };
+export type Action = { op: "start" | "update" | "pause" | "resume" | "cancel"; task_id?: string; title?: string; instruction?: string; cwd?: string; executor?:string;runtime?:RuntimeRequest;native_options?:Record<string,unknown> };
 export type Requirement = { revision: number; action: string; text: string };
 export type Job = {
   id: string; title: string; cwd: string; status: Status; revision: number; applied_revision: number;
   session_file: string | null; result: string | null; result_path: string | null; error: string | null;
   pause_reason?:string|null; waiting_message_id?:string|null; notified_revision: number; created: number; updated: number;
+  /** Injected only at the executor boundary from the immutable task-revision row. */
+  runtime_snapshot?:RuntimeSnapshot;
 };
 
 export class TaskStore {
@@ -63,16 +68,16 @@ export class TaskStore {
   }
   dispatch(actions: Action[], receipt?: string): Job[] {
     if (!Array.isArray(actions) || actions.length > 50) throw new Error("每批最多50个操作。");
-    this.db.exec("BEGIN IMMEDIATE");
-    try {
+    return transaction(this.db,()=>{
       if (receipt) {
         const previous = this.db.prepare("SELECT response FROM receipts WHERE id=?").get(receipt) as { response: string } | undefined;
-        if (previous) { this.db.exec("COMMIT"); return JSON.parse(previous.response); }
+        if (previous) return JSON.parse(previous.response);
       }
       const changed: Job[] = [];
       for (const action of actions) {
         if (!["start", "update", "pause", "resume", "cancel"].includes(action.op)) throw new Error("未知任务操作。");
         if(action.executor!==undefined&&(action.op!=='start'||typeof action.executor!=='string'||!action.executor.trim()))throw new Error('仅新任务可以指定有效执行器。');
+        if(action.runtime!==undefined&&!['start','update','resume'].includes(action.op))throw new Error('此操作不能选择运行时。');
         if(action.native_options!==undefined&&!['start','update','resume'].includes(action.op))throw new Error('此操作不能选择原生工作模式。');
         const now = Date.now();
         if (action.op === "start") {
@@ -91,6 +96,7 @@ export class TaskStore {
           this.db.prepare("INSERT INTO requirements VALUES(?,1,'start',?)").run(id, action.instruction);
           if(action.executor!==undefined)this.db.prepare('INSERT INTO task_executors VALUES(?,?)').run(id,action.executor);
           if(action.native_options!==undefined)recordTaskNativeExecutorOptions(this,{id,revision:1},action.native_options);
+          bindAdmissionRuntimeSnapshot(this,receipt,{id,revision:1},action.executor,action.runtime);
           bindAdmissionNativeExecutorOptions(this,receipt,{id,revision:1});
           changed.push(this.get(id)!);
         } else {
@@ -101,17 +107,19 @@ export class TaskStore {
           if (action.op === "update" && !action.instruction?.trim()) throw new Error("修改要求不能为空。");
           const revision = old.revision + 1;
           const status = action.op === "cancel" ? "cancelled" : action.op === "pause" ? "paused" : "queued";
+          if(action.op==='cancel')recordBranchActivity(this.db,{eventId:`branch:lifecycle:${id}:${old.revision}:cancelled`,taskId:id,revision:old.revision,displayText:'Branch 已停止',action:'cancelled',createdAt:new Date(now).toISOString()});
           this.db.prepare("UPDATE tasks SET revision=?,status=?,result=NULL,result_path=NULL,error=NULL,pause_reason=?,waiting_message_id=NULL,updated=? WHERE id=?").run(revision, status, action.op==='pause'?'manual':null, now, id);
           this.db.prepare("INSERT INTO requirements VALUES(?,?,?,?)").run(id, revision, action.op, action.instruction || action.op);
           if(action.native_options!==undefined)recordTaskNativeExecutorOptions(this,{id,revision},action.native_options);
+          const executor=this.db.prepare('SELECT executor FROM task_executors WHERE task_id=?').get(id)?.executor;
+          bindAdmissionRuntimeSnapshot(this,receipt,{id,revision},executor===undefined?undefined:String(executor),action.runtime);
           bindAdmissionNativeExecutorOptions(this,receipt,{id,revision});
           changed.push(this.get(id)!);
         }
       }
       if (receipt) this.db.prepare("INSERT INTO receipts VALUES(?,?)").run(receipt, JSON.stringify(changed));
-      this.db.exec("COMMIT");
       return changed;
-    } catch (error) { this.db.exec("ROLLBACK"); throw error; }
+    });
   }
   claim(id: string, revision: number): boolean {
     return Number(this.db.prepare("UPDATE tasks SET status='running',updated=? WHERE id=? AND revision=? AND status='queued'").run(Date.now(), id, revision).changes) === 1;

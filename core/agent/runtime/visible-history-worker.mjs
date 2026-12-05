@@ -1,3 +1,4 @@
+import {withheldReply} from './public-reply-filter.mjs';
 /** [CC] Query thread inside the isolated helper process; the only context that opens SQLite or compiles user regex. */
 import {DatabaseSync} from 'node:sqlite';
 import {join} from 'node:path';
@@ -5,7 +6,7 @@ import {performance} from 'node:perf_hooks';
 import {parentPort} from 'node:worker_threads';
 import {sourceIdentity,HISTORY_SQL} from './visible-history-source.mjs';
 import {ProcessingTime} from './visible-history-budget.mjs';
-import {DAY,ENGINE,LIMITS,bytes,boundedEnvelope,fail} from './visible-history-protocol.mjs';
+import {DAY,ENGINE,LIMITS,bytes,boundedEnvelope,fail,publicHistoryChannel} from './visible-history-protocol.mjs';
 
 let db,filename,root,identity,query,regex,current,upper=9223372036854775807n,done=false;
 let totals={rows:0,raw_bytes:0,body_bytes:0,pages:0,processing_ms:0},gaps={};
@@ -45,9 +46,9 @@ function messages(row,payload){
  const values=[];
  if(payload&&typeof payload==='object'&&!Array.isArray(payload)){
   // [CC] Scheduled host work also uses type=prompt in newer main writers; it is not user speech.
-  if(payload.type==='prompt'&&row.kind!=='scheduled'&&!Object.hasOwn(payload,'schedule')&&typeof payload.message==='string'&&payload.message.length)values.push({role:'user',source:'user_input',body:payload.message});
+  if(['prompt','attachment_prompt'].includes(payload.type)&&row.kind!=='scheduled'&&!Object.hasOwn(payload,'schedule')&&typeof payload.message==='string'&&payload.message.length)values.push({role:'user',source:'user_input',body:payload.message});
   const approved=safeNumber(row.approved);
-  if(row.approved_type==='integer'&&approved>0&&payload.decision&&typeof payload.decision==='object'&&!Array.isArray(payload.decision)&&payload.decision.send===true&&typeof payload.decision.message==='string'&&payload.decision.message.length&&payload.decision.message.trim()!=='NO_REPLY'){
+  if(row.approved_type==='integer'&&approved>0&&payload.decision&&typeof payload.decision==='object'&&!Array.isArray(payload.decision)&&payload.decision.send===true&&typeof payload.decision.message==='string'&&payload.decision.message.length&&(payload.publicReplyVersion===1||payload.decision.message.trim()!=='NO_REPLY')&&!withheldReply(row.kind,payload.decision.message,payload.publicReplyVersion)){
    const source=typeof payload.system_fault_of==='string'?'system_notice':row.kind==='review'?'background_review':'main_reply';
    values.push({role:'main',source,body:payload.decision.message});
   }
@@ -58,7 +59,7 @@ function page(){
  const started=performance.now();processing.begin();let rows=0,raw=0,body=0,probes=0,reads=0,reason='page_limit';const items=[];
  const totalExceeded=()=>totals.rows>=LIMITS.totalRows||totals.raw_bytes>=LIMITS.totalRaw||totals.body_bytes>=LIMITS.totalBody||totals.pages>=LIMITS.pages||processing.elapsed()>=LIMITS.totalTime;
  const envelope=(hasMore,terminal=false)=>({engine:ENGINE,order:query.order,time_basis:'turn_created',range:{from:new Date(query.from).toISOString(),until:new Date(query.until).toISOString(),anchor:new Date(query.anchor).toISOString(),boundary:'[from,until)'},
-  coverage:{channels:query.channels,source:'main_turns',historical_completeness:'not_established',excluded:['unrecorded or pre-migration history','Pi session','attachments'],unprocessed:{...gaps}},items,
+  coverage:{channels:query.channels??[],channel_scope:query.channels?'filtered':'all_instance_sources',source:'main_turns',historical_completeness:'not_established',excluded:['unrecorded or pre-migration history','Pi session','attachments','internal/A2A/upstream routes'],unprocessed:{...gaps}},items,
   scan:{page_rows:rows,page_raw_bytes:raw,page_body_bytes:body,page_payload_probes:probes,page_payload_reads:reads,total:{...totals},exhausted:done},
   incomplete:Object.keys(gaps).length>0||!['page_limit','exhausted'].includes(reason),reason,has_more:hasMore,terminal});
  while(items.length<query.limit){
@@ -73,7 +74,7 @@ function page(){
    const rid=safeNumber(row.rid),created=safeNumber(row.created);
    if(rid===null||rid<1){gap('invalid_row');done=true;reason='invalid_row';break;}
    upper=row.rid-1n;
-   if(!query.channels.includes(row.route))continue;
+   if(!publicHistoryChannel(row.route)||query.channels&&!query.channels.includes(row.route))continue;
    if(created===null){gap('invalid_time');continue;}if(created<query.from||created>=query.until)continue;
    const header=db.prepare(HISTORY_SQL.header);header.setReadBigInts(true);Object.assign(row,header.get(row.rid));probes++;
    if(typeof row.id!=='string'||!row.id.length||Buffer.byteLength(row.id)>512){gap('invalid_id');continue;}

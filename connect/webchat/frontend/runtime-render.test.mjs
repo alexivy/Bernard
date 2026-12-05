@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
+import postcss from 'postcss';
 import { createElement } from 'react';
 import { renderToString } from 'react-dom/server';
 import { createServer } from 'vite';
@@ -14,10 +16,10 @@ test('the actual chat renders through assistant-ui provider/message contexts and
     optimizeDeps: { noDiscovery: true },
   });
   try {
-    const { Chat } = await vite.ssrLoadModule('/ui.tsx');
+    const { Chat, instanceDocumentTitle } = await vite.ssrLoadModule('/ui.tsx');
     const client = createChatClient({ storage: null });
     const state = { ...client.getSnapshot(), auth: 'ready', loading: false, network: 'connected',
-      connection: { status: 'connected', connected: true }, instanceId: 'synthetic-instance',
+      connection: { status: 'connected', connected: true }, instanceId: 'synthetic-instance', instanceName:'上海 </script> "quoted" 🚀',
       messages: [
         { id: 'synthetic-user', role: 'user', text: '**用户字面标记**\n<img src=x onerror=alert(1)>', createdAt: '2026-01-01T00:00:00Z', status: 'accepted' },
         { id: 'synthetic-answer', role: 'assistant', text: '合成回复前段', createdAt: '2026-01-01T00:00:01Z', status: 'completed', truncated: true },
@@ -40,6 +42,46 @@ test('the actual chat renders through assistant-ui provider/message contexts and
     assert.match(html, /合成回复前段/);
     assert.match(html, /内容过长，当前显示前段/);
     assert.match(html, /给 Bernard 发消息/);
+    assert.match(html, /<div class="identity"><img[^>]+><h1>Bernard<\/h1><span class="main-label" dir="auto">上海 &lt;\/script&gt; &quot;quoted&quot; 🚀<\/span><\/div>/);
+    assert.equal(instanceDocumentTitle(state.instanceName),'Bernard Webchat — 上海 </script> "quoted" 🚀');
+    for (const [instanceName, expected] of [['', 'Hybrid Super Agent'], ['hermia', 'hermia']]) {
+      const branded = renderToString(createElement(Chat, { state: { ...state, instanceName }, client }));
+      assert.match(branded, new RegExp(`<h1>Bernard</h1><span class="main-label" dir="auto">${expected}</span>`));
+      assert.equal(instanceDocumentTitle(instanceName), `Bernard Webchat — ${expected}`);
+    }
+    const withUpload = renderToString(createElement(Chat, { state: { ...state,
+      attachmentFiles: [new File(['synthetic'], 'upload.md', { type: 'text/markdown' })], attachmentsEnabled: true }, client }));
+    assert.match(withUpload, /aria-label="待发送附件"/);
+    assert.doesNotMatch(withUpload, /允许将本次上传件随明确交办转交|发送后，图片和必要的文档文本|请说明要交办的工作|type="checkbox"/);
+    assert.match(withUpload, /<button class="send-button"[^>]*disabled=""[^>]*title="请先说明要交办的工作。"/);
+    const current = { request_id: 'synthetic-user', execution_id: 'synthetic-user', message_id: 'assistant:synthetic-user',
+      state: 'background_processing', activity_visible: true, created_at: '2026-01-01T00:00:00Z', input_version: 1, body_version: 0,
+      draft: 'UNPUBLISHED', tools: [{ name: 'PRIVATE-TOOL' }], progress: { text: 'RAW-PROGRESS' } };
+    const live = { ...state, messages: [state.messages[0]], stream: { epoch: 'live', seq: 1, current } };
+    const render = patch => renderToString(createElement(Chat, { state: { ...live, ...patch }, client })).replaceAll('<!-- -->', '');
+    const background = render({});
+    const atComposer = /<div class="composer-container"><div class="main-status"[^>]*><span class="sr-only" role="status" aria-live="polite" aria-atomic="true">main 正在处理后台任务返回的消息<\/span><span aria-hidden="true">main 正在处理后台任务返回的消息<\/span><small aria-label="当前阶段耗时">本阶段已用 \d+ 秒<\/small><\/div><form class="composer"/;
+    assert.match(background, atComposer);
+    assert.match(render({ readerOpen: true }), atComposer);
+    assert.doesNotMatch(background, /assistant-message|assistant:synthetic-user|停止本次执行|UNPUBLISHED|PRIVATE-TOOL|RAW-PROGRESS/);
+    for (const [phase, label] of Object.entries({ preparing: '正在准备', model_wait: '等待模型响应', model_working: '模型处理中', writing_reply: '正在撰写回复', tool: '正在调用工具' })) {
+      const owner = render({ stream: { ...live.stream, current: { ...current, state: phase } } });
+      assert.ok(owner.includes(label));assert.match(owner, /停止本次执行/);assert.doesNotMatch(owner, /assistant-message|main-activity-line|UNPUBLISHED|PRIVATE-TOOL|RAW-PROGRESS/);
+    }
+    const safeActivity={category:'activity',visibility:'current_user',event_id:'synthetic-user:1:1',order:1,revision:1,execution_id:'synthetic-user',display_text:'正在调用工具 Read',action:'tool',tool:{name:'Read',state:'running'},created_at:'2026-01-01T00:00:01Z'};
+    const withActivity=render({messages:[state.messages[0],{id:'synthetic-human-text',role:'assistant',text:'Approved human text',createdAt:'2026-01-01T00:00:03Z',status:'completed'}],stream:{...live.stream,current:{...current,state:'tool',activity:safeActivity}}});
+    assert.match(withActivity,/class="sr-only" role="status" aria-live="polite" aria-atomic="true">main 正在调用工具。当前活动：正在调用工具 Read<\/span>/);
+    assert.match(withActivity,/class="main-activity-line"[^>]*tabindex="0"[^>]*title="正在调用工具 Read"[^>]*aria-label="当前活动：正在调用工具 Read"[^>]*>正在调用工具 Read<\/span>/);
+    assert.equal(withActivity.match(/aria-live="polite"/g)?.length,1);assert.equal(withActivity.match(/Approved human text/g)?.length,1);assert.doesNotMatch(withActivity,/当前活动：Approved human text/);
+    for (const patch of [{windowDirection:'earlier'},{loadingEarlier:true}])assert.match(render(patch),/正在处理后台任务返回的消息/);
+    for (const patch of [{ network: 'disconnected' },
+      { network: 'offline' }, { stream: { ...live.stream, epoch: null } }, { connection: null },
+      { connection: { status: 'reconnecting', connected: false } }, { stream: { ...live.stream, current: { ...current, activity_visible: false } } }]) {
+      const unknown = render(patch);assert.match(unknown, /状态未知/);assert.doesNotMatch(unknown, /正在处理后台任务返回的消息|停止本次执行/);
+    }
+    const idle = render({ stream: { ...live.stream, current: null } });
+    assert.match(idle, /<div class="composer-container"><form class="composer"/);
+    assert.doesNotMatch(idle, /class="main-status"|当前阶段耗时|暂无可见活动|状态未知/);
     const disconnected = renderToString(createElement(Chat, { state: { ...state, draft: '合成草稿',
       connection: { status: 'reconnecting', connected: false } }, client }));
     const disconnectedSend = disconnected.match(/<button class="send-button"[^>]*>/)?.[0];
@@ -48,6 +90,106 @@ test('the actual chat renders through assistant-ui provider/message contexts and
     const reconnected = renderToString(createElement(Chat, { state: { ...state, draft: '合成草稿' }, client }));
     assert.doesNotMatch(reconnected.match(/<button class="send-button"[^>]*>/)?.[0], /disabled=/);
   } finally { await vite.close(); }
+});
+
+test('active Branch rows render latest A and B with frozen runtime metadata and safe empty states',async()=>{
+  const vite=await createServer({configFile:false,root:fileURLToPath(new URL('.',import.meta.url)),server:{middlewareMode:true,hmr:false,ws:false,watch:null},appType:'custom',optimizeDeps:{noDiscovery:true}});
+  try{
+    const {BranchActivityList,branchWatchKeys}=await vite.ssrLoadModule('/branch-activity.tsx');
+    const event=(category,text,id,order)=>({category,visibility:'current_user',event_id:id,order,revision:3,branch_id:'00000000-0000-4000-8000-000000000003',instance_id:'synthetic-instance',display_text:text,created_at:'2026-01-01T00:00:00Z',...(category==='activity'?{action:'progress'}:{})});
+    const rows=[{key:'00000000-0000-4000-8000-000000000003.3.ABCDEFGHIJKLMNOPQRSTUV',title:'Synthetic Branch',status:'running',runtime:{executor:'claude-code',model:'claude-opus-synthetic',reasoning:'high',reasoning_semantics:'frozen_configured'},latest:{activity:event('activity','正在核对实现','activity:1',7),human_text:event('human_text','已批准的人类正文','human:1',9)}},
+      {key:'00000000-0000-4000-8000-000000000004.1.ABCDEFGHIJKLMNOPQRSTUV',title:'Unknown runtime',status:'running',runtime:{executor:'unknown',model:'not reported',reasoning:'not reported',reasoning_semantics:'not_reported'},latest:{activity:null,human_text:null}}];
+    assert.equal(branchWatchKeys(Array.from({length:30},(_,index)=>({...rows[0],key:`00000000-0000-4000-8000-${String(index).padStart(12,'0')}.3.ABCDEFGHIJKLMNOPQRSTUV`}))).split(',').length,24);
+    const html=renderToString(createElement(BranchActivityList,{rows})).replaceAll('<!-- -->','');
+    assert.match(html,/Synthetic Branch/);assert.match(html,/claude-code/);assert.match(html,/claude-opus-synthetic/);assert.match(html,/high · frozen configured/);
+    assert.match(html,/class="branch-summary activity-summary"[^>]*tabindex="0"[^>]*title="正在核对实现"[^>]*aria-label="最新活动：正在核对实现"[^>]*>正在核对实现<\/span>/);
+    assert.match(html,/class="branch-summary human-summary"[^>]*tabindex="0"[^>]*title="已批准的人类正文"[^>]*aria-label="最新回复：已批准的人类正文"[^>]*>已批准的人类正文<\/span>/);
+    assert.match(html,/unknown/);assert.match(html,/not reported/);assert.match(html,/暂无可展示活动/);assert.match(html,/暂无可展示回复/);
+    assert.doesNotMatch(html,/raw result|report body|thinking|tool_input/i);
+  }finally{await vite.close();}
+});
+
+test('right-corner temporary layers toggle mutually and keep the reader independent', async () => {
+  const vite = await createServer({ configFile: false,
+    root: fileURLToPath(new URL('.', import.meta.url)),
+    server: { middlewareMode: true, hmr: false, ws: false, watch: null }, appType: 'custom',
+    optimizeDeps: { noDiscovery: true },
+  });
+  try {
+    const { Chat, toggleTemporaryLayer, closeTemporaryLayer } = await vite.ssrLoadModule('/ui.tsx');
+    const { handleLibraryEscape,navigationBlockReason } = await vite.ssrLoadModule('/artifacts.tsx');
+    assert.equal(toggleTemporaryLayer(null, 'branch'), 'branch');
+    assert.equal(toggleTemporaryLayer('branch', 'library'), 'library');
+    assert.equal(toggleTemporaryLayer('library', 'library'), null);
+    assert.equal(closeTemporaryLayer('library', 'branch'), 'library');
+    assert.equal(closeTemporaryLayer('library', 'library'), null);
+    assert.equal(typeof handleLibraryEscape, 'function');
+    assert.equal(navigationBlockReason({dirty:false,documentReceipt:null,unsettledSend:null}),null);
+    assert.equal(navigationBlockReason({dirty:true,documentReceipt:null,unsettledSend:null}),'dirty');
+    assert.equal(navigationBlockReason({dirty:false,documentReceipt:{requestId:'doc',status:'missing'},unsettledSend:null}),'document:doc');
+    assert.equal(navigationBlockReason({dirty:false,documentReceipt:null,unsettledSend:{requestId:'msg',receiptStatus:'unknown'}}),'message:msg');
+    let prevented = 0, closed = 0;
+    handleLibraryEscape({ key: 'Escape', isComposing: false, defaultPrevented: false,
+      preventDefault() { prevented += 1; } }, () => { closed += 1; });
+    for (const event of [
+      { key: 'Enter', isComposing: false, defaultPrevented: false },
+      { key: 'Escape', isComposing: true, defaultPrevented: false },
+      { key: 'Escape', isComposing: false, defaultPrevented: true },
+    ]) handleLibraryEscape({ ...event, preventDefault() { prevented += 1; } }, () => { closed += 1; });
+    assert.equal(prevented, 1);
+    assert.equal(closed, 1);
+
+    const client = createChatClient({ storage: null });
+    const state = { ...client.getSnapshot(), auth: 'ready', loading: false, network: 'connected',
+      connection: { status: 'connected', connected: true }, instanceId: 'synthetic-instance', readerOpen: true,
+      artifact: { id: 'synthetic-plan', revision: 1, title: '合成方案', summary: '', workId: 'synthetic-work',
+        workTitle: '合成事项', content: '# 合成方案', updatedAt: '2026-11-25T00:00:00.000Z' } };
+    const html = renderToString(createElement(Chat, { state, client }));
+    assert.match(html, /<div class="header-tools"><div class="branch-activity"[\s\S]*?<button class="toolbar-button plan-button"[^>]*data-state="active"/);
+    assert.doesNotMatch(html, /aria-label="关闭方案目录"/);
+    assert.match(html, /id="artifact-reader"[^>]*aria-label="文档工作区"/);
+    assert.match(html, /<nav class="workspace-switch" aria-label="工作区视图"><button[^>]*aria-pressed="true"[^>]*>对话<\/button><button[^>]*aria-pressed="false"[^>]*>文档<\/button><\/nav>/);
+    assert.match(html, /class="document-picker-trigger"[^>]*aria-haspopup="listbox"[^>]*aria-controls="document-picker-list"/);
+    assert.match(html, /class="composer-reading" role="group" aria-label="本条消息的固定阅读版本"/);
+    assert.match(html, /<button type="button" class="reader-button" aria-pressed="false">对话转文档<\/button>/);
+    assert.match(html, /class="reading-remove"[^>]*aria-label="移除本条消息的固定阅读版本"/);
+    assert.match(html, /<button class="toolbar-button reader-icon-button" aria-label="收起文档"><svg[^>]*><path d="M15 4v16M9 8l4 4-4 4"><\/path><\/svg><\/button><\/div><\/header>/);
+    assert.equal(html.match(/class="toolbar-button reader-icon-button"/g)?.length, 1);
+  } finally { await vite.close(); }
+});
+
+test('responsive hierarchy removes only the widescreen conversation heading and shares active toolbar styling', async () => {
+  const css = await readFile(new URL('./style.css', import.meta.url), 'utf8');
+  const root = postcss.parse(css);
+  const declarations = rule => Object.fromEntries(rule.nodes.filter(node => node.type === 'decl').map(node => [node.prop, node.value]));
+  let headingBase, headingWide, toolbar, readerIcon, readerIconFeedback, sharedActive, branchSummary, mainActivityLine;
+  root.walkRules(rule => {
+    if (rule.selector === '.chat-panel-heading' && rule.parent.type === 'root') headingBase = declarations(rule);
+    if (rule.selector === '.toolbar-button' && rule.parent.type === 'root') toolbar = declarations(rule);
+    if (rule.selector === '.reader-icon-button' && rule.parent.type === 'root') readerIcon = declarations(rule);
+    if (rule.selector.includes('.reader-icon-button:hover:not(:disabled)') && rule.selector.includes('.reader-icon-button[aria-expanded="true"]')) readerIconFeedback = declarations(rule);
+    if (rule.selector.includes('.branch-toggle[data-state="active"]') && rule.selector.includes('.plan-button[data-state="active"]')) sharedActive = declarations(rule);
+    if (rule.selector === '.branch-summary') branchSummary = declarations(rule);
+    if (rule.selector === '.main-activity-line') mainActivityLine = declarations(rule);
+  });
+  root.walkAtRules('media', media => {
+    if (media.params === '(min-width: 1020px)') media.walkRules(rule => {
+      if (rule.selector === '.chat-panel-heading') headingWide = declarations(rule);
+    });
+  });
+  assert.equal(toolbar.width, '44px');
+  assert.equal(toolbar.height, '44px');
+  assert.equal(toolbar.border, '1px solid var(--border)');
+  assert.equal(toolbar.background, 'var(--surface)');
+  assert.equal(readerIcon.border, '0');
+  assert.equal(readerIcon.background, 'transparent');
+  assert.equal(readerIconFeedback.background, 'var(--selection)');
+  assert.equal(sharedActive.background, 'var(--selection)');
+  assert.equal(headingBase.display, 'flex');
+  assert.equal(headingWide.display, 'none');
+  for(const declaration of [branchSummary,mainActivityLine]){
+    assert.equal(declaration['white-space'],'nowrap');assert.equal(declaration.overflow,'hidden');assert.equal(declaration['text-overflow'],'ellipsis');assert.equal(declaration['min-width'],'0');
+  }
 });
 
 test('AI Markdown renders CommonMark and GFM with scrollable tables and plain fenced code', async () => {

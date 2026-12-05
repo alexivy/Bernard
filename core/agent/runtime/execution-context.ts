@@ -5,8 +5,7 @@ import {safeErrorText} from '../src/tool-errors.ts';
 
 export type ExecutionBinding={id:string;token:string;runtime_epoch?:string;authority_version?:number};
 export type RequestExecutionMode='user'|'review'|'a2a'|'scheduled';
-export type ExecutionMode=RequestExecutionMode|'router';
-export type RouterExecutionSource={routeId?:string;messageId?:string};
+export type ExecutionMode=RequestExecutionMode;
 export type ExecutionRecord={id:string;origin:Origin;mode:ExecutionMode;session_id?:string;turn_id?:string;prompt_status:string};
 const requestModes=new Set<string>(['user','review','a2a','scheduled']);
 /** Control plane only. No generic patch, model tool, or whole-object merge API. */
@@ -48,25 +47,6 @@ export class ExecutionContexts {
  assembled(id:string,session:string,turn:string,ok:boolean){
   this.db.prepare("UPDATE execution_contexts SET session_id=?,turn_id=?,prompt_status=? WHERE id=? AND prompt_status='pending' AND mode!='router'").run(session,turn,ok?'ready':'failed',id);
  }
- /** Broker-only Router lifecycle; returns an ID without issuing a request capability. */
- startRouter(source:RouterExecutionSource={}):string|undefined{
-  return this.runtime(()=>{
-   let parent:{id:unknown;origin:unknown}|undefined;
-   if(source.routeId){
-    const parents=this.db.prepare("SELECT c.id,c.origin FROM execution_receipts r JOIN execution_contexts c ON c.id=r.context_id WHERE r.receipt_id=? AND c.mode!='router' LIMIT 2").all(source.routeId);
-    if(parents.length===1)parent=parents[0] as typeof parent;
-   }else if(source.messageId&&this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='team_messages'").get()){
-    parent=this.db.prepare("SELECT c.id,c.origin FROM team_messages m JOIN execution_contexts c ON c.id=m.execution_context_id WHERE m.message_id=? AND c.mode!='router'").get(source.messageId) as typeof parent;
-   }
-   const id=randomUUID(),origin={channel:'internal:router',project:parent?String(JSON.parse(String(parent.origin)).project||''):'',role:'router'};
-   this.db.prepare("INSERT INTO execution_contexts(id,token,origin,mode,prompt_status,created,parent_context_id,source_route_id,source_message_id,run_status) VALUES(?,?,?,'router','not_applicable',?,?,?,?,'running')")
-    .run(id,randomUUID(),JSON.stringify(origin),Date.now(),parent?String(parent.id):null,source.routeId||null,source.messageId||null);
-   return id;
-  });
- }
- runtimeFile(id:string|undefined,file:string){
-  if(id)this.runtime(()=>this.db.prepare("UPDATE execution_contexts SET session_file=COALESCE(session_file,?) WHERE id=? AND mode='router'").run(file,id));
- }
  startMain(id:string){
   this.runtime(()=>this.db.prepare("UPDATE execution_contexts SET run_status='running',ended=NULL,error=NULL WHERE id=? AND mode IN ('user','review') AND EXISTS(SELECT 1 FROM main_turns WHERE main_turns.id=execution_contexts.id)").run(id));
  }
@@ -79,9 +59,10 @@ export class ExecutionContexts {
   if(id)this.runtime(()=>this.db.prepare("UPDATE execution_contexts SET run_status=?,ended=?,error=? WHERE id=? AND run_status='running'").run(status,Date.now(),error===undefined?null:safeErrorText(error),id));
  }
  /** Only the unique runtime owner calls recovery at startup, never constructors. */
- recoverRuntime(owner:'main'|'router'){
+ recoverRuntime(owner:'main'='main'){
   this.runtime(()=>{
-   const scope=owner==='router'?"mode='router'":"mode IN ('user','review') AND EXISTS(SELECT 1 FROM main_turns WHERE main_turns.id=execution_contexts.id)";
+   if(owner!=='main')return;
+   const scope="mode IN ('user','review') AND EXISTS(SELECT 1 FROM main_turns WHERE main_turns.id=execution_contexts.id)";
    this.db.prepare(`UPDATE execution_contexts SET run_status='interrupted',ended=? WHERE ${scope} AND run_status='running'`).run(Date.now());
   });
  }

@@ -1,6 +1,7 @@
 import type {DatabaseSync} from 'node:sqlite';
 import type {TaskStore,Action,Job} from '../src/store.ts';
 import {validateNativeExecutorOptions} from './native-execution-options.mjs';
+import {validateRuntimeRequest} from './runtime-profiles.ts';
 
 export function rootStartCount(db:DatabaseSync,root:string):number{
  const tables=new Set(db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map(row=>row.name));
@@ -9,17 +10,19 @@ export function rootStartCount(db:DatabaseSync,root:string):number{
  if(tables.has('execution_receipts')){sources.push(`EXISTS(SELECT 1 FROM execution_receipts AS r WHERE r.receipt_id=substr(o.batch_receipt,7) AND r.context_id=?)`);params.push(root);}
  if(tables.has('main_message_authority')){sources.push(`EXISTS(SELECT 1 FROM main_message_authority AS a,json_each(a.snapshot,'$.roots') AS r
   WHERE o.batch_receipt='route:message:'||a.message_id AND json_extract(r.value,'$.turn_id')=?)`);params.push(root);}
- if(tables.has('ihub_operations')&&tables.has('ihub_matters')){sources.push(`EXISTS(SELECT 1 FROM ihub_operations AS h JOIN ihub_matters AS m ON m.id=h.matter_id,json_each(m.envelope,'$.authority.root_ids') AS r
-  WHERE h.receipt=o.batch_receipt AND r.value=?)`);params.push(root);}
  if(!sources.length)return 0;
  return Number(db.prepare(`SELECT COUNT(*) AS n FROM branch_admission_ops AS o WHERE json_extract(o.action,'$.op')='start' AND (${sources.join(' OR ')})`).get(...params)!.n);
 }
 
 export class AdmissionError extends Error {}
 export function validateAdmissionAction(a:Action){
- if(!a||typeof a!=='object'||Object.keys(a).some(k=>!['op','task_id','title','instruction','cwd','executor','native_options'].includes(k))||!['start','update','pause','resume','cancel'].includes(a.op)||
+ if(!a||typeof a!=='object'||Object.keys(a).some(k=>!['op','task_id','title','instruction','cwd','executor','runtime','native_options'].includes(k))||!['start','update','pause','resume','cancel'].includes(a.op)||
   ['title','instruction','cwd','executor'].some(k=>(a as any)[k]!==undefined&&typeof (a as any)[k]!=='string'))throw new AdmissionError('无效任务操作');
  if(a.executor!==undefined&&!a.executor.trim())throw new AdmissionError('执行器不能为空');
+ if(a.runtime!==undefined){
+  if(!['start','update','resume'].includes(a.op))throw new AdmissionError('此操作不能选择运行时');
+  try{validateRuntimeRequest(a.runtime);}catch{throw new AdmissionError('无效运行时选择');}
+ }
  if(a.native_options!==undefined){
   if(!['start','update','resume'].includes(a.op))throw new AdmissionError('此操作不能选择原生工作模式');
   try{validateNativeExecutorOptions('task',a.native_options);}catch{throw new AdmissionError('无效原生工作模式');}
@@ -58,12 +61,16 @@ export function completeAdmission(store:TaskStore,receipt:string){
 export function createAdmissionSchema(db:TaskStore['db']){
  db.exec(`CREATE TABLE IF NOT EXISTS broker_schema_migrations(name TEXT PRIMARY KEY);
  CREATE TABLE IF NOT EXISTS branch_admission_batches(receipt TEXT PRIMARY KEY,status TEXT NOT NULL DEFAULT 'pending',created INTEGER NOT NULL DEFAULT 0);
- CREATE TABLE IF NOT EXISTS branch_admission_ops(id TEXT PRIMARY KEY,batch_receipt TEXT NOT NULL,seq INTEGER NOT NULL DEFAULT 0,action TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'pending',task_id TEXT NOT NULL DEFAULT '',result TEXT NOT NULL DEFAULT '[]',error TEXT NOT NULL DEFAULT '',created INTEGER NOT NULL DEFAULT 0,UNIQUE(batch_receipt,seq));
+ CREATE TABLE IF NOT EXISTS branch_admission_ops(id TEXT PRIMARY KEY,batch_receipt TEXT NOT NULL,seq INTEGER NOT NULL DEFAULT 0,action TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'pending',task_id TEXT NOT NULL DEFAULT '',result TEXT NOT NULL DEFAULT '[]',error TEXT NOT NULL DEFAULT '',created INTEGER NOT NULL DEFAULT 0,expected_revision INTEGER NOT NULL DEFAULT 0,UNIQUE(batch_receipt,seq));
  CREATE INDEX IF NOT EXISTS admission_ops_pending ON branch_admission_ops(status,created,batch_receipt,seq);`);
 }
 export function installAdmissions(store:TaskStore){
  const db=store.db;
- if(db.prepare("SELECT 1 FROM broker_schema_migrations WHERE name='admission-ops-v1'").get())return;
+ if(db.prepare("SELECT 1 FROM broker_schema_migrations WHERE name='admission-ops-v1'").get()){
+  if(!db.prepare('PRAGMA table_info(branch_admission_ops)').all().some(column=>column.name==='expected_revision'))
+   db.exec('ALTER TABLE branch_admission_ops ADD COLUMN expected_revision INTEGER NOT NULL DEFAULT 0');
+  return;
+ }
  if(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='branch_admissions'").get())throw Error('admission_schema_requires_offline_migration');
  db.exec('BEGIN IMMEDIATE');
  try{

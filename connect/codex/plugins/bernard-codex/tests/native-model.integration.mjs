@@ -1,7 +1,7 @@
 // Original Codex, synthetic local endpoints and credentials; no account or vendor calls.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtempSync,mkdirSync,writeFileSync,readFileSync,readdirSync} from 'node:fs';
+import {mkdtempSync,mkdirSync,writeFileSync,readFileSync,readdirSync,rmSync} from 'node:fs';
 import {join} from 'node:path';
 import http from 'node:http';
 import {connect} from 'node:net';
@@ -69,6 +69,32 @@ function snapshot(folder){
     const filename=join(entry.parentPath,entry.name);return [filename,readFileSync(filename).toString('base64')];
   }));
 }
+test('native ephemeral input delivers an image and a document without a resumable history',options,async()=>{
+  const server=await modelServer(),fixtureData=fixture(server,{mode:'custom'});
+  const appServerFactory=settings=>new CodexAppServer({...settings,command});
+  const image='data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGM4wZUHAALeAUE36RFTAAAAAElFTkSuQmCC';
+  const document='SYNTHETIC_SCOPED_DOCUMENT_EXCERPT';
+  let client;
+  try{
+    const native=await nativeModelSettings({root:fixtureData.root,cwd:fixtureData.root,environment:fixtureData.environment,appServerFactory});
+    const open=()=>appServerFactory({cwd:fixtureData.root,env:native.environment,args:[...fileAuthArgs,'-c','features.apps=false','-c','features.plugins=false']});
+    client=open();await client.start();
+    const session=new CodexSession(client);
+    const {thread}=await session.startThread({cwd:fixtureData.root,ephemeral:true});
+    assert.equal(thread.ephemeral,true);
+    assert.equal(thread.path,null);
+    const result=await session.runTurn({threadId:thread.id,input:[{type:'text',text:document,text_elements:[]},{type:'image',url:image}],signal:AbortSignal.timeout(15000)});
+    assert.equal(result.status,'completed');
+    const parts=server.received.flatMap(({payload})=>payload.input||[]).filter(item=>item.role==='user').flatMap(item=>item.content||[]);
+    assert.ok(parts.some(part=>part.type==='input_image'&&part.image_url===image));
+    assert.ok(parts.some(part=>part.type==='input_text'&&part.text===document));
+    await assert.rejects(session.forkThread({threadId:thread.id}));
+    await client.close();client=open();await client.start();
+    await assert.rejects(new CodexSession(client).resumeThread({threadId:thread.id}));
+    const stored=Object.values(snapshot(fixtureData.profile)).map(value=>Buffer.from(value,'base64').toString('utf8'));
+    assert.ok(!stored.some(text=>text.includes(document)||text.includes(image)));
+  }finally{await client?.close();await server.close();rmSync(fixtureData.root,{recursive:true,force:true});}
+});
 function fixture(server,{mode='apiKey',suffix='',authStore='file',endpoint=server.url,settings='',nativeKey,directToken=false}={}){
   const root=mkdtempSync('/private/tmp/bernard-native-direct-'),home=join(root,'.bernard/home'),profile=join(home,'.codex');
   mkdirSync(profile,{recursive:true});mkdirSync(join(root,'config'));

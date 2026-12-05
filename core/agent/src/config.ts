@@ -3,11 +3,11 @@ import { resolve } from "node:path";
 import { parseEnv } from "node:util";
 
 export type Thinking = "off" | "minimal" | "low" | "medium" | "high" | "xhigh";
+export type ModelApi = "openai-responses" | "openai-completions" | "anthropic-messages" | "google-generative-ai";
 export interface Config {
   cwd: string; stateRoot: string; workspaceRoot: string; maxConcurrent: number;
-  routerRecentBranches?:number;
   mainThinking: Thinking; workerThinking: Thinking; mainModel?: string; workerModel?: string;
-  baseUrl?: string; apiKey?: string; api: "openai-responses" | "openai-completions";
+  baseUrl?: string; apiKey?: string; api: ModelApi;
   mainMaxTokens: number; workerMaxTokens: number; contextWindow: number;
 }
 export function readConfig(cwd: string): Config {
@@ -27,16 +27,24 @@ export function readConfig(cwd: string): Config {
     return value as Thinking;
   };
   const mode = env.TADA_API_MODE || "responses";
-  if (!["responses", "chat_completions"].includes(mode)) throw new Error("TADA_API_MODE必须是responses或chat_completions");
+  const apiMap: Record<string, ModelApi> = {
+    responses: "openai-responses",
+    "openai-responses": "openai-responses",
+    chat_completions: "openai-completions",
+    "openai-completions": "openai-completions",
+    "anthropic-messages": "anthropic-messages",
+    "google-generative-ai": "google-generative-ai",
+  };
+  const api = apiMap[mode];
+  if (!api) throw new Error("TADA_API_MODE必须是responses、chat_completions、anthropic-messages或google-generative-ai");
   return {
     cwd, stateRoot: resolve(cwd, env.BERNARD_STATE_ROOT || env.TADA_PI_STATE_ROOT || ".bernard/pi"),
     workspaceRoot: resolve(cwd, env.BERNARD_WORKSPACE_ROOT || env.TADA_PI_WORKSPACE_ROOT || "branch"),
-    routerRecentBranches: number("BERNARD_ROUTER_RECENT_BRANCHES",8),
     maxConcurrent: number("TADA_MAX_ACTIVE", 3),
     mainThinking: thinking("TADA_MAIN_REASONING", "low"), workerThinking: thinking("TADA_WORKER_REASONING", "high"),
     mainModel: env.TADA_MAIN_MODEL, workerModel: env.TADA_WORKER_MODEL,
     baseUrl: env.TADA_BASE_URL, apiKey: env.TADA_API_KEY,
-    api: mode === "responses" ? "openai-responses" : "openai-completions",
+    api,
     mainMaxTokens: number("TADA_MAIN_MAX_OUTPUT_TOKENS", 2048),
     workerMaxTokens: number("TADA_WORKER_MAX_OUTPUT_TOKENS", 16384), contextWindow: number("TADA_CONTEXT_WINDOW", 128000),
   };

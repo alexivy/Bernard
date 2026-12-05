@@ -49,7 +49,8 @@ test('flow APIs share read-only auth, strict limits, same-origin assets and miss
     assert.equal((await f.get('/api/flows/main/demo-main-004/event-detail?ref=x')).status,404);
     assert.equal((await f.get('/api/flows/main/%E0%A4%A')).status,400);
     const asset=await fetch(f.base+'/flows.js');assert.equal(asset.status,200);assert(asset.headers.get('content-type').includes('javascript'));
-    assert.equal((await f.get('/api/flows',{headers:{origin:'https://foreign.invalid'}})).status,403);
+    const diagnosticOrigin=await f.get('/api/flows',{headers:{origin:'https://foreign.invalid'}});assert.equal(diagnosticOrigin.status,200);
+    assert.equal(diagnosticOrigin.headers.get('access-control-allow-origin'),null);
   }finally{await f.close();}
 });
 test('Main source filters apply before pagination and reject changed or invalid conditions over HTTP',async()=>{

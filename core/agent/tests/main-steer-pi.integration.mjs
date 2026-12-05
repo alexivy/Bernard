@@ -4,7 +4,7 @@ import {createServer as httpServer} from 'node:http';
 import {createConnection} from 'node:net';
 import {createInterface} from 'node:readline';
 import {spawn,execFileSync} from 'node:child_process';
-import {mkdtempSync,mkdirSync,writeFileSync,readFileSync} from 'node:fs';
+import {realpathSync,mkdtempSync,mkdirSync,writeFileSync,readFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
@@ -17,7 +17,7 @@ const until=async(fn)=>{const end=Date.now()+30000;while(!await fn()){assert(Dat
 const stop=async child=>{if(!child||child.exitCode!==null||child.signalCode!==null)return;child.kill('SIGTERM');await new Promise(resolve=>{const timer=setTimeout(()=>child.kill('SIGKILL'),3000);child.once('exit',()=>{clearTimeout(timer);resolve();});});};
 
 test('actual broker → RPC Pi 1.5 → own extension steers the same run, refreshes actions and preserves other channels/review',async()=>{
- const root=mkdtempSync(join(tmpdir(),'rpc-steer-')),requests=[],gate=defer(),clients=[];let child,db,log='',deliveries=0;
+ const root=realpathSync(mkdtempSync(join(tmpdir(),'rpc-steer-'))),requests=[],gate=defer(),clients=[];let child,db,log='',deliveries=0;
  const model=httpServer(async(req,res)=>{
   let raw='';for await(const chunk of req)raw+=chunk;const body=JSON.parse(raw),index=requests.push(body);
   if(index===2)await gate.promise;
@@ -34,7 +34,7 @@ test('actual broker → RPC Pi 1.5 → own extension steers the same run, refres
  try{
   const values={BERNARD_BASE_URL:'http://127.0.0.1:'+model.address().port+'/v1',BERNARD_MODEL:'synthetic',BERNARD_API:'openai-completions',BERNARD_API_KEY:'fake-only',BERNARD_THINKING:'off',BERNARD_WEB_TOKEN:'synthetic-web',BERNARD_FEISHU_ENABLED:'true',BERNARD_FEISHU_APP_ID:'synthetic-app',BERNARD_FEISHU_APP_SECRET:'fake-only',BERNARD_FEISHU_OWNER_OPEN_ID:'synthetic-owner',BERNARD_FEISHU_CHAT_ID:'synthetic-chat'};
   const python="import importlib.util,json,sys\nfrom pathlib import Path\ns=importlib.util.spec_from_file_location('launch',sys.argv[1]);m=importlib.util.module_from_spec(s);s.loader.exec_module(m)\ne,c=m.prepare(Path(sys.argv[2]).resolve(),json.loads(sys.argv[3]));print(json.dumps(e))";
-  const env=JSON.parse(execFileSync('python3',['-B','-c',python,repo+'/core/launcher/main.py',root,JSON.stringify(values)],{encoding:'utf8'}));
+  const env=JSON.parse(execFileSync('python3',['-B','-c',python,repo+'/core/launcher/main.py',root,JSON.stringify(values)],{encoding:'utf8',env:{PATH:process.env.PATH,HOME:process.env.HOME,TMPDIR:process.env.TMPDIR}}));
   for(const name of ['ENVIRONMENT.md','SOUL.md','USER.md'])writeFileSync(join(root,'Bernard',name),'Synthetic RPC steer test identity.\n');
   // Add a second explicit trusted Web identity only to this synthetic instance.
   const config=JSON.parse(readFileSync(env.BERNARD_MAIN_CONFIG,'utf8'));
@@ -60,7 +60,8 @@ test('actual broker → RPC Pi 1.5 → own extension steers the same run, refres
   const queuedId=randomUUID(),queued=await other.submit(queuedId,'SYNTHETIC OTHER WEB IDENTITY');assert.equal(queued.steering,undefined);
   const inputId=randomUUID(),receipt=await web.submit(inputId,'SYNTHETIC CORRECTION WITHOUT KEYWORD REQUIREMENT');assert.equal(receipt.steering.execution_id,rootId);
   const anchor=db.prepare('SELECT anchor FROM main_input_executions WHERE execution_id=?').get(rootId).anchor;
-  const duplicate=await web.submit(inputId,'duplicate body cannot redefine original');assert.equal(duplicate.duplicate,true);
+  await assert.rejects(web.submit(inputId,'duplicate body cannot redefine original'),/main_request_payload_changed/);
+  const duplicate=await web.submit(inputId,'SYNTHETIC CORRECTION WITHOUT KEYWORD REQUIREMENT');assert.equal(duplicate.duplicate,true);
   assert.equal(db.prepare('SELECT anchor FROM main_input_executions WHERE execution_id=?').get(rootId).anchor,anchor);
   const secondId=randomUUID();await web.submit(secondId,'SYNTHETIC SECOND APPEND');
   const background=await rpc({op:'main_event',token:env.BERNARD_MAIN_INGRESS_TOKEN,event:{notification_id:'synthetic-interleaved',project:'bernard',session_key:'webchat:bernard',message:'SYNTHETIC BACKGROUND REVIEW FACT',kind:'completed'}});assert(background.ok);

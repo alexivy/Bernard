@@ -1,3 +1,4 @@
+import {mockMainPublication} from '../../../core/agent/tests/mock-main-publication.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtempSync,mkdirSync} from 'node:fs';
@@ -72,13 +73,14 @@ function fixture(options={}){
   },1,()=>{if(noticesEnabled)notify();});
   const job=store.dispatch([{op:'start',title:'Synthetic Claude lifecycle',instruction:'Complete one synthetic operation'}])[0];
   store.db.prepare('INSERT INTO task_origins VALUES(?,?)').run(job.id,JSON.stringify(original));
+  let binding;
   const runner={async state(){return {};},async control(){return {};},async close(){},async run(_command,event){
     counts.mainRuns++;
-    const text='Synthetic reviewed task outcome';event({type:'agent_end',messages:[{role:'assistant',content:[{type:'text',text}],stopReason:'stop'}]});return text;
+    const text='Synthetic reviewed task outcome';event({type:'agent_end',messages:[{role:'assistant',content:[{type:'text',text}],stopReason:'stop'}]});return mockMainPublication(main,binding,text);
   }};
   main=new MainIngress({db:store.db,root,token:'synthetic-origin-test-token-123456',project:original.project,
     routes:[{channel:'bridge:web-admin:synthetic',origin:original.channel},{channel:nextSource.channel,origin:nextSource.channel}],
-    runner,prepare(){},deliver:async(route,message,attachments)=>deliveries.push({route,message,attachments})});
+    runner,prepare(_r,_p,turn){binding=turn.execution;main.executionContexts.assembled(binding.id,'fixture-main',binding.id,true);},deliver:async(route,message,attachments)=>deliveries.push({route,message,attachments})});
   return {store,team,job,reports,counts,notices,deliveries,controller,main,
     context:()=>registry.messageContext(store.get(job.id)),
     start:()=>controller.kick(),idle:()=>controller.idle(),release:()=>release?.(),

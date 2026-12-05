@@ -41,7 +41,8 @@ async function fixture({respond,tool=async()=>{},executionMode='parallel',extra=
  const loader=new DefaultResourceLoader({cwd:root,agentDir:join(root,'profile'),settingsManager:settings,noExtensions:true,noSkills:true,noContextFiles:true,noPromptTemplates:true,extensionFactories:[pi=>{
   pi.on('before_agent_start',()=>before++);
   pi.on('context',(_event,ctx)=>{if(!bound){binding={...binding,...ledger.bind('root',ctx.sessionManager.getSessionFile(),ctx.sessionManager.getSessionId())};bound=true;}});
-  installMainSteer(pi,{binding:()=>binding,refresh:snapshot=>{snapshots.push(snapshot);binding={...binding,...snapshot};},invalid:()=>errors.push('invalid'),request:async data=>{
+  installMainSteer(pi,{binding:()=>binding,refresh:snapshot=>{snapshots.push(snapshot);binding={...binding,...snapshot};},invalid:()=>errors.push('invalid'),request:async(data,control)=>{
+   assert(Number.isFinite(control.deadlineAt)&&control.deadlineAt>Date.now()-1000&&control.deadlineAt<=Date.now()+10000);
    const call=()=>data.op==='main_steer_context'?ledger.context(data.execution,data.leaf,data.batches):ledger.checkpoint(data.execution,data);
    return transport?transport(data,call):call();
   }});

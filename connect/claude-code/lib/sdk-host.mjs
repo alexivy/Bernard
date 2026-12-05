@@ -15,8 +15,8 @@ export const injectedUserMessage=item=>item.is_meta===true||item.isMeta===true||
   item.isSynthetic===true||['task-notification','auto-continuation','observer','observer-activity'].includes(item.origin?.kind);
 /** Receipts are matched by the UUID Bernard sent. latestInput is the newest
  * Bernard-sent input found; latestUser is the newest genuine user entry. */
-export async function lookupReceipts(sdk,{sessionId,cwd,targets=[],inputs=[],recorded:wanted=[]}){
-  const found=[],seen=new Set(),own=new Set(inputs),asked=new Set(wanted),recorded=[];let latestUser,latestInput;
+export async function lookupReceipts(sdk,{sessionId,cwd,targets=[],inputs=[],recorded:wanted=[],auditUsers=false}){
+  const found=[],seen=new Set(),own=new Set(inputs),asked=new Set(wanted),recorded=[],users=[];let latestUser,latestInput;
   for(let offset=0;;){
     const page=await sdk.getSessionMessages(sessionId,{dir:cwd,offset,limit:100});
     if(!Array.isArray(page))throw Error('claude_session_messages_invalid');
@@ -27,6 +27,7 @@ export async function lookupReceipts(sdk,{sessionId,cwd,targets=[],inputs=[],rec
       if(item.type!=='user'||item.parent_tool_use_id||injectedUserMessage(item))continue;
       const body=textOf(item.message);
       if(!body)continue;
+      if(auditUsers)users.push(item.uuid);
       latestUser=item.uuid;if(own.has(item.uuid))latestInput=item.uuid;
       for(const target of targets)if(typeof target.text==='string'&&target.text.length&&(!target.uuid||target.uuid===item.uuid)&&body.includes(target.text))
         found.push({id:target.id,entry_id:item.uuid});
@@ -34,7 +35,7 @@ export async function lookupReceipts(sdk,{sessionId,cwd,targets=[],inputs=[],rec
     if(page.length<100)break;
     offset+=page.length;
   }
-  return {found,latestUser,latestInput,recorded};
+  return {found,latestUser,latestInput,recorded,...(auditUsers?{users}:{})};
 }
 function inbox(){
   const items=[];let next,ended=false;
@@ -89,6 +90,7 @@ export function queryOptions(params,{environment=process.env,canUseTool,onElicit
     // checks its review catalog, with no native shell/file/skill or discovered MCP tools.
     settingSources:review?['user']:['user','project','local'],
     ...(params.resume?{resume:params.resume}:{}),...(!params.resume?{sessionId:params.sessionId}:{}),
+    ...(params.runtime?{model:params.runtime.model,thinking:params.runtime.thinking,effort:params.runtime.effort}:{}),
     ...(executable?{pathToClaudeCodeExecutable:executable}:{}),
     ...(review?{tools:[],skills:[],plugins:[],strictMcpConfig:true,settings:{disableAllHooks:true},permissionMode:'default',allowDangerouslySkipPermissions:false}:native),
     mcpServers:{bernard_branch:params.mcpServer},

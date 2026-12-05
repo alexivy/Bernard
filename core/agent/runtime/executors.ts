@@ -5,14 +5,21 @@ import {TeamMessages} from './team-messages.ts';
 import type {MessageContext} from './branch-reports.ts';
 import type {Origin} from './broker-client.ts';
 import {readNativeExecutorOptions,recordNativeAdmissionOptions,readNativeAdmissionOptions,getPriorBoundNativeOptionKeys} from './native-execution-options.mjs';
+import {readRuntimeAdmissionSnapshot,readTaskRuntimeSnapshot,recordRuntimeAdmissionSnapshot,resolveRequestedRuntime} from './runtime-bindings.ts';
+import {canonicalJson} from './runtime-profiles.ts';
 
 type Awaitable<T>=T|Promise<T>;
 // `file` retains the existing persisted locator name; its value is opaque here.
 export type DeliveryEvidence={file?:string;receipt?:unknown};
 export type ReceiveStatus='delivered'|'inflight'|'obsolete'|'unsupported'|'waiting_executor'|'waiting_capacity'|'waiting_reply_relation'|'manual_pause'|'interrupted'|'requires_task_action'|'session_evidence_unavailable';
 export type NativeOptionResolutionContext={priorOptionKeys?:string[];hasSession?:boolean};
+export type SpecialistInfo={id:string;executor_id:string;responsibility:string};
 /** A native receipt is adapter-verified data; the broker never parses its format. */
 export interface BranchExecutor {
+  /** Whether a running/queued task on this executor consumes a local max_active_branches slot. Defaults to true. */
+  consumesLocalSlot?:boolean;
+  /** Optional specialist domain descriptor for main/peer_request selection (e.g. Bernard-as-a-Branch). */
+  specialist?:SpecialistInfo;
   prepare?():Promise<void>;
   validate?(job?:Job):void;
   validateNativeOptions?(options:unknown):unknown;
@@ -34,7 +41,7 @@ export interface BranchExecutor {
 }
 export interface ExecutionPolicy {default_executor:string;allowed_branch_executors:string[];}
 /** Optional executors load on first use; installing Pi does not require their runtime. */
-export function lazyExecutor(load:()=>Promise<BranchExecutor>,metadata:Pick<BranchExecutor,'taskNativeOptionsDescription'|'validateNativeOptions'|'validateTaskNativeOptions'|'resolveNativeOptions'>={}):BranchExecutor{
+export function lazyExecutor(load:()=>Promise<BranchExecutor>,metadata:Pick<BranchExecutor,'consumesLocalSlot'|'specialist'|'taskNativeOptionsDescription'|'validateNativeOptions'|'validateTaskNativeOptions'|'resolveNativeOptions'>={}):BranchExecutor{
  let adapter:BranchExecutor|undefined,loading:Promise<BranchExecutor>|undefined;
  let recoveryRequested=false,recovered=false,recovering:Promise<void>|undefined;
  const recoverLoaded=(target:BranchExecutor):Promise<void>=>{
@@ -46,9 +53,9 @@ export function lazyExecutor(load:()=>Promise<BranchExecutor>,metadata:Pick<Bran
   await recoverLoaded(value);adapter=value;return value;
  };
  return {
+  get consumesLocalSlot(){return adapter?.consumesLocalSlot??metadata.consumesLocalSlot;},
+  get specialist(){return adapter?.specialist??metadata.specialist;},
   prepare:async()=>{await (await get()).prepare?.();},
-  // New submissions await prepare; recovered accepted work can still initialize
-  // through factory without turning an unloaded optional adapter into a failure.
   validate:job=>adapter?.validate?.(job),
   get validateNativeOptions(){return adapter?.validateNativeOptions?.bind(adapter)??metadata.validateNativeOptions;},
   get validateTaskNativeOptions(){return adapter?.validateTaskNativeOptions?.bind(adapter)??metadata.validateTaskNativeOptions;},
@@ -78,6 +85,20 @@ export class ExecutorRegistry {
   registered(id:string){return this.adapters.has(id);}
   validatePolicy(){for(const id of this.policy.allowed_branch_executors)if(!this.adapters.has(id))throw Error('executor_not_registered:'+id);}
   executionPolicy():ExecutionPolicy{return {default_executor:this.policy.default_executor,allowed_branch_executors:[...this.policy.allowed_branch_executors]};}
+  specialists():SpecialistInfo[]{
+    return this.policy.allowed_branch_executors.flatMap(id=>{
+      const spec=this.adapters.get(id)?.specialist;
+      return spec?[spec]:[];
+    });
+  }
+  consumesLocalSlot(executorId:string):boolean{
+    return this.adapters.get(executorId)?.consumesLocalSlot!==false;
+  }
+  taskConsumesLocalSlot(taskId:string):boolean{
+    const saved=this.store.db.prepare('SELECT executor FROM task_executors WHERE task_id=?').get(taskId);
+    const id=saved?String(saved.executor):this.policy.default_executor;
+    return this.consumesLocalSlot(id);
+  }
   nativeOptionDescriptions(){
     return Object.fromEntries(this.policy.allowed_branch_executors.flatMap(id=>{
       const description=this.adapters.get(id)?.taskNativeOptionsDescription;
@@ -140,6 +161,12 @@ export class ExecutorRegistry {
     try{for(const {action,job,id} of this.actionTargets(actions,receipt)){
       const adapter=this.adapters.get(id)!;
       adapter.validate?.(job);
+      if(action.runtime!==undefined||!job){
+       const frozenRuntime=receipt&&actions.length===1?readRuntimeAdmissionSnapshot(this.store,receipt):undefined;
+       if(frozenRuntime){
+        if(frozenRuntime.executor!==id||action.runtime!==undefined&&canonicalJson(frozenRuntime.requested)!==canonicalJson(action.runtime))throw Error('runtime_executor_binding_changed');
+       }else resolveRequestedRuntime(this.store,receipt||'validation',id,action.runtime,job?job.revision+1:1);
+      }
       const requested=action.native_options??{};
       this.validateTaskNativeOptions(adapter,id,requested);
       const frozen=receipt&&actions.length===1?readNativeAdmissionOptions(this.store,receipt):undefined;
@@ -153,6 +180,10 @@ export class ExecutorRegistry {
     for(const [index,action]of actions.entries()){
       if(!['start','update','resume'].includes(action.op))continue;
       const {id,job}=this.actionTargets([action])[0],adapter=this.adapters.get(id)!;
+      if(action.runtime!==undefined||!job){
+       const snapshot=resolveRequestedRuntime(this.store,operationIds[index],id,action.runtime,job?job.revision+1:1);
+       if(snapshot)recordRuntimeAdmissionSnapshot(this.store,operationIds[index],id,snapshot);
+      }
       if(!adapter.validateNativeOptions)continue;
       this.validateTaskNativeOptions(adapter,id,action.native_options??{});
       const options=this.resolveNativeOptions(adapter,id,action.native_options??{},job);
@@ -168,14 +199,14 @@ export class ExecutorRegistry {
   private adapter(d:any,enforceBinding=false){
     const id=d.executor||this.resolveExecutor(String(d.target_id));
     const saved=this.store.db.prepare('SELECT executor FROM task_executors WHERE task_id=?').get(d.target_id);
-    // Already bound evidence remains readable even if the task was later cancelled.
     if(enforceBinding&&saved&&saved.executor!==id)throw Error('team_bound_executor_changed');
     const adapter=this.adapters.get(id);if(!adapter)throw Error('executor_unavailable:'+id);return adapter;
   }
   factory=async(job:Job)=>{
     const id=this.resolveExecutor(job.id);
     if(!this.policy.allowed_branch_executors.includes(id))throw Error('executor_disabled:'+id);
-    return this.adapters.get(id)!.factory(job);
+    const runtime_snapshot=readTaskRuntimeSnapshot(this.store,job);
+    return this.adapters.get(id)!.factory(runtime_snapshot?{...job,runtime_snapshot}:job);
   };
   beginBatch(deliveries:readonly any[]){
     const groups=new Map<string,any[]>();

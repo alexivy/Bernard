@@ -122,3 +122,4 @@ button:disabled {opacity:.6;cursor:not-allowed}
   .theme-toggle {font-size:10px;padding:5px 8px}
   .process-toolbar .process-controls {flex-wrap:wrap}
 }
+.brand-copy strong{color:var(--text)}.brand-copy small,.instance-name{color:var(--secondary)}

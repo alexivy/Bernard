@@ -64,10 +64,10 @@ export class VisibleHistoryClient {
   let entry,fixed;const generation=this.generation;
   try{
    fixed=structuredClone(this.capture());
-   const command=queryInput(input,Date.now(),fixed?.grant?.channels||[]);
+   const command=queryInput(input,Date.now());
    if(command.op==='search'){
-    // [CC] Freeze the complete host capability before the first asynchronous boundary.
-    if(!fixed||fixed.role!=='front'||!fixed.project||!fixed.execution?.id||!fixed.execution?.token||!fixed.grant?.subject||fixed.grant.project!==fixed.project||!fixed.grant.version||!Array.isArray(fixed.grant.channels)||!fixed.grant.channels.length||fixed.grant.channels.length>16)fail('history_scope_denied');
+    // [CC] Freeze the broker-main execution and current instance before the first asynchronous boundary.
+    if(!fixed||fixed.role!=='front'||!fixed.project||!fixed.execution?.id||!fixed.execution?.token)fail('history_scope_denied');
     await this.check(fixed,signal,generation);
     if(this.searches.size>=LIMITS.concurrent)fail('history_busy');
     const key=fixed.execution.id,count=this.starts.get(key)||0;

@@ -79,7 +79,10 @@ async function lifecycleFixture(options={}){
   mkdirSync(join(root,'.bernard/home/.codex'),{recursive:true});
   const store=new TaskStore(join(state,'tasks.sqlite'),root,join(root,'branch'));
   installOriginTables(store);createAdmissionSchema(store.db);
-  const job=store.dispatch([{op:'start',title:'Synthetic lifecycle',instruction:'Synthetic business only.'}])[0];store.claim(job.id,1);
+  let job=store.dispatch([{op:'start',title:'Synthetic lifecycle',instruction:'Synthetic business only.'}])[0];
+  if(options.resume){store.setSession(job.id,'codex-native://business');job=store.get(job.id);}
+  if(options.runtimeSnapshot)job.runtime_snapshot=options.runtimeSnapshot;
+  store.claim(job.id,1);
   const output=join(state,'codex-runs',job.id,'v1'),proof=join(root,'native-proof');writeFileSync(proof,'native evidence');
   const f={root,store,job,output,clients:[],sources:[],metrics:[],toolCalls:[],forks:[],turns:[],closed:{tools:0,capabilities:0,session:0},
     forkStarted:Promise.withResolvers(),reviewStarted:Promise.withResolvers(),startStarted:Promise.withResolvers()};
@@ -88,16 +91,17 @@ async function lifecycleFixture(options={}){
     definitions:[{name:'native_business',inputSchema:{type:'object',properties:{}}}],
     execute:async(_params,context)=>{f.toolCalls.push(context);return {success:true,contentItems:[]};},
     close:async()=>{f.closed.capabilities++;}};
-  const native={
-    startThread:async params=>{f.startParams=params;return {thread:{id:'business'},model:'synthetic-native'};},
+  const businessThread=options.startThreadId||'business',native={
+    startThread:async params=>{f.startParams=params;return {thread:{id:businessThread},model:params.model||'synthetic-native',reasoningEffort:params.reasoningEffort};},
+    resumeThread:async params=>{f.resumeParams=params;return {thread:{id:'business'},model:options.resumeModel||'gpt-frozen',reasoningEffort:options.resumeReasoning||'high'};},
     forkThread:async params=>{f.forks.push(params);f.forkStarted.resolve();return options.fork?options.fork(f,params):{thread:{id:'review'}};},
     runTurn:async params=>{
       f.turns.push(params);
       if(params.threadId==='review'){f.reviewStarted.resolve();return options.review?options.review(f,params):{status:'completed',text:'PRIVATE_REVIEW',turnId:'review-turn'};}
-      emit({method:'turn/started',params:{threadId:'business',turn:{id:'business-turn'}}});
+      emit({method:'turn/started',params:{threadId:params.threadId,turn:{id:'business-turn'}}});
       await options.business?.(f,params);
-      emit({method:'item/completed',params:{threadId:'business',turnId:'business-turn',item:{id:'native-user',type:'userMessage',content:params.input}}});
-      emit({method:'turn/completed',params:{threadId:'business',turn:{id:'business-turn',status:'completed'}}});
+      emit({method:'item/completed',params:{threadId:params.threadId,turnId:'business-turn',item:{id:'native-user',type:'userMessage',content:params.input}}});
+      emit({method:'turn/completed',params:{threadId:params.threadId,turn:{id:'business-turn',status:'completed'}}});
       return options.businessResult||{status:'completed',text:'  ORIGINAL_BUSINESS  ',turnId:'business-turn'};
     },
     lookupReceipts:async({deliveries,sessionRef,threadId})=>new Map(deliveries.map(d=>[d.id,{executor:'codex-cli',session_id:threadId,session_file:sessionRef,
@@ -140,6 +144,34 @@ async function lifecycleFixture(options={}){
   f.close=async()=>{await f.worker?.dispose();await f.executor.close();store.close();rmSync(root,{recursive:true,force:true});};
   return f;
 }
+
+test('Codex new threads use the frozen model and reasoning while retaining the native provider',{timeout:5000},async()=>{
+  const f=await lifecycleFixture({runtimeSnapshot:{executor:'codex-cli',resolved_model:'gpt-frozen',resolved_native_reasoning:{reasoningEffort:'high'}}});
+  try{
+    await f.create();const result=await f.worker.run([{revision:1,action:'start',text:'Synthetic business only.'}],1);
+    assert.equal(result,'ORIGINAL_BUSINESS');
+    assert.equal(f.startParams.model,'gpt-frozen');assert.equal(f.startParams.modelProvider,'openai');assert.equal(f.startParams.reasoningEffort,'high');
+    assert.equal(f.turns[0].collaborationMode,undefined);
+  }finally{await f.close();}
+});
+
+test('Codex resume keeps the native thread binding and verifies it against the frozen snapshot',{timeout:5000},async()=>{
+  const f=await lifecycleFixture({resume:true,runtimeSnapshot:{executor:'codex-cli',resolved_model:'gpt-frozen',resolved_native_reasoning:{reasoningEffort:'high'}}});
+  try{
+    await f.create();await f.worker.run([{revision:1,action:'resume',text:'Continue synthetic work.'}],1);
+    assert.equal(f.resumeParams.model,undefined);assert.equal(f.resumeParams.modelProvider,undefined);assert.equal(f.resumeParams.reasoningEffort,undefined);
+  }finally{await f.close();}
+});
+
+test('Codex starts a new native thread when a revision changes the frozen runtime',{timeout:5000},async()=>{
+  const f=await lifecycleFixture({resume:true,resumeModel:'gpt-old',resumeReasoning:'low',startThreadId:'business-v2',runtimeSnapshot:{executor:'codex-cli',resolved_model:'gpt-frozen',resolved_native_reasoning:{reasoningEffort:'high'}}});
+  try{
+    await f.create();await f.worker.run([{revision:1,action:'resume',text:'Continue with the new runtime.'}],1);
+    assert.equal(f.resumeParams.model,undefined);assert.equal(f.resumeParams.reasoningEffort,undefined);
+    assert.equal(f.startParams.model,'gpt-frozen');assert.equal(f.startParams.reasoningEffort,'high');
+    assert.equal(f.turns[0].threadId,'business-v2');assert.equal(f.store.get(f.job.id).session_file,'codex-native://business-v2');
+  }finally{await f.close();}
+});
 
 test('Codex business completion precedes explicit isolated review and retains owned resources',{timeout:5000},async()=>{
   const f=await lifecycleFixture({business:async f=>{

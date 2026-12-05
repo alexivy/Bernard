@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 import {access,readFile} from 'node:fs/promises';
+import {Socket} from 'node:net';
 import {isAbsolute} from 'node:path';
+import {isatty} from 'node:tty';
 import {createHtmlPreview} from '../lib/html-preview.mjs';
 import {createCatalog} from '../lib/catalog.mjs';
 import {createConfigLoader} from '../lib/config.mjs';
@@ -8,6 +10,7 @@ import {createBrokerClient} from '../lib/broker-client.mjs';
 import {createWebchatServer} from '../lib/server.mjs';
 import {createDemoSources} from '../lib/demo.mjs';
 import {loadInstanceAccess} from '../../lib/instance-token.mjs';
+import {createWebInputStore,webInputSubject} from '../../../core/agent/runtime/webchat-attachments.mjs';
 
 const help=`Bernard Webchat 0.1.0 — 独立聊天界面
 
@@ -24,14 +27,33 @@ HTML 交互预览默认关闭。--local-html-preview 在阅读区运行自包含
 独立 HTTPS 预览仍可用 --preview-domain、--preview-port、--preview-cert、--preview-key 配置；详见 Webchat README。
 `;
 const previewFlags=new Set(['--preview-domain','--preview-port','--preview-cert','--preview-key']);
+
+async function launcherAllowsLoginLink(fd){
+  if(fd===undefined)return false;
+  let socket;
+  try{socket=new Socket({fd});}catch{return false;}
+  if(!isatty(1)){socket.destroy();return false;}
+  return new Promise(resolve=>{
+    const finish=allowed=>{socket.destroy();resolve(allowed);};
+    socket.once('data',reply=>finish(reply.toString()==='+'));
+    socket.once('close',()=>resolve(false));
+    socket.once('error',()=>finish(false));
+    socket.setTimeout(2000,()=>finish(false));
+    socket.write('?');
+  });
+}
+
 let webchat,preview;
 try{
-  const args=process.argv.slice(2),previewArgs=new Map();let root,port,demo=false,localHtmlPreview=false;
+  const args=process.argv.slice(2),previewArgs=new Map();let root,port,loginFd,demo=false,localHtmlPreview=false;
   for(let index=0;index<args.length;index++){
     const arg=args[index];
     if(arg==='--help'||arg==='-h'){process.stdout.write(help);process.exit(0);}
     if(arg==='--demo'){demo=true;continue;}
     if(arg==='--local-html-preview'){localHtmlPreview=true;continue;}
+    if(arg==='--launcher-login-fd'&&loginFd===undefined&&/^\d{1,9}$/.test(args[index+1]||'')&&Number(args[index+1])>=3){
+      loginFd=Number(args[++index]);continue;
+    }
     if(arg==='--root'&&args[index+1]){root=args[++index];continue;}
     if(arg==='--port'&&/^\d{1,5}$/.test(args[index+1]||'')){port=Number(args[++index]);continue;}
     if(previewFlags.has(arg)&&args[index+1]&&!args[index+1].startsWith('--')&&!previewArgs.has(arg)){
@@ -46,8 +68,12 @@ try{
   let sources;
   if(demo){sources=createDemoSources();port??=9840;}
   else{
-    const config=createConfigLoader(root),instance=loadInstanceAccess(config.root,'webchat'),token=instance.token,catalog=createCatalog(config.root);port??=instance.port;
-    try{sources={catalog,sender:createBrokerClient({loadConfig:config.load}),instanceId:config.instanceId,token};}
+    const config=createConfigLoader(root),instance=loadInstanceAccess(config.root,'webchat'),token=instance.token;
+    const attachmentSubject=webInputSubject(config.instanceId,token),catalog=createCatalog(config.root,{attachmentSubject});port??=instance.port;
+    const validateAttachmentSource=()=>{
+      if(loadInstanceAccess(config.root,'webchat').token!==token)throw Object.assign(new Error('本机访问码已变更，请重新启动 Webchat 后登录。'),{code:'WEBCHAT_SOURCE_CHANGED',status:403});
+    };
+    try{sources={catalog,sender:createBrokerClient({loadConfig:config.load,acpSubject:attachmentSubject,validateAcpSubject:validateAttachmentSource}),instanceId:config.instanceId,instanceName:config.load().instance_name,token,attachmentStore:createWebInputStore(config.root),attachmentSubject,validateAttachmentSource};}
     catch(error){catalog.close();throw error;}
   }
   if(previewArgs.size){
@@ -65,8 +91,12 @@ try{
   }
   webchat=createWebchatServer({...sources,preview,localHtmlPreview});
   await new Promise((resolve,reject)=>{webchat.server.once('error',reject);webchat.server.listen(port,'127.0.0.1',resolve);});
-  const url=`http://127.0.0.1:${webchat.server.address().port}/${demo?'#token='+encodeURIComponent(webchat.token):''}`;
-  process.stdout.write(`Bernard Webchat 0.1.0 · ${demo?'合成预览':'唯一 main 聊天'}\nLocal: ${url}\n${demo?'':'访问码：运行根 config/.env 的 BERNARD_WEBCHAT_TOKEN（不在终端输出）。\n'}`);
+  const address=webchat.server.address();
+  const loginLink=demo||(address.address==='127.0.0.1'&&await launcherAllowsLoginLink(loginFd)&&isatty(1));
+  // Keep punctuation outside the URL's unreserved set encoded for terminal link detection.
+  const fragment=loginLink?'#token='+encodeURIComponent(webchat.token).replace(/[!'()*]/g,char=>'%'+char.charCodeAt(0).toString(16).toUpperCase()):'';
+  const url=`http://127.0.0.1:${address.port}/${fragment}`;
+  process.stdout.write(`Bernard Webchat 0.1.0 — 实例：${webchat.instanceName} · ${demo?'合成预览':'唯一 main 聊天'}\nLocal: ${url}\n${loginLink?'':'访问码：运行根 config/.env 的 BERNARD_WEBCHAT_TOKEN（不在终端输出）。\n'}`);
   let stopping=false;
   const stop=async()=>{if(stopping)return;stopping=true;await webchat.close();};
   process.once('SIGINT',stop);process.once('SIGTERM',stop);

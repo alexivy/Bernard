@@ -24,6 +24,15 @@ const invoke=(tools,tool,args,ctx={})=>tools.execute({tool,arguments:args},{...c
 const body=result=>JSON.parse(result.contentItems[0].text);
 const knowledge={id:'synthetic-branch-memory',kind:'knowledge',title:'合成知识',introduction:'直接验证的合成规则',body:'仅用于测试的稳定事实。',topics:['work#implementation']};
 
+test('Codex and Claude shared branch catalogs never expose main chat history',async()=>{
+ const f=fixture();try{
+  assert.equal(f.tools.definitions('branch').some(tool=>tool.name==='bernard_chat_history'),false);
+  assert.equal(f.tools.definitions('review').some(tool=>tool.name==='bernard_chat_history'),false);
+  const denied=await invoke(f.tools,'bernard_chat_history',{op:'search',pattern:'synthetic'});
+  assert.equal(denied.success,false);assert.equal(body(denied).error.code,'BRANCH_TOOL_FORBIDDEN');
+ }finally{f.tools.close?.();}
+});
+
 test('Codex branch and review tools require Topic introductions and return them for selection and recall',async()=>{
   const f=fixture(),topic='work#pagination',introduction='按游标读取与导出数据，不含页面样式。';
   try{

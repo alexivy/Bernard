@@ -13,12 +13,14 @@ test('native children ignore daily profiles and inherited model credentials with
  const root=fixture(),other=fixture(),source={PATH:'/usr/bin',HOME:'/daily',CODEX_HOME:'/daily/.codex',CLAUDE_CONFIG_DIR:'/daily/.claude',
   OPENAI_API_KEY:'global',ANTHROPIC_API_KEY:'global',CLAUDE_CODE_OAUTH_TOKEN:'global',AWS_PROFILE:'global',
   HTTP_PROXY:'http://global.invalid',https_proxy:'http://global.invalid',BERNARD_LLM_PROXY:'http://global.invalid',
-  BERNARD_BRANCH_MODEL_API_KEY:'shared',BERNARD_BRANCH_MODEL:'shared',CUSTOM_NATIVE_KEY:'global',ROLE_MCP_TOKEN:'role'};
+  BERNARD_BRANCH_MODEL_API_KEY:'shared',BERNARD_BRANCH_MODEL:'shared',BERNARD_UPSTREAM_TOKEN:'upstream-secret',
+  BERNARD_ROUTER_MODEL:'router-model',BERNARD_ROUTER_BASE_URL:'https://router.invalid',BERNARD_CONTEXT_WINDOW:'999',
+  BERNARD_MAX_OUTPUT_TOKENS:'888',CUSTOM_NATIVE_KEY:'global',ROLE_MCP_TOKEN:'role'};
  writeFileSync(join(root,'config/.env'),'CUSTOM_NATIVE_KEY=instance-only\n');
  const env=nativeEnvironment(root,'codex',source,{envKeys:['CUSTOM_NATIVE_KEY']});
  assert.equal(env.HOME,join(root,'.bernard/home'));assert.equal(env.CODEX_HOME,join(root,'.bernard/home/.codex'));
  assert.equal(env.CLAUDE_CONFIG_DIR,join(root,'.bernard/home/.claude'));assert.equal(env.CUSTOM_NATIVE_KEY,'instance-only');
- for(const key of ['OPENAI_API_KEY','ANTHROPIC_API_KEY','CLAUDE_CODE_OAUTH_TOKEN','AWS_PROFILE','HTTP_PROXY','https_proxy','BERNARD_LLM_PROXY','BERNARD_BRANCH_MODEL_API_KEY','BERNARD_BRANCH_MODEL'])assert.equal(env[key],undefined,key);
+ for(const key of ['OPENAI_API_KEY','ANTHROPIC_API_KEY','CLAUDE_CODE_OAUTH_TOKEN','AWS_PROFILE','HTTP_PROXY','https_proxy','BERNARD_LLM_PROXY','BERNARD_BRANCH_MODEL_API_KEY','BERNARD_BRANCH_MODEL','BERNARD_UPSTREAM_TOKEN','BERNARD_ROUTER_MODEL','BERNARD_ROUTER_BASE_URL','BERNARD_CONTEXT_WINDOW','BERNARD_MAX_OUTPUT_TOKENS'])assert.equal(env[key],undefined,key);
  assert.equal(env.ROLE_MCP_TOKEN,'role');assert.equal(source.HOME,'/daily');assert.equal(source.CUSTOM_NATIVE_KEY,'global');
  const second=nativeEnvironment(other,'codex',source,{envKeys:['CUSTOM_NATIVE_KEY']});
  assert.notEqual(second.CODEX_HOME,env.CODEX_HOME);assert.equal(second.CUSTOM_NATIVE_KEY,undefined);

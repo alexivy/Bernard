@@ -72,6 +72,7 @@ workspaces/
 .local/
 AGENTS.md
 /.claude/settings.local.json
+/.superpowers/
 
 # Historical conversions are local maintenance only.
 /.local/legacy-migrations/

@@ -66,12 +66,12 @@ func TestOriginalConnectStartsBernardAdapter(t *testing.T) {
 		}
 		if index == 0 {
 			sessionID = id
-		} else if id != sessionID {
-			t.Fatal("channels did not share unique main")
+		} else if id == sessionID {
+			t.Fatal("different trusted routes reused one native main history")
 		}
 		session.Close()
 	}
-	t.Log("unmodified pcon starts adapter and receives silent receipts for both routes; broker delivers results asynchronously")
+	t.Log("unmodified pcon starts the adapter, receives silent receipts, and keeps each trusted route in its own native history")
 }
 
 func TestOriginalFeishuGeneratedConfigMatchesBrokerRoute(t *testing.T) {

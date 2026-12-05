@@ -1,9 +1,15 @@
 import importlib.util
+import hashlib
 import json
 import os
 from pathlib import Path
+import signal
+import socket
 import subprocess
+import sys
 import tempfile
+import threading
+import time
 import unittest
 from unittest.mock import patch
 from urllib.parse import urlsplit
@@ -23,13 +29,14 @@ class LauncherTests(unittest.TestCase):
             binary = root / 'synthetic-connect'
             binary.touch()
             values = {**self.values(), 'BERNARD_CONNECT_BINARY': str(binary),
+                      'BERNARD_INSTANCE_NAME': 'hermia',
                       'BERNARD_OBSERVER_TOKEN': 'synthetic-observer-0000000000',
                       'BERNARD_WEBCHAT_TOKEN': 'synthetic-webchat-0000000000'}
             (root / 'config/.env').write_text(''.join(f'{key}={value}\n' for key, value in values.items()))
             env = {'PATH': os.environ.get('PATH', ''), 'BERNARD_MAIN_HOST': 'broker',
                    'BERNARD_MAIN_INGRESS_TOKEN': 'synthetic-private-ingress', 'BERNARD_WEB_TOKEN': values['BERNARD_WEB_TOKEN']}
             config = root / 'synthetic.toml'
-            started, handlers = [], {}
+            started, handlers, peers = [], {}, []
 
             class Child:
                 pid = 987654
@@ -53,20 +60,29 @@ class LauncherTests(unittest.TestCase):
 
             def spawn(command, **kwargs):
                 started.append((command, kwargs))
+                for descriptor in kwargs['pass_fds']:
+                    peer = launcher.socket.socket(fileno=os.dup(descriptor))
+                    self.addCleanup(peer.close)
+                    peer.settimeout(1)
+                    peer.sendall(b'?')
+                    peers.append(peer)
                 return Child()
 
             def saved(path, value):
-                handlers[launcher.signal.SIGTERM]()
+                if not peers:
+                    handlers[launcher.signal.SIGTERM]()
 
             with patch.object(launcher, 'channel_configs', return_value=[{}]), \
+                 patch.object(launcher, 'foreground_stdout', return_value=False) as foreground, \
                  patch.object(launcher, 'json_health', return_value=True), \
                  patch.object(launcher.http.client, 'HTTPConnection', Connection), \
                  patch.object(launcher.subprocess, 'Popen', side_effect=spawn), \
                  patch.object(launcher.signal, 'signal', side_effect=lambda kind, handler: handlers.update({kind: handler})), \
                  patch.object(launcher.os, 'killpg'), patch.object(launcher, 'save_json', side_effect=saved), \
+                 patch.object(launcher.time, 'sleep', side_effect=lambda _: handlers[launcher.signal.SIGTERM]()), \
                  patch.object(launcher.os, 'umask'), patch.object(launcher.Path, 'cwd', return_value=root), \
                  patch.object(launcher, 'require_dependencies'), patch.object(launcher, 'prepare', return_value=(env, config)), \
-                 patch('builtins.print'):
+                 patch('builtins.print') as printed:
                 flag = '--local-html-preview'
                 for args in ([], ['--with-ui'], ['--with-ui', flag]):
                     with self.subTest(args=args), patch('sys.argv', ['start.sh', *args]):
@@ -82,27 +98,34 @@ class LauncherTests(unittest.TestCase):
                                 expected.append(flag)
                             self.assertEqual(command[1:], expected)
                             self.assertEqual(options['env'], {'PATH': env['PATH']})
+                for still_foreground in (True, False):
+                    with self.subTest(still_foreground=still_foreground), patch('sys.argv', ['start.sh', '--with-ui']):
+                        foreground.side_effect = [True, True, still_foreground, still_foreground]
+                        started.clear()
+                        peers.clear()
+                        launcher.main()
+                        self.assertEqual(len(peers), 2)
+                        for (command, options), peer in zip(started[2:], peers, strict=True):
+                            self.assertEqual(command[-2:], ['--launcher-login-fd', str(options['pass_fds'][0])])
+                            self.assertEqual(options['env'], {'PATH': env['PATH']})
+                            self.assertEqual(peer.recv(2), b'+' if still_foreground else b'')
+                self.assertTrue(any('Bernard 已启动（实例：hermia）' in str(call.args[0]) for call in printed.call_args_list if call.args))
             with self.assertRaisesRegex(ValueError, 'BERNARD_OBSERVER_TOKEN'):
                 launcher.supervise(root, {'BERNARD_CONNECT_BINARY': str(binary), 'BERNARD_WEB_TOKEN': 'synthetic-pcon-secret'},
                                    {}, root / 'synthetic.toml', with_ui=True)
 
-    def test_explicit_history_bindings_are_projected_without_inventing_identity(self):
+    def test_broker_main_history_needs_no_separate_configuration(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
             (root / 'config').mkdir()
-            launcher.prepare(root, self.values())
-            generated = root / '.bernard/config/main.json'
-            self.assertNotIn('history', json.loads(generated.read_text()))
-            policy = {'version': 1, 'same_source': False, 'bindings': [{'subject': 'synthetic-owner', 'channels': ['webchat:bernard', 'bridge:web:bernard']}]}
-            editable = root / 'config/main-history.json'
-            editable.write_text(json.dumps(policy))
-            launcher.prepare(root, self.values())
-            self.assertEqual(json.loads(generated.read_text())['history'], policy)
-            self.assertEqual(json.loads(editable.read_text()), policy)
-            editable.unlink()
-            editable.symlink_to(generated)
-            with self.assertRaises(ValueError):
-                launcher.prepare(root, self.values())
+            (root / 'config/main-history.json').write_text('{obsolete and ignored')
+            launcher.prepare(root, self.im_values())
+            generated = json.loads((root / '.bernard/config/main.json').read_text())
+            self.assertNotIn('history', generated)
+            self.assertEqual([route['channel'] for route in generated['routes'][:3]],
+                             ['bridge:web:bernard', 'bridge:web-admin:bernard', 'webchat:bernard'])
+            settings = json.loads((root / '.bernard/pi/settings.json').read_text())
+            self.assertFalse(any(path.endswith('/core/extensions/main-ingress.ts') for path in settings['extensions']))
 
     def test_with_ui_is_only_a_startup_mode(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -137,6 +160,15 @@ class LauncherTests(unittest.TestCase):
             self.assertEqual(env['BERNARD_WEBCHAT_ACTIVITY'], '0')
             with self.assertRaises(ValueError):
                 launcher.environment(root, {'BERNARD_WEBCHAT_REPLY_PREVIEW': 'true'})
+
+    def test_webchat_handoff_destination_uses_only_explicit_instance_configuration(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            key = 'BERNARD_WEBCHAT_HANDOFF_DESTINATIONS'
+            configured = '{"branch":{"provider":"local","model":"gpt-5.5","baseUrl":"http://127.0.0.1:9000/v1","localOnly":true,"imageInput":true}}'
+            with patch.dict(os.environ, {key: 'not-an-instance-approval'}):
+                self.assertNotIn(key, launcher.environment(root, {}))
+                self.assertEqual(launcher.environment(root, {key: configured})[key], configured)
 
     def test_pi_branch_limits_are_explicit_bounded_and_do_not_inherit_host_values(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -208,12 +240,16 @@ class LauncherTests(unittest.TestCase):
             self.assertNotIn('BERNARD_OBSERVER_TOKEN', env)
             self.assertNotIn('BERNARD_WEBCHAT_TOKEN', env)
             launcher.validate(values)
-            for bad in ({'BERNARD_OBSERVER_TOKEN': 'short'}, {'BERNARD_WEBCHAT_PORT': '9820'}, {'BERNARD_OBSERVER_PORT': '99999'}):
+            launcher.validate({**values, 'BERNARD_OBSERVER_ORIGIN': 'http://localhost:19830'})
+            for bad in ({'BERNARD_OBSERVER_TOKEN': 'short'}, {'BERNARD_WEBCHAT_PORT': '9820'}, {'BERNARD_OBSERVER_PORT': '99999'},
+                        {'BERNARD_OBSERVER_ORIGIN': 'https://127.0.0.1:9830'}, {'BERNARD_OBSERVER_ORIGIN': 'http://user@127.0.0.1:9830'},
+                        {'BERNARD_OBSERVER_ORIGIN': 'http://127.0.0.1:9830/path'}, {'BERNARD_OBSERVER_ORIGIN': 'http://foreign.invalid:9830'},
+                        {'BERNARD_OBSERVER_ORIGIN': 'http://[::1]:9830'}):
                 with self.subTest(bad=bad), self.assertRaises(ValueError):
                     launcher.validate({**values, **bad})
 
     def test_main_prompts_are_required_and_nonempty(self):
-        names = ('common/memory.md', 'common/delivery.md', 'main/role.md', 'main/tasks.md', 'main/reply.md', 'main/review.md')
+        names = ('main/role.md', 'main/tasks.md', 'common/delivery.md', 'main/reply.md')
         with tempfile.TemporaryDirectory() as tmp:
             source = Path(tmp)
             with self.assertRaisesRegex(ValueError, 'main 固定提示'):
@@ -227,6 +263,110 @@ class LauncherTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'main/reply.md'):
                 launcher.check_main_prompts(source)
 
+    def test_model_profiles_validate_secrets_capabilities_and_stable_digests(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / 'config').mkdir()
+            source = {'version':1,'defaults':{'branch:pi-subagents-sdk':'pi-deep'},'profiles':{
+                'pi-deep':{'executor':'pi-subagents-sdk','connection_ref':'pi:branch','model':'provider/model',
+                           'reasoning':{'level':'high'}}}}
+            (root / 'config/model-profiles.json').write_text(json.dumps(source))
+            first = launcher.model_profiles(root, self.values(), launcher.pi_branch_model({}))
+            (root / 'config/model-profiles.json').write_text(json.dumps(source, sort_keys=True, indent=2))
+            second = launcher.model_profiles(root, self.values(), launcher.pi_branch_model({}))
+            self.assertEqual(first['catalog_digest'], second['catalog_digest'])
+            self.assertEqual(first['profiles']['pi-deep']['profile_digest'], second['profiles']['pi-deep']['profile_digest'])
+            self.assertNotIn('api_key', json.dumps(first).lower())
+            source['profiles']['pi-deep']['api_key'] = 'sentinel-secret'
+            (root / 'config/model-profiles.json').write_text(json.dumps(source))
+            with self.assertRaisesRegex(ValueError, '秘密字段') as caught:
+                launcher.model_profiles(root, self.values(), launcher.pi_branch_model({}))
+            self.assertNotIn('sentinel-secret', str(caught.exception))
+
+    def test_model_profiles_rejects_symlinked_config_parent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            actual = root / 'actual-config'
+            actual.mkdir()
+            (actual / 'model-profiles.json').write_text(json.dumps({'version':1,'defaults':{},'profiles':{}}))
+            (root / 'config').symlink_to(actual, target_is_directory=True)
+            with self.assertRaisesRegex(ValueError, '符号链接'):
+                launcher.model_profiles(root, self.values(), launcher.pi_branch_model({}))
+
+    def test_model_profiles_rejects_symlinked_or_oversized_source(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / 'config').mkdir()
+            target = root / 'profile-source.json'
+            target.write_text(json.dumps({'version':1,'defaults':{},'profiles':{}}))
+            source = root / 'config/model-profiles.json'
+            source.symlink_to(target)
+            with self.assertRaisesRegex(ValueError, '普通文件'):
+                launcher.model_profiles(root, self.values(), launcher.pi_branch_model({}))
+            source.unlink()
+            source.write_bytes(b' ' * 262145)
+            with self.assertRaisesRegex(ValueError, '256KiB'):
+                launcher.model_profiles(root, self.values(), launcher.pi_branch_model({}))
+
+    def test_python_projection_digests_match_typescript_parser(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / 'config').mkdir()
+            source = {'version':1,'defaults':{'branch:pi-subagents-sdk':'pi-deep'},'profiles':{
+                'pi-deep':{'executor':'pi-subagents-sdk','connection_ref':'pi:branch','model':'provider/model',
+                           'reasoning':{'level':'high'}}}}
+            (root / 'config/model-profiles.json').write_text(json.dumps(source))
+            projected = launcher.model_profiles(root, self.values(), launcher.pi_branch_model({}))
+            script = """import {readFileSync} from 'node:fs';
+import {parseProjectedRuntimeCatalog} from './core/agent/runtime/runtime-profiles.ts';
+const value=parseProjectedRuntimeCatalog(JSON.parse(readFileSync(process.argv[1],'utf8')));
+console.log(JSON.stringify({catalog_digest:value.catalog_digest,profile_digest:value.profiles['pi-deep'].profile_digest}));"""
+            projected_file = root / 'projected.json'
+            projected_file.write_text(json.dumps(projected))
+            parsed = json.loads(subprocess.check_output([
+                'node', '--experimental-strip-types', '--input-type=module', '-e', script, str(projected_file)
+            ], cwd=SOURCE, text=True))
+            self.assertEqual(parsed['catalog_digest'], projected['catalog_digest'])
+            self.assertEqual(parsed['profile_digest'], projected['profiles']['pi-deep']['profile_digest'])
+
+    def test_prepare_projects_legacy_shadow_profiles_atomically(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            launcher.instance_documents(root, SOURCE)
+            self.pi_branch(root, model='legacy-branch', thinking='high')
+            projected = launcher.model_profiles(root, self.values(), launcher.read_pi_branch(root))
+            self.assertEqual(projected['shadow']['branch']['model'], 'legacy-branch')
+            self.assertEqual(projected['shadow']['main']['model'], 'test')
+            self.assertEqual(projected['shadow']['branch']['resolved_native_reasoning'], {'thinkingLevel':'high'})
+            launcher.prepare(root, self.values())
+            runtime = json.loads((root / '.bernard/agent/model-profiles.json').read_text())
+            self.assertEqual(runtime, projected)
+            self.assertFalse((root / '.bernard/agent/model-profiles.json.new').exists())
+            self.assertTrue((SOURCE / 'core/config/model-profiles.schema.json').is_file())
+
+    def test_prepare_projects_versioned_handbook_and_detects_runtime_mismatch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            launcher.instance_documents(root, SOURCE)
+            launcher.prepare(root, self.values())
+            source = SOURCE / 'docs/BERNARD.md'
+            projected = root / '.bernard/docs/BERNARD.md'
+            manifest_file = root / '.bernard/docs/manifest.json'
+            manifest = json.loads(manifest_file.read_text())
+            self.assertEqual(projected.read_bytes(), source.read_bytes())
+            self.assertEqual(manifest['handbook_version'], 1)
+            self.assertEqual(manifest['handbook_digest'], hashlib.sha256(source.read_bytes()).hexdigest())
+            self.assertEqual(manifest['profile_schema_version'], 1)
+            self.assertEqual(manifest['control_plane_schema_version'], 1)
+            self.assertEqual(manifest['compatibility']['runtime_profile_catalog'], 1)
+            self.assertEqual(manifest['compatibility']['instance_display_name'], 1)
+            self.assertFalse(projected.with_name('BERNARD.md.new').exists())
+            self.assertFalse(manifest_file.with_name('manifest.json.new').exists())
+            launcher.check_handbook_projection(root, SOURCE)
+            projected.write_text('stale runtime handbook')
+            with self.assertRaisesRegex(ValueError, '自运维手册投影不匹配'):
+                launcher.check_handbook_projection(root, SOURCE)
+
     def test_public_npm_lock_does_not_depend_on_private_registry(self):
         lock = json.loads((SOURCE / 'package-lock.json').read_text())
         for name, package in lock['packages'].items():
@@ -236,7 +376,42 @@ class LauncherTests(unittest.TestCase):
 
     def values(self):
         return {'BERNARD_BASE_URL': 'http://127.0.0.1:12345/v1', 'BERNARD_MODEL': 'test',
-                'BERNARD_WEB_TOKEN': 'synthetic-only', 'BERNARD_API_KEY': 'test-secret'}
+                'BERNARD_WEB_TOKEN': 'synthetic-only',
+                'BERNARD_WEBCHAT_TOKEN': 'synthetic-webchat-token-00000',
+                'BERNARD_API_KEY': 'test-secret'}
+
+    def im_values(self):
+        return {**self.values(), 'BERNARD_FEISHU_ENABLED': 'true',
+                'BERNARD_FEISHU_APP_ID': 'synthetic-app', 'BERNARD_FEISHU_APP_SECRET': 'synthetic-secret',
+                'BERNARD_FEISHU_OWNER_OPEN_ID': 'synthetic-owner', 'BERNARD_FEISHU_CHAT_ID': 'synthetic-chat'}
+
+    def test_instance_display_name_defaults_validates_and_projects_without_changing_stable_ids(self):
+        self.assertEqual(launcher.instance_name(self.values()), 'Hybrid Super Agent')
+        for value, expected in [('hermia', 'hermia'), ('  上海 Agent  🚀  ', '上海 Agent  🚀'), ('</script> "quoted"', '</script> "quoted"')]:
+            with self.subTest(value=value):
+                values = {**self.values(), 'BERNARD_INSTANCE_NAME': value}
+                self.assertEqual(launcher.instance_name(values), expected)
+                with tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp).resolve()
+                    launcher.instance_documents(root, SOURCE)
+                    env, _ = launcher.prepare(root, values)
+                    self.assertEqual(env['BERNARD_INSTANCE_NAME'], expected)
+                    self.assertEqual(json.loads((root / '.bernard/config/instance.json').read_text()), {'version': 1, 'name': expected})
+                    webchat = json.loads((root / '.bernard/config/webchat.json').read_text())
+                    self.assertEqual(webchat['instance_name'], expected)
+                    self.assertEqual((webchat['project'], webchat['channel']), ('bernard', 'webchat:bernard'))
+                    launcher.check_instance_display_projection(root, values)
+        for invalid in ('', 'x' * 81, 'line\nfeed', '\nwrapped\n', 'tab\tname', '\twrapped\t', 'bidi\u202ename', 'separator\u2028name', '\x00'):
+            with self.subTest(invalid=repr(invalid)), self.assertRaisesRegex(ValueError, 'BERNARD_INSTANCE_NAME'):
+                launcher.instance_name({**self.values(), 'BERNARD_INSTANCE_NAME': invalid})
+
+    def test_instance_display_projection_detects_stale_prepared_value(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            launcher.instance_documents(root, SOURCE)
+            launcher.prepare(root, self.values())
+            with self.assertRaisesRegex(ValueError, 'start.sh --prepare'):
+                launcher.check_instance_display_projection(root, {**self.values(), 'BERNARD_INSTANCE_NAME': 'hermia'})
 
     def pi_branch(self, root, **fields):
         (root / 'config').mkdir(exist_ok=True)
@@ -511,8 +686,8 @@ class LauncherTests(unittest.TestCase):
             root = Path(tmp).resolve()
             launcher.instance_documents(root)
             filename = root / 'config/native-executors.json'
-            self.assertEqual(json.loads(filename.read_text()), {'codex-cli': {'proxy': {}}, 'claude-code': {}})
-            configured = '{"codex-cli":{"collaborationMode":"plan","approvalPolicy":"never"},"claude-code":{"permissionMode":"plan"}}\n'
+            self.assertEqual(json.loads(filename.read_text()), {'codex-cli': {'proxy': {}}, 'claude-code': {}, 'antigravity-cli': {'proxy': {}}})
+            configured = '{"codex-cli":{"collaborationMode":"plan","approvalPolicy":"never"},"claude-code":{"permissionMode":"plan"},"antigravity-cli":{"mode":"plan"}}\n'
             filename.write_text(configured)
             launcher.instance_documents(root)
             launcher.check_native_executors(root)
@@ -551,6 +726,51 @@ class LauncherTests(unittest.TestCase):
             for invalid in ['relative/claude', str(base / 'missing')]:
                 with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, 'BERNARD_CLAUDE_EXECUTABLE'):
                     launcher.claude_executable({'BERNARD_CLAUDE_EXECUTABLE': invalid})
+
+    def test_native_agy_profile_credentials_proxy_and_model_profiles(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            root = base / 'instance'
+            root.mkdir()
+            binary = base / 'original-agy'
+            binary.write_text('#!/bin/sh\nexit 0\n')
+            binary.chmod(0o700)
+            launcher.instance_documents(root)
+            launcher.native_profiles(root, create=True)
+            private = root / '.bernard/home/.gemini/executor.env'
+            private.write_text(
+                f'BERNARD_AGY_EXECUTABLE={json.dumps(str(binary))}\n'
+                'GEMINI_API_KEY="instance-agy-key"\n'
+                'GOOGLE_GEMINI_BASE_URL="https://gateway.example.test"\n'
+            )
+            private.chmod(0o600)
+            native_cfg = root / 'config/native-executors.json'
+            native_cfg.write_text(json.dumps({
+                'antigravity-cli': {'mode': 'default', 'proxy': {'HTTPS_PROXY': 'http://127.0.0.1:7890'}},
+            }))
+            native_cfg.chmod(0o600)
+            env = launcher.native_environment(root, self.values(), 'agy')
+            self.assertEqual(env['BERNARD_AGY_EXECUTABLE'], str(binary))
+            self.assertEqual(env['GEMINI_API_KEY'], 'instance-agy-key')
+            self.assertEqual(env['GOOGLE_GEMINI_BASE_URL'], 'https://gateway.example.test')
+            self.assertEqual(env['AGY_CLI_DISABLE_AUTO_UPDATE'], 'true')
+            self.assertIn('127.0.0.1', env['NO_PROXY'])
+            self.assertIn('localhost', env['NO_PROXY'])
+            main_env = launcher.environment(root, self.values())
+            self.assertNotIn('GEMINI_API_KEY', main_env)
+            self.assertNotIn('GOOGLE_GEMINI_BASE_URL', main_env)
+            # Validate model-profiles.json with agy alias and thoughtLevel
+            (root / 'config/model-profiles.json').write_text(json.dumps({
+                'version': 1,
+                'defaults': {'branch:antigravity-cli': 'agy_pro'},
+                'profiles': {
+                    'agy_pro': {'executor': 'agy', 'connection_ref': 'native:antigravity-cli', 'model': 'gemini-4-neon', 'reasoning': {'level': 'high'}},
+                },
+            }))
+            catalog = launcher.model_profiles(root, self.values(), None)
+            self.assertEqual(catalog['profiles']['agy_pro']['executor'], 'antigravity-cli')
+            self.assertEqual(catalog['defaults']['branch:antigravity-cli'], 'agy_pro')
+            launcher.check_native_executors(root)
 
     def test_native_claude_prefers_installed_sdk_platform_binary_before_path(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -639,9 +859,8 @@ class LauncherTests(unittest.TestCase):
             self.assertEqual({key:env[key] for key in expected}, expected)
             self.assertEqual(launcher.PLUGIN_VERSIONS['pi-death-loop-guard'], '0.1.2')
             entry = str(SOURCE / 'core/extensions/loop-guard.ts')
-            for profile in ['pi', 'pi-a2a']:
-                settings = json.loads((root / '.bernard' / profile / 'settings.json').read_text())
-                self.assertEqual(settings['extensions'].count(entry), 1)
+            settings = json.loads((root / '.bernard/pi/settings.json').read_text())
+            self.assertEqual(settings['extensions'].count(entry), 1)
 
     def test_model_proxy_validates_and_only_passes_dedicated_configuration(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -686,7 +905,7 @@ class LauncherTests(unittest.TestCase):
             (root / 'config').mkdir()
             persisted_env = 'SYNTHETIC_PERSISTENT_VALUE=unchanged\n'
             (root / 'config/.env').write_text(persisted_env)
-            env, config = launcher.prepare(root, self.values())
+            env, config = launcher.prepare(root, self.im_values())
             self.assertTrue(str(config).startswith(str(root)))
             for name in ('HOME', 'CODEX_HOME', 'PI_CODING_AGENT_DIR', 'BERNARD_AGENT_STATE',
                          'BERNARD_MEM_MEMORY_ROOT', 'TMPDIR', 'XDG_CACHE_HOME'):
@@ -695,14 +914,14 @@ class LauncherTests(unittest.TestCase):
             self.assertEqual(env['BERNARD_RULES_ROOT'], str(root / '.bernard/home/Bernard-mem'))
             self.assertFalse((root / '.bernard/core').exists())
             self.assertFalse(any(name.startswith('PHONEPI_') for name in env))
-            for profile in ('pi', 'pi-a2a'):
-                settings = json.loads((root / '.bernard' / profile / 'settings.json').read_text())
-                self.assertNotIn(str(SOURCE / 'core/runtime'), settings['packages'])
+            self.assertFalse((root / '.bernard/pi-a2a').exists())
+            settings = json.loads((root / '.bernard/pi/settings.json').read_text())
+            self.assertNotIn(str(SOURCE / 'core/runtime'), settings['packages'])
             self.assertEqual(env['BERNARD_MODEL_API_KEY'], 'test-secret')
-            self.assertGreater(len(env['BERNARD_MAIN_HISTORY_TOKEN']), 24)
+            self.assertNotIn('BERNARD_MAIN_HISTORY_TOKEN', env)
+            self.assertNotIn('BERNARD_BRANCH_ONLY', env)
             for f in (root / '.bernard/config').iterdir():
                 self.assertNotIn('test-secret', f.read_text())
-                self.assertNotIn(env['BERNARD_MAIN_HISTORY_TOKEN'], f.read_text())
             settings = json.loads((root / '.bernard/pi/settings.json').read_text())
             self.assertIn(str(SOURCE / 'core/agent'), settings['packages'])
             self.assertIn(str(SOURCE / 'core/extensions/instance-context.ts'), settings['extensions'])
@@ -716,6 +935,7 @@ class LauncherTests(unittest.TestCase):
             self.assertEqual(webchat_file.stat().st_mode & 0o777, 0o600)
             self.assertEqual(json.loads(webchat_file.read_text()), {
                 'version': 1, 'root': str(root), 'project': 'bernard', 'channel': 'webchat:bernard',
+                'instance_name': 'Hybrid Super Agent',
                 'broker_socket': str(root / '.bernard/agent/broker.sock'),
                 'ingress_token': env['BERNARD_MAIN_INGRESS_TOKEN'],
             })
@@ -724,7 +944,6 @@ class LauncherTests(unittest.TestCase):
             self.assertEqual(main['routes'][0]['origin'], 'bridge:web:bernard')
             self.assertIn({'channel': 'webchat:bernard', 'origin': 'webchat:bernard', 'delivery': 'catalog'}, main['routes'])
             self.assertEqual(main['command'][-2:], ['--thinking', launcher.role_models(self.values())['main']['THINKING']])
-            self.assertNotIn('core/extensions/main-ingress.ts', str(json.loads((root / '.bernard/pi-a2a/settings.json').read_text())['extensions']))
             self.assertNotIn('test-secret', (root / '.bernard/pi/models.json').read_text())
             self.assertFalse((root / '.bernard/build').exists())
             self.assertFalse((root / '.bernard/bin').exists())
@@ -732,7 +951,7 @@ class LauncherTests(unittest.TestCase):
             self.assertTrue(Path(env['HOME']).is_relative_to(root))
             self.assertTrue(Path(env['GOMODCACHE']).is_relative_to(root))
             (root / '.bernard/home/Bernard-mem/AGENTS.md').write_text('owned rules')
-            next_env, _ = launcher.prepare(root, self.values())
+            next_env, _ = launcher.prepare(root, self.im_values())
             self.assertEqual((root / '.bernard/home/Bernard-mem/AGENTS.md').read_text(), 'owned rules')
             self.assertEqual(json.loads(webchat_file.read_text())['ingress_token'], next_env['BERNARD_MAIN_INGRESS_TOKEN'])
             self.assertNotEqual(next_env['BERNARD_MAIN_INGRESS_TOKEN'], env['BERNARD_MAIN_INGRESS_TOKEN'])
@@ -751,21 +970,18 @@ class LauncherTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, '原版 pi-connect'):
             launcher.validate({**self.values(), 'BERNARD_MAIN_HOST': 'connect'})
 
-    def test_role_models_have_independent_providers_and_a2a_profile(self):
+    def test_role_models_have_independent_providers(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
-            values = self.values()
+            values = self.im_values()
             for role in launcher.MODEL_ROLES:
                 if role == 'BRANCH':
                     continue
                 values.update({f'BERNARD_{role}_BASE_URL': f'https://{role.lower()}.example/v1',
                                f'BERNARD_{role}_MODEL': role.lower() + '-model',
                                f'BERNARD_{role}_API_KEY': role.lower() + '-secret'})
-            self.pi_branch(root, base_url='https://branch.example/v1', model='branch-model', api_key='branch-secret')
+            self.pi_branch(root, base_url='https://branch.example/v1', model='branch-model', api_key='branch-secret', thinking='minimal', api='openai-completions')
             values.update({'BERNARD_BRANCH_BASE_URL': 'https://branch.example/v1', 'BERNARD_BRANCH_MODEL': 'branch-model'})
-            values['BERNARD_ROUTER_THINKING'] = 'minimal'
-            values['BERNARD_ROUTER_API'] = 'openai-completions'
-            values['BERNARD_A2A_API'] = 'openai-completions'
             expected = dict(values)
             for key in ('BERNARD_BRANCH_BASE_URL', 'BERNARD_BRANCH_MODEL'):
                 values.pop(key)
@@ -782,29 +998,46 @@ class LauncherTests(unittest.TestCase):
                 self.assertEqual(settings['bernardModels'][role.lower()], provider + '/' + role.lower() + '-model')
                 self.assertNotIn(role.lower() + '-secret', json.dumps(models))
             self.assertIn('bernard/main-model', config.read_text())
-            a2a = json.loads((Path(env['BERNARD_A2A_PROFILE']) / 'settings.json').read_text())
-            self.assertEqual((a2a['defaultProvider'], a2a['defaultModel']), ('bernard-a2a', 'a2a-model'))
-            self.assertIn(str(SOURCE / 'node_modules/@bacnh85/pi-a2a'), a2a['packages'])
-            self.assertNotIn(str(SOURCE / 'node_modules/@bacnh85/pi-a2a'), settings['packages'])
-            self.assertEqual(settings['bernardModelThinking']['router'], 'minimal')
-            self.assertEqual(models['bernard-router']['api'], 'openai-completions')
-            self.assertEqual(models['bernard-a2a']['api'], 'openai-completions')
+            self.assertFalse((root / '.bernard/pi-a2a').exists())
+            self.assertNotIn('BERNARD_A2A_PROFILE', env)
+            self.assertEqual(settings['bernardModelThinking']['branch'], 'minimal')
+            self.assertEqual(models['bernard-branch']['api'], 'openai-completions')
             self.assertEqual(models['bernard']['api'], 'openai-responses')
+
+    def test_anthropic_and_google_apis_are_accepted_and_mixed_across_roles(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            values = {**self.values(),
+                      'BERNARD_MAIN_BASE_URL': 'https://gateway.example/anthropic',
+                      'BERNARD_MAIN_MODEL': 'claude-sonnet-4-5',
+                      'BERNARD_MAIN_API': 'anthropic-messages',
+                      'BERNARD_MAIN_API_KEY': 'anthropic-secret'}
+            self.pi_branch(root, base_url='https://gateway.example/google/v1beta', model='gemini-2.5-flash',
+                           api='google-generative-ai', api_key='google-secret')
+            env, _ = launcher.prepare(root, values)
+            models = json.loads((root / '.bernard/pi/models.json').read_text())['providers']
+            self.assertEqual(models['bernard']['api'], 'anthropic-messages')
+            self.assertEqual(models['bernard']['baseUrl'], 'https://gateway.example/anthropic')
+            self.assertEqual(models['bernard-branch']['api'], 'google-generative-ai')
+            self.assertEqual(models['bernard-branch']['baseUrl'], 'https://gateway.example/google/v1beta')
+            self.assertNotIn('compat', models['bernard-branch']['models'][0])
+            self.assertEqual(env['BERNARD_MAIN_MODEL_API_KEY'], 'anthropic-secret')
+            self.assertEqual(env['BERNARD_BRANCH_MODEL_API_KEY'], 'google-secret')
 
     def test_role_models_inherit_shared_defaults_and_validate_overrides(self):
         values = self.values()
         models = launcher.role_models(values)
-        self.assertEqual(len(models), 5)
+        self.assertEqual(len(models), 2)
         self.assertTrue(all(model['MODEL'] == 'test' for model in models.values()))
-        with self.assertRaisesRegex(ValueError, 'A2A_BASE_URL'):
-            launcher.validate({**values, 'BERNARD_A2A_BASE_URL': 'file:///invalid'})
+        with self.assertRaisesRegex(ValueError, 'MAIN_BASE_URL'):
+            launcher.validate({**values, 'BERNARD_MAIN_BASE_URL': 'file:///invalid'})
         with self.assertRaisesRegex(ValueError, 'pi-branch.json'):
             launcher.validate({**values, 'BERNARD_BRANCH_API': 'unsupported'})
         with self.assertRaisesRegex(ValueError, 'pi-branch.json 的 api'):
             launcher.validate(values, {'base_url': 'http://localhost:1234/v1', 'model': 'm', 'api': 'unsupported'})
         with self.assertRaisesRegex(ValueError, '输出'):
-            launcher.validate({**values, 'BERNARD_ROUTER_CONTEXT_WINDOW': '100'})
-        independent = {'BERNARD_WEB_TOKEN': 'synthetic'}
+            launcher.validate({**values, 'BERNARD_MAIN_CONTEXT_WINDOW': '100'})
+        independent = {'BERNARD_WEBCHAT_TOKEN': 'synthetic-webchat-token-00000'}
         for role in launcher.MODEL_ROLES:
             if role != 'BRANCH':
                 independent.update({f'BERNARD_{role}_BASE_URL': 'http://localhost:1234/v1', f'BERNARD_{role}_MODEL': role})
@@ -822,35 +1055,28 @@ class LauncherTests(unittest.TestCase):
                                   'input': ['text', 'image'], 'contextWindow': 262144, 'maxTokens': 24576,
                                   'cost': {'input': 0, 'output': 0, 'cacheRead': 0, 'cacheWrite': 0},
                                   'compat': {'supportsDeveloperRole': False}}
-                for profile in ['pi', 'pi-a2a']:
-                    models = json.loads((root / '.bernard' / profile / 'models.json').read_text())['providers']
-                    self.assertEqual(set(models), {'bernard', 'bernard-router', 'bernard-ihub', 'bernard-branch', 'bernard-a2a'})
-                    for role in launcher.MODEL_ROLES:
-                        provider = 'bernard' if role == 'MAIN' else 'bernard-' + role.lower()
-                        self.assertEqual(models[provider], {'baseUrl': base_url,
-                                         'apiKey': f'$BERNARD_{role}_MODEL_API_KEY',
-                                         'api': 'openai-responses', 'models': [expected_model]})
-                        self.assertEqual(env[f'BERNARD_{role}_MODEL_API_KEY'], 'test-secret')
-                    self.assertNotIn('test-secret', json.dumps(models))
+                models = json.loads((root / '.bernard/pi/models.json').read_text())['providers']
+                self.assertEqual(set(models), {'bernard', 'bernard-branch'})
+                for role in launcher.MODEL_ROLES:
+                    provider = 'bernard' if role == 'MAIN' else 'bernard-' + role.lower()
+                    self.assertEqual(models[provider], {'baseUrl': base_url,
+                                     'apiKey': f'$BERNARD_{role}_MODEL_API_KEY',
+                                     'api': 'openai-responses', 'models': [expected_model]})
+                    self.assertEqual(env[f'BERNARD_{role}_MODEL_API_KEY'], 'test-secret')
+                self.assertNotIn('test-secret', json.dumps(models))
 
     def test_deepseek_system_role_compatibility_is_scoped_to_each_official_responses_role(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
             values = {**self.values(), 'BERNARD_BASE_URL': 'https://api.deepseek.com',
-                      'BERNARD_MODEL': 'deepseek-flash', 'BERNARD_API': 'openai-responses',
-                      'BERNARD_ROUTER_BASE_URL': 'https://api.deepseek.com.other.example/v1',
-                      'BERNARD_A2A_BASE_URL': 'https://another-provider.example/v1'}
+                      'BERNARD_MODEL': 'deepseek-flash', 'BERNARD_API': 'openai-responses'}
             self.pi_branch(root, base_url='https://api.deepseek.com', model='deepseek-flash', api='openai-completions')
             launcher.prepare(root, values)
-            for profile in ['pi', 'pi-a2a']:
-                models = json.loads((root / '.bernard' / profile / 'models.json').read_text())['providers']
-                self.assertEqual(models['bernard']['models'][0]['compat'], {'supportsDeveloperRole': False})
-                for provider in ['bernard-router', 'bernard-branch', 'bernard-a2a']:
-                    self.assertNotIn('compat', models[provider]['models'][0])
-                    self.assertEqual(models[provider]['models'][0]['id'], 'deepseek-flash')
-                self.assertEqual(models['bernard-router']['baseUrl'], values['BERNARD_ROUTER_BASE_URL'])
-                self.assertEqual(models['bernard-branch']['api'], 'openai-completions')
-                self.assertEqual(models['bernard-a2a']['baseUrl'], values['BERNARD_A2A_BASE_URL'])
+            models = json.loads((root / '.bernard/pi/models.json').read_text())['providers']
+            self.assertEqual(models['bernard']['models'][0]['compat'], {'supportsDeveloperRole': False})
+            self.assertNotIn('compat', models['bernard-branch']['models'][0])
+            self.assertEqual(models['bernard-branch']['models'][0]['id'], 'deepseek-flash')
+            self.assertEqual(models['bernard-branch']['api'], 'openai-completions')
 
     def test_run_state_symlink_cannot_escape(self):
         with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as outside:
@@ -912,6 +1138,7 @@ class LauncherTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             generated = (root / 'config/.env').read_text()
             created = launcher.read_env(root / 'config/.env')
+            self.assertEqual(created['BERNARD_INSTANCE_NAME'], 'Hybrid Super Agent')
             token = created['BERNARD_WEB_TOKEN']
             blank = generated
             for key in launcher.INIT_TOKENS:
@@ -980,7 +1207,7 @@ class LauncherTests(unittest.TestCase):
                 launcher.initialize(root)
                 agents = root / 'config/agents.json'
                 mcp = root / 'config/mcp.json'
-                self.assertEqual(json.loads(agents.read_text()), {role:{'skills':[], 'mcp':[]} for role in ['main','router','ihub','branch','a2a']})
+                self.assertEqual(json.loads(agents.read_text()), {role:{'skills':[], 'mcp':[]} for role in ['main','branch']})
                 self.assertEqual(json.loads(mcp.read_text()), {'mcpServers':{}})
                 custom = '{"branch":{"skills":["custom"],"mcp":[]}}\n'
                 agents.write_text(custom)
@@ -1100,6 +1327,551 @@ class LauncherTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, '标记不完整'):
                 launcher.prepare(root, self.values())
             self.assertEqual(filename.read_text(), 'manual text with missing markers')
+
+    def test_webchat_only_mode_validates_prepares_and_cleans_stale_connect_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            values = {k: v for k, v in self.values().items() if k != 'BERNARD_WEB_TOKEN'}
+            # Missing BERNARD_WEBCHAT_TOKEN without IM is rejected.
+            with self.assertRaisesRegex(ValueError, 'BERNARD_WEBCHAT_TOKEN'):
+                launcher.validate({k: v for k, v in values.items() if k != 'BERNARD_WEBCHAT_TOKEN'})
+            # IM enabled still requires BERNARD_WEB_TOKEN.
+            with self.assertRaisesRegex(ValueError, 'BERNARD_WEB_TOKEN'):
+                launcher.validate({k: v for k, v in self.im_values().items() if k != 'BERNARD_WEB_TOKEN'})
+            # Prepare with IM first so stale connect files exist.
+            _, im_cfg = launcher.prepare(root, self.im_values())
+            self.assertEqual(im_cfg, root / '.bernard/config/connect.toml')
+            self.assertTrue((root / '.bernard/config/connect.toml').is_file())
+            self.assertTrue((root / '.bernard/config/pi-connect-adapter').is_file())
+            # Switch to Webchat-only (no IM, no BERNARD_WEB_TOKEN).
+            launcher.validate(values)
+            env, config = launcher.prepare(root, values)
+            self.assertEqual(config, root / '.bernard/config/main.json')
+            self.assertFalse((root / '.bernard/config/connect.toml').exists())
+            self.assertFalse((root / '.bernard/config/pi-connect-adapter').exists())
+            main_cfg = json.loads(config.read_text())
+            self.assertEqual(main_cfg['routes'], [{'channel': 'webchat:bernard', 'origin': 'webchat:bernard', 'delivery': 'catalog'}])
+            self.assertEqual(main_cfg['previous_owner_route'], 'webchat:bernard')
+            webchat_cfg = json.loads((root / '.bernard/config/webchat.json').read_text())
+            self.assertEqual(webchat_cfg['channel'], 'webchat:bernard')
+            self.assertEqual(webchat_cfg['ingress_token'], env['BERNARD_MAIN_INGRESS_TOKEN'])
+
+    def test_webchat_only_supervise_skips_connect_and_starts_webchat_without_im_or_connect_binary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / '.bernard/logs').mkdir(parents=True)
+            (root / 'config').mkdir()
+            values = {k: v for k, v in self.values().items() if k != 'BERNARD_WEB_TOKEN'}
+            values.update({'BERNARD_INSTANCE_NAME': 'webchat-solo',
+                           'BERNARD_OBSERVER_TOKEN': 'synthetic-observer-0000000000',
+                           'BERNARD_WEBCHAT_TOKEN': 'synthetic-webchat-0000000000'})
+            (root / 'config/.env').write_text(''.join(f'{key}={value}\n' for key, value in values.items()))
+            env = {'PATH': os.environ.get('PATH', ''), 'BERNARD_MAIN_HOST': 'broker',
+                   'BERNARD_MAIN_INGRESS_TOKEN': 'synthetic-private-ingress'}
+            config = root / '.bernard/config/main.json'
+            started, handlers, peers, saved_meta = [], {}, [], {}
+
+            class Child:
+                pid = 987654
+                def poll(self):
+                    return None
+                def wait(self, timeout):
+                    return 0
+
+            def spawn(command, **kwargs):
+                started.append((command, kwargs))
+                for descriptor in kwargs['pass_fds']:
+                    peer = launcher.socket.socket(fileno=os.dup(descriptor))
+                    self.addCleanup(peer.close)
+                    peer.settimeout(1)
+                    peer.sendall(b'?')
+                    peers.append(peer)
+                return Child()
+
+            def saved(path, value):
+                saved_meta[Path(path).name] = value
+                if not peers:
+                    handlers[launcher.signal.SIGTERM]()
+
+            with patch.object(launcher, 'connect_binary', return_value=root / 'missing-pi-connect'), \
+                 patch.object(launcher, 'foreground_stdout', return_value=False) as foreground, \
+                 patch.object(launcher, 'json_health', return_value=True), \
+                 patch.object(launcher.subprocess, 'Popen', side_effect=spawn), \
+                 patch.object(launcher.signal, 'signal', side_effect=lambda kind, handler: handlers.update({kind: handler})), \
+                 patch.object(launcher.os, 'killpg'), patch.object(launcher, 'save_json', side_effect=saved), \
+                 patch.object(launcher.time, 'sleep', side_effect=lambda _: handlers[launcher.signal.SIGTERM]()), \
+                 patch.object(launcher.os, 'umask'), patch.object(launcher.Path, 'cwd', return_value=root), \
+                 patch.object(launcher, 'require_dependencies'), patch.object(launcher, 'prepare', return_value=(env, config)), \
+                 patch('builtins.print') as printed:
+                flag = '--local-html-preview'
+                for args, expected_ui in [([], ('webchat',)), (['--with-ui'], ('observer', 'webchat')), (['--with-ui', flag], ('observer', 'webchat'))]:
+                    with self.subTest(args=args), patch('sys.argv', ['start.sh', *args]):
+                        started.clear()
+                        saved_meta.clear()
+                        launcher.main()
+                        self.assertEqual(len(started), 1 + len(expected_ui))
+                        self.assertIn('broker.ts', started[0][0][2])
+                        self.assertEqual(saved_meta['launcher.json']['mode'], 'webchat-only')
+                        self.assertNotIn('connect', saved_meta['launcher.json']['children'])
+                        for (command, options), service in zip(started[1:], expected_ui, strict=True):
+                            expected = [str(SOURCE / f'connect/{service}/bin/{service}.mjs'), '--root', str(root)]
+                            if service == 'webchat' and flag in args:
+                                expected.append(flag)
+                            self.assertEqual(command[1:], expected)
+                            self.assertEqual(options['env'], {'PATH': env['PATH']})
+                with patch('sys.argv', ['start.sh']):
+                    foreground.side_effect = [True, True]
+                    started.clear()
+                    peers.clear()
+                    launcher.main()
+                    self.assertEqual(len(peers), 1)
+                    self.assertEqual(peers[0].recv(2), b'+')
+                self.assertTrue(any('Webchat 模式，未启用 IM，实例：webchat-solo' in str(call.args[0]) for call in printed.call_args_list if call.args))
+            with self.assertRaisesRegex(ValueError, 'BERNARD_WEBCHAT_TOKEN'):
+                launcher.supervise(root, {k: v for k, v in values.items() if k != 'BERNARD_WEBCHAT_TOKEN'},
+                                   env, config, with_ui=False)
+
+    def test_branch_only_mode_validates_and_prepares_without_im_or_web_token(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            values = {k: v for k, v in self.values().items() if not k.startswith('BERNARD_FEISHU_') and k != 'BERNARD_WEB_TOKEN'}
+            with self.assertRaisesRegex(ValueError, 'BERNARD_UPSTREAM_TOKEN'):
+                launcher.validate(values, branch_only=True)
+            values['BERNARD_UPSTREAM_TOKEN'] = 'upstream-secret-token-1234567890'
+            launcher.validate(values, branch_only=True)
+            env, config = launcher.prepare(root, values, branch_only=True)
+            self.assertEqual(config, root / '.bernard/config/main.json')
+            self.assertEqual(env['BERNARD_UPSTREAM_TOKEN'], 'upstream-secret-token-1234567890')
+            self.assertEqual(env['BERNARD_BRANCH_ONLY'], '1')
+            main_cfg = json.loads(config.read_text())
+            self.assertEqual(main_cfg['routes'], [])
+            self.assertNotIn('history', main_cfg)
+            settings = json.loads((root / '.bernard/pi/settings.json').read_text())
+            self.assertFalse(any(path.endswith('/core/extensions/main-ingress.ts') for path in settings['extensions']))
+            self.assertFalse((root / '.bernard/config/webchat.json').exists())
+            self.assertFalse((root / '.bernard/config/connect.toml').exists())
+            projected = json.loads((root / '.bernard/agent/branch-instances.json').read_text())
+            self.assertEqual(projected, {'instances': []})
+
+    def test_branch_instances_config_validates_projects_and_strips_tokens_from_native_env(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            launcher.instance_documents(root, SOURCE)
+            peer_sock = str((root.parent / 'peer-domain.sock').resolve())
+            (root / 'config/branch-instances.json').write_text(json.dumps({
+                'instances': [{
+                    'id': 'research',
+                    'responsibility': '深度研究与资料核查',
+                    'enabled': True,
+                    'transport': {'type': 'unix_socket', 'socket': peer_sock},
+                    'auth_token_env': 'BERNARD_BRANCH_RESEARCH_TOKEN',
+                    'max_inflight': 2,
+                }]
+            }))
+            values = {
+                **self.values(),
+                'BERNARD_UPSTREAM_TOKEN': 'upstream-self-token-123456789012',
+                'BERNARD_BRANCH_RESEARCH_TOKEN': 'research-child-token-123456789012',
+            }
+            env, _ = launcher.prepare(root, values)
+            self.assertEqual(env['BERNARD_UPSTREAM_TOKEN'], 'upstream-self-token-123456789012')
+            self.assertEqual(env['BERNARD_BRANCH_RESEARCH_TOKEN'], 'research-child-token-123456789012')
+            projected = json.loads((root / '.bernard/agent/branch-instances.json').read_text())
+            self.assertEqual(projected['instances'][0]['id'], 'research')
+            self.assertEqual(projected['instances'][0]['max_inflight'], 2)
+            native = launcher.native_environment(root, values, 'codex')
+            self.assertNotIn('BERNARD_UPSTREAM_TOKEN', native)
+            self.assertNotIn('BERNARD_BRANCH_RESEARCH_TOKEN', native)
+            # Self-socket must be rejected
+            (root / 'config/branch-instances.json').write_text(json.dumps({
+                'instances': [{
+                    'id': 'self_loop',
+                    'responsibility': 'invalid self loop',
+                    'enabled': True,
+                    'transport': {'type': 'unix_socket', 'socket': str((root / '.bernard/agent/broker.sock').resolve())},
+                    'auth_token_env': 'BERNARD_SELF_TOKEN',
+                }]
+            }))
+            with self.assertRaisesRegex(ValueError, '不能指向自身'):
+                launcher.branch_instances_config(root)
+
+    def test_branch_instances_autostart_config_validation_and_derivation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            launcher.instance_documents(root, SOURCE)
+            child_a = (root.parent / 'child-a').resolve()
+            child_b = (root.parent / 'child-b').resolve()
+            (root / 'config/branch-instances.json').write_text(json.dumps({
+                'instances': [
+                    {
+                        'id': 'arch',
+                        'responsibility': '架构设计',
+                        'enabled': True,
+                        'autostart': True,
+                        'transport': {'type': 'unix_socket', 'socket': str(child_a / '.bernard/agent/broker.sock')},
+                        'auth_token_env': 'BERNARD_BRANCH_ARCH_TOKEN',
+                    },
+                    {
+                        'id': 'ui',
+                        'responsibility': '交互界面',
+                        'enabled': True,
+                        'autostart': True,
+                        'run_root': str(child_b),
+                        'transport': {'type': 'unix_socket', 'socket': str(child_b / 'custom.sock')},
+                        'auth_token_env': 'BERNARD_BRANCH_UI_TOKEN',
+                    },
+                ]
+            }))
+            cfg = launcher.branch_instances_config(root)
+            self.assertEqual(cfg['instances'][0]['autostart'], True)
+            self.assertEqual(cfg['instances'][0]['run_root'], str(child_a))
+            self.assertEqual(cfg['instances'][1]['run_root'], str(child_b))
+
+            # Non-standard socket without run_root fails when autostart=true
+            (root / 'config/branch-instances.json').write_text(json.dumps({
+                'instances': [{
+                    'id': 'bad_sock',
+                    'responsibility': 'x',
+                    'autostart': True,
+                    'transport': {'type': 'unix_socket', 'socket': str(child_b / 'custom.sock')},
+                    'auth_token_env': 'BERNARD_BRANCH_X_TOKEN',
+                }]
+            }))
+            with self.assertRaisesRegex(ValueError, '须指定 run_root'):
+                launcher.branch_instances_config(root)
+
+            # Non-boolean autostart fails
+            (root / 'config/branch-instances.json').write_text(json.dumps({
+                'instances': [{
+                    'id': 'bad_bool',
+                    'responsibility': 'x',
+                    'autostart': 'true',
+                    'transport': {'type': 'unix_socket', 'socket': str(child_a / '.bernard/agent/broker.sock')},
+                    'auth_token_env': 'BERNARD_BRANCH_X_TOKEN',
+                }]
+            }))
+            with self.assertRaisesRegex(ValueError, 'autostart 必须为布尔值'):
+                launcher.branch_instances_config(root)
+
+            # Self run_root fails
+            (root / 'config/branch-instances.json').write_text(json.dumps({
+                'instances': [{
+                    'id': 'self_root',
+                    'responsibility': 'x',
+                    'autostart': True,
+                    'run_root': str(root),
+                    'transport': {'type': 'unix_socket', 'socket': str(child_a / '.bernard/agent/broker.sock')},
+                    'auth_token_env': 'BERNARD_BRANCH_X_TOKEN',
+                }]
+            }))
+            with self.assertRaisesRegex(ValueError, 'run_root 不能指向自身'):
+                launcher.branch_instances_config(root)
+
+            # Duplicate autostart run_root fails
+            (root / 'config/branch-instances.json').write_text(json.dumps({
+                'instances': [
+                    {'id': 'dup1', 'responsibility': 'a', 'autostart': True, 'run_root': str(child_a),
+                     'transport': {'type': 'unix_socket', 'socket': str(child_a / 'a.sock')}, 'auth_token_env': 'BERNARD_BRANCH_A_TOKEN'},
+                    {'id': 'dup2', 'responsibility': 'b', 'autostart': True, 'run_root': str(child_a),
+                     'transport': {'type': 'unix_socket', 'socket': str(child_a / 'b.sock')}, 'auth_token_env': 'BERNARD_BRANCH_B_TOKEN'},
+                ]
+            }))
+            with self.assertRaisesRegex(ValueError, 'run_root 重复'):
+                launcher.branch_instances_config(root)
+
+    def test_no_branches_flag_rejected_with_non_start_modes(self):
+        result = subprocess.run(
+            [sys.executable, str(SOURCE / 'core/launcher/main.py'), '--check', '--no-branches'],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('--no-branches', result.stderr)
+
+    def test_start_autostart_branches_reuses_spawns_isolates_failures_and_guards_cycles(self):
+        with tempfile.TemporaryDirectory(dir='/tmp', prefix='b-auto-') as tmp:
+            base = Path(tmp).resolve()
+            parent = base / 'parent'
+            (parent / '.bernard/logs').mkdir(parents=True)
+            reused_dir = base / 'reused'
+            spawn_dir = base / 'spawned'
+            fail_dir = base / 'fail_exit'
+            timeout_dir = base / 'timeout'
+            missing_dir = base / 'missing_env'
+            cycle_dir = base / 'cycle'
+            for d in (reused_dir, spawn_dir, fail_dir, timeout_dir, cycle_dir):
+                (d / 'config').mkdir(parents=True)
+                (d / 'config/.env').write_text('BERNARD_UPSTREAM_TOKEN=synthetic-token-123456789012\n')
+            missing_dir.mkdir(parents=True)
+
+            # Live health socket for already-running reused_dir
+            reused_sock = reused_dir / '.bernard/agent/broker.sock'
+            reused_sock.parent.mkdir(parents=True)
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            srv.bind(str(reused_sock))
+            srv.listen(5)
+            stop_srv = threading.Event()
+
+            def serve_health():
+                srv.settimeout(0.2)
+                while not stop_srv.is_set():
+                    try:
+                        conn, _ = srv.accept()
+                    except socket.timeout:
+                        continue
+                    except OSError:
+                        break
+                    with conn:
+                        conn.recv(1024)
+                        conn.sendall(b'{"ok":true}\n')
+
+            t = threading.Thread(target=serve_health, daemon=True)
+            t.start()
+
+            spawned_calls = []
+            real_popen = subprocess.Popen
+
+            def fake_popen(cmd, *, cwd, env, **kwargs):
+                cwd_path = Path(cwd).resolve()
+                spawned_calls.append((cwd_path, cmd, dict(env)))
+                if cwd_path == spawn_dir:
+                    sock_file = cwd_path / '.bernard/agent/broker.sock'
+                    sock_file.parent.mkdir(parents=True, exist_ok=True)
+                    script = (
+                        "import socket, time, signal, sys\n"
+                        "s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n"
+                        f"s.bind({str(sock_file)!r})\n"
+                        "s.listen(5)\n"
+                        "s.settimeout(0.2)\n"
+                        "alive = True\n"
+                        "def stop(*_): global alive; alive = False\n"
+                        "signal.signal(signal.SIGTERM, stop)\n"
+                        "while alive:\n"
+                        "  try: c, _ = s.accept()\n"
+                        "  except socket.timeout: continue\n"
+                        "  with c: c.recv(1024); c.sendall(b'{\"ok\":true}\\n')\n"
+                    )
+                    return real_popen([sys.executable, '-c', script], cwd=cwd, env=env, **kwargs)
+                if cwd_path == fail_dir:
+                    return real_popen([sys.executable, '-c', 'import sys; sys.exit(3)'], cwd=cwd, env=env, **kwargs)
+                if cwd_path == timeout_dir:
+                    return real_popen([sys.executable, '-c', 'import time; time.sleep(30)'], cwd=cwd, env=env, **kwargs)
+                raise AssertionError(f'unexpected spawn for {cwd_path}')
+
+            instances_cfg = {'instances': [
+                {'id': 'reused', 'responsibility': 'r', 'enabled': True, 'autostart': True,
+                 'run_root': str(reused_dir), 'transport': {'type': 'unix_socket', 'socket': str(reused_sock)}, 'auth_token_env': 'TOK_1'},
+                {'id': 'spawned', 'responsibility': 's', 'enabled': True, 'autostart': True,
+                 'run_root': str(spawn_dir), 'transport': {'type': 'unix_socket', 'socket': str(spawn_dir / '.bernard/agent/broker.sock')}, 'auth_token_env': 'TOK_2'},
+                {'id': 'disabled_one', 'responsibility': 'd', 'enabled': False, 'autostart': True,
+                 'run_root': str(base / 'disabled'), 'transport': {'type': 'unix_socket', 'socket': str(base / 'disabled/.bernard/agent/broker.sock')}, 'auth_token_env': 'TOK_3'},
+                {'id': 'manual_one', 'responsibility': 'm', 'enabled': True, 'autostart': False,
+                 'run_root': str(base / 'manual'), 'transport': {'type': 'unix_socket', 'socket': str(base / 'manual/.bernard/agent/broker.sock')}, 'auth_token_env': 'TOK_4'},
+                {'id': 'cycle_one', 'responsibility': 'c', 'enabled': True, 'autostart': True,
+                 'run_root': str(cycle_dir), 'transport': {'type': 'unix_socket', 'socket': str(cycle_dir / '.bernard/agent/broker.sock')}, 'auth_token_env': 'TOK_5'},
+                {'id': 'missing_one', 'responsibility': 'x', 'enabled': True, 'autostart': True,
+                 'run_root': str(missing_dir), 'transport': {'type': 'unix_socket', 'socket': str(missing_dir / '.bernard/agent/broker.sock')}, 'auth_token_env': 'TOK_6'},
+                {'id': 'fail_one', 'responsibility': 'f', 'enabled': True, 'autostart': True,
+                 'run_root': str(fail_dir), 'transport': {'type': 'unix_socket', 'socket': str(fail_dir / '.bernard/agent/broker.sock')}, 'auth_token_env': 'TOK_7'},
+                {'id': 'timeout_one', 'responsibility': 't', 'enabled': True, 'autostart': True,
+                 'run_root': str(timeout_dir), 'transport': {'type': 'unix_socket', 'socket': str(timeout_dir / '.bernard/agent/broker.sock')}, 'auth_token_env': 'TOK_8'},
+            ]}
+            logs = []
+            base_env = {
+                'PATH': os.environ.get('PATH', ''),
+                'BERNARD_WEB_TOKEN': 'secret-must-not-leak',
+                'BERNARD_UPSTREAM_TOKEN': 'secret-must-not-leak',
+                'BERNARD_AUTOSTART_VISITED': json.dumps([str(cycle_dir)]),
+            }
+            managed = []
+            try:
+                managed, reused = launcher.start_autostart_branches(
+                    parent, instances_cfg, logs, source=SOURCE, branch_timeout=1.2,
+                    popen=fake_popen, base_env=base_env,
+                )
+                self.assertEqual([cid for cid, _ in reused], ['reused'])
+                self.assertEqual([cid for cid, _, _ in managed], ['spawned'])
+                # Verify reused, disabled, manual, cycle, missing were NOT spawned
+                spawned_roots = {r for r, _, _ in spawned_calls}
+                self.assertEqual(spawned_roots, {spawn_dir, fail_dir, timeout_dir})
+                # Verify spawned command & sanitized environment
+                spawn_entry = next(item for item in spawned_calls if item[0] == spawn_dir)
+                self.assertEqual(spawn_entry[1], [sys.executable, str(SOURCE / 'core/launcher/main.py'), '--branch-only'])
+                self.assertNotIn('BERNARD_WEB_TOKEN', spawn_entry[2])
+                self.assertNotIn('BERNARD_UPSTREAM_TOKEN', spawn_entry[2])
+                visited_passed = set(json.loads(spawn_entry[2]['BERNARD_AUTOSTART_VISITED']))
+                self.assertIn(str(parent), visited_passed)
+                self.assertIn(str(cycle_dir), visited_passed)
+                # Managed child is running and healthy; stop_process_groups terminates it cleanly
+                spawned_proc = managed[0][1]
+                self.assertIsNone(spawned_proc.poll())
+                launcher.stop_process_groups([spawned_proc], timeout=5)
+                self.assertIsNotNone(spawned_proc.poll())
+                # Reused server is STILL healthy (untouched)
+                self.assertTrue(launcher.json_health(reused_sock))
+            finally:
+                launcher.stop_process_groups([p for _, p, _ in managed], timeout=5)
+                for f in logs:
+                    f.close()
+                stop_srv.set()
+                srv.close()
+                t.join(timeout=2)
+
+    def test_supervise_branch_only_autostarts_reuses_survives_child_exit_and_stops_managed(self):
+        with tempfile.TemporaryDirectory(dir='/tmp', prefix='b-sup-') as tmp:
+            base = Path(tmp).resolve()
+            parent = base / 'p'
+            child_auto = base / 'c1'
+            child_ext = base / 'c2'
+            child_bad = base / 'c3'
+            child_crash = base / 'c4'
+            for d in (parent, child_auto, child_ext, child_crash):
+                d.mkdir(parents=True)
+                launcher.instance_documents(d, SOURCE)
+            child_bad.mkdir(parents=True)
+
+            def write_branch_env(d, tok, extra=None):
+                vals = {
+                    'BERNARD_BASE_URL': 'http://127.0.0.1:19999/v1',
+                    'BERNARD_API_KEY': 'synthetic-key',
+                    'BERNARD_MODEL': 'gpt-5',
+                    'BERNARD_API': 'openai-responses',
+                    'BERNARD_UPSTREAM_TOKEN': tok,
+                    **(extra or {}),
+                }
+                (d / 'config/.env').write_text(''.join(f'{k}={json.dumps(v)}\n' for k, v in vals.items()), encoding='utf-8')
+                os.chmod(d / 'config/.env', 0o600)
+
+            tok_p = 'parent-upstream-token-123456789012'
+            tok_c1 = 'child1-upstream-token-123456789012'
+            tok_c2 = 'child2-upstream-token-123456789012'
+            tok_c4 = 'child4-upstream-token-123456789012'
+            write_branch_env(child_auto, tok_c1)
+            write_branch_env(child_ext, tok_c2)
+            write_branch_env(child_crash, tok_c4)
+            write_branch_env(parent, tok_p, {
+                'BERNARD_BRANCH_C1_TOKEN': tok_c1,
+                'BERNARD_BRANCH_C2_TOKEN': tok_c2,
+                'BERNARD_BRANCH_C3_TOKEN': 'missing-child-token-12345678901234',
+                'BERNARD_BRANCH_C4_TOKEN': tok_c4,
+            })
+            (parent / 'config/branch-instances.json').write_text(json.dumps({
+                'instances': [
+                    {'id': 'c1', 'responsibility': 'auto child', 'enabled': True, 'autostart': True,
+                     'transport': {'type': 'unix_socket', 'socket': str(child_auto / '.bernard/agent/broker.sock')},
+                     'auth_token_env': 'BERNARD_BRANCH_C1_TOKEN'},
+                    {'id': 'c2', 'responsibility': 'external reused child', 'enabled': True, 'autostart': True,
+                     'transport': {'type': 'unix_socket', 'socket': str(child_ext / '.bernard/agent/broker.sock')},
+                     'auth_token_env': 'BERNARD_BRANCH_C2_TOKEN'},
+                    {'id': 'c3', 'responsibility': 'missing child', 'enabled': True, 'autostart': True,
+                     'transport': {'type': 'unix_socket', 'socket': str(child_bad / '.bernard/agent/broker.sock')},
+                     'auth_token_env': 'BERNARD_BRANCH_C3_TOKEN'},
+                    {'id': 'c4', 'responsibility': 'crashable child', 'enabled': True, 'autostart': True,
+                     'transport': {'type': 'unix_socket', 'socket': str(child_crash / '.bernard/agent/broker.sock')},
+                     'auth_token_env': 'BERNARD_BRANCH_C4_TOKEN'},
+                ]
+            }), encoding='utf-8')
+
+            def wait_health(sock_path, timeout=20.0):
+                deadline = time.monotonic() + timeout
+                while time.monotonic() < deadline:
+                    try:
+                        if launcher.json_health(sock_path):
+                            return True
+                    except (OSError, ValueError):
+                        pass
+                    time.sleep(0.15)
+                return False
+
+            ext_proc = subprocess.Popen(
+                [sys.executable, str(SOURCE / 'core/launcher/main.py'), '--branch-only'],
+                cwd=child_ext, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                start_new_session=True, text=True,
+            )
+            parent_proc = None
+            try:
+                self.assertTrue(wait_health(child_ext / '.bernard/agent/broker.sock'), 'external child broker did not start')
+                deadline = time.monotonic() + 10.0
+                while time.monotonic() < deadline and not (child_ext / '.bernard/launcher.json').is_file():
+                    self.assertIsNone(ext_proc.poll(), 'external child exited unexpectedly')
+                    time.sleep(0.1)
+                ext_broker_pid = json.loads((child_ext / '.bernard/launcher.json').read_text())['children']['broker']
+
+                parent_proc = subprocess.Popen(
+                    [sys.executable, str(SOURCE / 'core/launcher/main.py'), '--branch-only'],
+                    cwd=parent, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    start_new_session=True, text=True,
+                )
+                self.assertTrue(wait_health(parent / '.bernard/agent/broker.sock'), 'parent broker did not start')
+                # Wait until launcher.json is written (after autostart completes)
+                deadline = time.monotonic() + 25.0
+                while time.monotonic() < deadline and not (parent / '.bernard/launcher.json').is_file():
+                    self.assertIsNone(parent_proc.poll(), 'parent exited unexpectedly during startup')
+                    time.sleep(0.15)
+                meta = json.loads((parent / '.bernard/launcher.json').read_text())
+                self.assertTrue(meta['branch_instances']['c1']['managed'])
+                self.assertTrue(meta['branch_instances']['c4']['managed'])
+                self.assertTrue(meta['branch_instances']['c2']['reused'])
+                self.assertNotIn('c3', meta['branch_instances'])
+                self.assertTrue(wait_health(child_auto / '.bernard/agent/broker.sock', timeout=5.0))
+                self.assertTrue(wait_health(child_crash / '.bernard/agent/broker.sock', timeout=5.0))
+                self.assertEqual(json.loads((child_ext / '.bernard/launcher.json').read_text())['children']['broker'], ext_broker_pid)
+
+                # Kill managed child c4 mid-run: parent and c1 MUST keep running!
+                c4_pid = meta['branch_instances']['c4']['pid']
+                os.killpg(c4_pid, signal.SIGKILL)
+                time.sleep(0.8)
+                self.assertIsNone(parent_proc.poll(), 'parent must survive managed child crash')
+                self.assertTrue(launcher.json_health(parent / '.bernard/agent/broker.sock'))
+                self.assertTrue(launcher.json_health(child_auto / '.bernard/agent/broker.sock'))
+
+                # Stop parent with SIGTERM: c1 must be stopped cleanly, c2 (reused) must stay alive!
+                os.killpg(parent_proc.pid, signal.SIGTERM)
+                out, err = parent_proc.communicate(timeout=15)
+                self.assertIn('已自动拉起分支实例：c1', out)
+                self.assertIn('复用已运行的分支实例：c2', out)
+                self.assertIn('分支实例 c3 启动失败', err)
+                self.assertIn('分支实例 c4 已退出', err)
+                c1_pid = meta['branch_instances']['c1']['pid']
+                deadline = time.monotonic() + 10.0
+                while time.monotonic() < deadline:
+                    try:
+                        os.kill(c1_pid, 0)
+                    except ProcessLookupError:
+                        break
+                    time.sleep(0.1)
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(c1_pid, 0)
+                self.assertTrue(launcher.json_health(child_ext / '.bernard/agent/broker.sock'))
+
+                # Also verify --no-branches does NOT autostart c1
+                parent_proc = subprocess.Popen(
+                    [sys.executable, str(SOURCE / 'core/launcher/main.py'), '--branch-only', '--no-branches'],
+                    cwd=parent, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    start_new_session=True, text=True,
+                )
+                deadline = time.monotonic() + 20.0
+                while time.monotonic() < deadline and not (parent / '.bernard/launcher.json').is_file():
+                    self.assertIsNone(parent_proc.poll())
+                    time.sleep(0.15)
+                meta2 = json.loads((parent / '.bernard/launcher.json').read_text())
+                self.assertEqual(meta2['branch_instances'], {})
+                with self.assertRaises((OSError, ValueError)):
+                    launcher.json_health(child_auto / '.bernard/agent/broker.sock')
+                os.killpg(parent_proc.pid, signal.SIGTERM)
+                parent_proc.communicate(timeout=15)
+                parent_proc = None
+            finally:
+                if parent_proc is not None and parent_proc.poll() is None:
+                    launcher.stop_process_groups([parent_proc], timeout=5)
+                if parent_proc is not None:
+                    for stream in (parent_proc.stdout, parent_proc.stderr):
+                        if stream:
+                            stream.close()
+                if ext_proc.poll() is None:
+                    launcher.stop_process_groups([ext_proc], timeout=5)
+                for stream in (ext_proc.stdout, ext_proc.stderr):
+                    if stream:
+                        stream.close()
 
 
 if __name__ == '__main__':

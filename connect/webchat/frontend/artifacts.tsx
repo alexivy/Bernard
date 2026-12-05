@@ -1,136 +1,60 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import type { ArtifactSummary, ChatClient, ChatState } from './client.mjs';
+import { createElement, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { ChatClient, ChatState, DocumentCatalogItem, HtmlArtifact, StaticNode } from './client.mjs';
 import { MarkdownMessage } from './markdown';
-import { HtmlArtifactPreview } from './html-artifact';
+import { HtmlArtifactPreview, LocalHtmlPreview } from './html-artifact';
+import { navigationBlockReason } from './navigation-guard.mjs';
+export { navigationBlockReason } from './navigation-guard.mjs';
 
-const paths: Record<string, string> = {
-  doc: 'M14 3H6a1 1 0 0 0-1 1v16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8ZM14 3v5h5M8 12h8M8 16h6',
-  books: 'M4 4h4v16H4zM11 4h4v16h-4zM18 5l3 14M2 21h20',
-  close: 'm6 6 12 12M6 18 18 6',
-  copy: 'M8 8h12v13H8zM16 8V3H3v13h5',
-  download: 'M12 3v12m-4-4 4 4 4-4M4 16v4h16v-4',
-  search: 'M16 10a6 6 0 1 1-12 0 6 6 0 0 1 12 0m-1 5 5 5',
-  down: 'm7 10 5 5 5-5',
-  refresh: 'M20 7v5h-5M4 17v-5h5M19 10a7 7 0 0 0-12-5L4 8m16 8-3 3A7 7 0 0 1 5 14',
-};
-export function Icon({ name }: { name: string }) {
-  return <svg className="icon" viewBox="0 0 24 24" aria-hidden="true"><path d={paths[name] ?? paths.doc} /></svg>;
-}
+const paths:Record<string,string>={doc:'M14 3H6a1 1 0 0 0-1 1v16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8ZM14 3v5h5M8 12h8M8 16h6',books:'M4 4h4v16H4zM11 4h4v16h-4zM18 5l3 14M2 21h20',list:'M9 6h11M9 12h11M9 18h11M4 6h.01M4 12h.01M4 18h.01',activity:'M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0ZM6.5 12H9l1.5-3.5 2.5 7 1.5-3.5h3','activity-idle':'M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0Z','activity-unknown':'M6 12h12',close:'m6 6 12 12M6 18 18 6',collapse:'M15 4v16M9 8l4 4-4 4',copy:'M8 8h12v13H8zM16 8V3H3v13h5',download:'M12 3v12m-4-4 4 4 4-4M4 16v4h16v-4',search:'M16 10a6 6 0 1 1-12 0 6 6 0 0 1 12 0m-1 5 5 5',refresh:'M20 7v5h-5M4 17v-5h5M19 10a7 7 0 0 0-12-5L4 8m16 8-3 3A7 7 0 0 1 5 14',eye:'M2 12s4-6 10-6 10 6 10 6-4 6-10 6S2 12 2 12Zm13 0a3 3 0 1 1-6 0 3 3 0 0 1 6 0Z','eye-off':'m3 3 18 18M10 6a10 10 0 0 1 2 0c6 0 10 6 10 6a16 16 0 0 1-3 3M6 7C4 9 2 12 2 12s4 6 10 6c1 0 2 0 3-.5m-5-7a3 3 0 0 0 4 4'};
+export function Icon({name}:{name:string}){return <svg className="icon" viewBox="0 0 24 24" aria-hidden="true"><path d={paths[name]??paths.doc}/></svg>;}
 
-export function ArtifactReader({ state, client, libraryOpen, setLibraryOpen }: {
-  state: ChatState; client: ChatClient; libraryOpen: boolean; setLibraryOpen: (open: boolean) => void;
-}) {
-  const [query, setQuery] = useState('');
-  const [notice, setNotice] = useState('');
-  const scroll = useRef<HTMLDivElement>(null);
-  const library = useRef<HTMLElement>(null);
-  const search = useRef<HTMLInputElement>(null);
-  const positions = useRef(new Map<string, number>());
-  const artifact = state.artifact;
-  const openReference = useCallback((id: string, revision: number) => { void client.openArtifact(id, revision); }, [client]);
-  const latest = state.latestArtifact;
-  const hasUpdate = Boolean(artifact && latest?.id === artifact.id && latest.revision > artifact.revision);
-  const groups = useMemo(() => {
-    const result = new Map<string, { title: string; items: ArtifactSummary[] }>();
-    for (const item of state.artifacts) {
-      if (!result.has(item.workId)) result.set(item.workId, { title: item.workTitle, items: [] });
-      result.get(item.workId)!.items.push(item);
-    }
-    return [...result.entries()];
-  }, [state.artifacts]);
+const staticTags=new Set('h1 h2 h3 h4 h5 h6 p div section article main header footer aside blockquote ul ol li dl dt dd table caption thead tbody tfoot tr th td pre code kbd samp em strong b i s del u small sup sub span hr br'.split(' '));
+function StaticHtml({artifact}:{artifact:HtmlArtifact}){let remaining=4096;function render(node:StaticNode,index:number,depth=0):React.ReactNode{if(--remaining<0||depth>48)return null;if(typeof node==='string')return node;if(!node||!staticTags.has(node.tag)||!Array.isArray(node.children))return null;return createElement(node.tag,{key:index},node.tag==='br'||node.tag==='hr'?undefined:node.children.map((child,position)=>render(child,position,depth+1)));}const body=artifact.staticBody,nodes=Array.isArray(body?.nodes)?body.nodes:[];return <>{!nodes.length?<p role="status">没有可安全显示的正文，可下载此版本。</p>:<div className="static-plan markdown-content">{nodes.map((node,index)=>render(node,index))}</div>}{body?.limited&&<p className="static-plan-note">静态查看，交互不可用</p>}</>;}
+function HtmlPlan({artifact,client}:{artifact:HtmlArtifact;client:ChatClient}){return <>{artifact.localPreview?<LocalHtmlPreview artifact={artifact}/>:<StaticHtml artifact={artifact}/>} {artifact.preview==='available'&&<details className="explicit-preview"><summary>联网预览选项</summary><HtmlArtifactPreview artifact={artifact} client={client}/></details>}</>;}
+export function handleLibraryEscape(event:Pick<KeyboardEvent,'key'|'isComposing'|'defaultPrevented'|'preventDefault'>,closeLibrary:()=>void){if(event.key!=='Escape'||event.isComposing||event.defaultPrevented)return;event.preventDefault();closeLibrary();}
 
-  useEffect(() => {
-    if (query === state.artifactQuery) return;
-    const timer = setTimeout(() => { void client.loadArtifacts({ query }); }, 250);
-    return () => clearTimeout(timer);
-  }, [query, state.artifactQuery, client]);
-  useEffect(() => {
-    if (!notice) return;
-    const timer = setTimeout(() => setNotice(''), 3500);
-    return () => clearTimeout(timer);
-  }, [notice]);
-  useEffect(() => {
-    if (!libraryOpen) return;
-    search.current?.focus();
-    void client.loadArtifacts({ query });
-    const dismiss = (event: PointerEvent) => {
-      if (!(event.target instanceof Element) || event.target.closest('[data-library-toggle]')) return;
-      if (!library.current?.contains(event.target)) setLibraryOpen(false);
-    };
-    const escape = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        setLibraryOpen(false);
-        document.querySelector<HTMLButtonElement>('#library-toggle')?.focus();
-      }
-    };
-    document.addEventListener('pointerdown', dismiss);
-    document.addEventListener('keydown', escape);
-    return () => { document.removeEventListener('pointerdown', dismiss); document.removeEventListener('keydown', escape); };
-  }, [libraryOpen, setLibraryOpen]);
-  useLayoutEffect(() => {
-    if (scroll.current && artifact) scroll.current.scrollTop = positions.current.get(artifact.id) ?? 0;
-  }, [artifact?.id, artifact?.revision, state.readerOpen]);
+function referencedAssets(body:string){return [...new Set([...body.matchAll(/!\[[^\]]*\]\(asset:([0-9a-f-]{36})\)/g)].map(match=>match[1]))].sort();}
+function importReferences(body:string){return [...new Set([...body.matchAll(/!\[[^\]]*\]\((?:<([^>]+)>|([^\s)]+))\)/g)].map(match=>match[1]||match[2]).filter(path=>path&&!/^[a-z][a-z0-9+.-]*:/i.test(path)&&!path.startsWith('/')&&!path.includes('..')))];}
+type ImportDraft={files:File[];markdown:File;images:File[];paths:string[];mappings:Record<string,string>};
 
-  async function copy() {
-    if (!artifact || artifact.format === 'html') return;
-    try { await navigator.clipboard.writeText(artifact.content); setNotice('已复制 Markdown'); }
-    catch { setNotice('无法访问剪贴板，请手动复制或下载文档。'); }
-  }
-  function open(id: string) { setLibraryOpen(false); void client.openArtifact(id); }
-  return <section className="artifact-reader" aria-label="产物阅读区" hidden={!state.readerOpen}>
-    <header className="reader-header">
-      <div className="breadcrumb"><Icon name="doc" /><span title={artifact?.workTitle}>{artifact?.workTitle || '产物'}</span></div>
-      <div className="reader-tools">
-        <button className="reader-button" id="library-toggle" data-library-toggle aria-expanded={libraryOpen}
-          aria-controls="artifact-library" onClick={() => setLibraryOpen(!libraryOpen)}><Icon name="books" />全部产物<Icon name="down" /></button>
-        {artifact?.format !== 'html' && <button className="icon-button" onClick={() => { void copy(); }} disabled={!artifact || state.artifactLoading}
-          title="复制 Markdown" aria-label="复制 Markdown"><Icon name="copy" /></button>}
-        {artifact && !state.artifactLoading
-          ? <a className="icon-button" href={`/api/artifacts/${encodeURIComponent(artifact.id)}/download?revision=${artifact.revision}`}
-              download title={artifact.format === 'html' ? '下载此版本（含脚本）' : '下载 Markdown'}
-              aria-label={artifact.format === 'html' ? '下载此版本（含脚本）' : '下载 Markdown'}><Icon name="download" /></a>
-          : <button className="icon-button" disabled aria-label="下载产物"><Icon name="download" /></button>}
-        <button className="icon-button" onClick={() => { client.closeArtifact(); setLibraryOpen(false); }}
-          title="收起阅读区" aria-label="收起阅读区"><Icon name="close" /></button>
-      </div>
-    </header>
-    {hasUpdate && <div className="artifact-update" role="status"><Icon name="refresh" />
-      <span>有新版本 v{latest!.revision}</span><button className="reader-button" disabled={state.artifactLoading}
-        onClick={() => { void client.refreshArtifact(); }}>{state.artifactLoading ? '加载中…' : `刷新到 v${latest!.revision}`}</button>
-    </div>}
-    {state.artifactError && <div className="artifact-error" role="alert">{state.artifactError}
-      <button className="text-button" onClick={() => { void client.retryArtifact(); }}>重试</button></div>}
-    {notice && <div className="reader-notice" role="status">{notice}</div>}
-    <div className="artifact-scroll" ref={scroll} aria-busy={state.artifactLoading}
-      onScroll={() => { if (artifact && scroll.current) positions.current.set(artifact.id, scroll.current.scrollTop); }}>
-      {artifact ? <article className={`artifact-document${artifact.format === 'html' ? ' html-artifact' : ''}`}>
-        <div className="document-meta"><span className="version-label">v{artifact.revision}</span><span>{artifact.format === 'html' ? 'HTML' : 'Markdown'}</span>
-          <time dateTime={artifact.updatedAt}>{artifact.updatedAt ? new Date(artifact.updatedAt).toLocaleString('zh-CN') : ''}</time></div>
-        {artifact.format === 'html'
-          ? state.readerOpen && !state.artifactLoading && <HtmlArtifactPreview key={`${artifact.id}@${artifact.revision}`} artifact={artifact} client={client} />
-          : <>{!/^#\s+\S/m.test(artifact.content) && <h1>{artifact.title}</h1>}
-            <MarkdownMessage text={artifact.content} onOpenArtifact={openReference} /></>}
-      </article> : <div className="reader-empty"><Icon name="doc" /><h2>{state.artifactLoading ? '正在读取产物…' : '打开一份产物'}</h2>
-        {!state.artifactLoading && <button className="reader-button" data-library-toggle onClick={() => setLibraryOpen(true)}>浏览全部产物</button>}</div>}
-    </div>
-    {artifact && <footer className="reader-footer"><span>{artifact.title}</span><span>v{artifact.revision}</span></footer>}
-    <section className="artifact-library" id="artifact-library" ref={library} role="dialog" aria-label="全部产物" hidden={!libraryOpen}>
-      <div className="library-heading"><strong>全部产物</strong><button className="icon-button" aria-label="关闭产物目录"
-        onClick={() => setLibraryOpen(false)}><Icon name="close" /></button></div>
-      <label className="artifact-search"><Icon name="search" /><input ref={search} type="search" maxLength={200}
-        value={query} onChange={event => setQuery(event.target.value)} aria-label="搜索事项或文档" placeholder="搜索事项或文档" /></label>
-      <div className="library-results" aria-busy={state.artifactsLoading}>
-        {groups.map(([id, group]) => <section className="library-group" key={id}><h3>{group.title}</h3>
-          {group.items.map(item => <button key={item.id} className={`library-item ${artifact?.id === item.id ? 'selected' : ''}`}
-            aria-current={artifact?.id === item.id ? 'true' : undefined} onClick={() => open(item.id)}>
-            <Icon name="doc" /><span><strong>{item.title}</strong><small>v{item.revision}{item.summary ? ` · ${item.summary}` : ''}</small></span>
-            {artifact?.id === item.id && item.revision > artifact.revision && <em>有更新</em>}
-          </button>)}
-        </section>)}
-        {!groups.length && <p className="library-empty">{state.artifactsLoading ? '正在读取…' : query ? '没有匹配的产物' : '暂无产物'}</p>}
-        {state.artifactCursor && <button className="history-button" disabled={state.artifactsLoading}
-          onClick={() => { void client.loadArtifacts({ more: true }); }}>加载更多</button>}
-      </div>
-    </section>
-  </section>;
+type Props={state:ChatState;client:ChatClient;libraryOpen:boolean;setLibraryOpen:(open:boolean)=>void;closeReader:()=>void;onNavigationGuardChange?:(guard:()=>boolean)=>void};
+export function ArtifactReader({state,client,libraryOpen,setLibraryOpen,closeReader,onNavigationGuardChange}:Props){
+ const [query,setQuery]=useState(''),[mode,setMode]=useState<'read'|'edit'>('read'),[preview,setPreview]=useState(false),[title,setTitle]=useState(''),[body,setBody]=useState(''),[notice,setNotice]=useState(''),[mutating,setMutating]=useState(false),[staged,setStaged]=useState<any[]>([]),[importDraft,setImportDraft]=useState<ImportDraft|null>(null);
+ const search=useRef<HTMLInputElement>(null),trigger=useRef<HTMLButtonElement>(null),importInput=useRef<HTMLInputElement>(null),assetInput=useRef<HTMLInputElement>(null);
+ const documentDetail=state.document,artifactDetail=state.artifact,current=documentDetail??artifactDetail,dirty=!!documentDetail&&mode==='edit'&&(title!==documentDetail.title||body!==documentDetail.bodyMarkdown||staged.length>0);
+ const documents=useMemo(()=>state.catalogItems.filter(item=>item.kind==='document'),[state.catalogItems]),artifacts=useMemo(()=>state.catalogItems.filter(item=>item.kind==='artifact'),[state.catalogItems]);
+ useEffect(()=>{if(documentDetail){setMode('read');setPreview(false);setTitle(documentDetail.title);setBody(documentDetail.bodyMarkdown);setStaged([]);}else{setMode('read');setStaged([]);}},[documentDetail?.documentId,documentDetail?.revision,artifactDetail?.id,artifactDetail?.revision]);
+ useEffect(()=>{const unload=(event:BeforeUnloadEvent)=>{if(!mutating&&!navigationBlockReason({dirty,documentReceipt:state.documentReceipt,unsettledSend:state.unsettledSend}))return;event.preventDefault();event.returnValue='';};window.addEventListener('beforeunload',unload);return()=>window.removeEventListener('beforeunload',unload);},[dirty,mutating,state.documentReceipt,state.unsettledSend]);
+ useEffect(()=>{if(!libraryOpen)return;search.current?.focus();const timer=window.setTimeout(()=>void client.loadDocumentCatalog({query}),160);return()=>window.clearTimeout(timer);},[libraryOpen,query,client]);
+ useEffect(()=>{if(!libraryOpen)return;const key=(event:KeyboardEvent)=>handleLibraryEscape(event,()=>{setLibraryOpen(false);trigger.current?.focus();});window.document.addEventListener('keydown',key);return()=>window.document.removeEventListener('keydown',key);},[libraryOpen,setLibraryOpen]);
+ const guard=useCallback(()=>{const blocked=mutating?'document:mutation':navigationBlockReason({dirty,documentReceipt:state.documentReceipt,unsettledSend:state.unsettledSend});if(blocked==='document:mutation'){setNotice('当前操作尚未结束，完成后再切换。');return false;}if(blocked===null){if(mode==='edit'){void client.endEditorSession('navigation');setMode('read');}return true;}if(blocked!=='dirty'){setNotice(`导航已阻断：${blocked} 尚未结算。`);return false;}if(!window.confirm('放弃未保存的修改？'))return false;setMode('read');setTitle(documentDetail?.title??'');setBody(documentDetail?.bodyMarkdown??'');setStaged([]);void client.endEditorSession('discard');return true;},[dirty,mutating,documentDetail,state.documentReceipt,state.unsettledSend,mode,client]);
+ useEffect(()=>{onNavigationGuardChange?.(guard);return()=>onNavigationGuardChange?.(()=>true);},[guard,onNavigationGuardChange]);
+ async function runMutation(action:()=>Promise<unknown>,success:string|((value:any)=>string)){if(mutating)return;setMutating(true);setNotice('');try{const value=await action();setNotice(typeof success==='function'?success(value):success);}catch(error:any){setNotice(error?.status===409?'版本已更新；本地修改仍保留，请复制需要的内容后重新打开最新版本。':error?.message||'操作失败；请重新打开文档核对当前版本后再决定是否重试。');}finally{setMutating(false);}}
+ async function choose(item:DocumentCatalogItem){if(!guard())return;setLibraryOpen(false);trigger.current?.focus();await client.openCatalogItem(item);}
+ async function beginEdit(){if(!documentDetail||mutating)return;setMutating(true);setNotice('');try{await client.startEditorSession();setMode('edit');}catch(error:any){setNotice(error?.message||'无法进入编辑。');}finally{setMutating(false);}}
+ async function save(){if(!documentDetail||mutating)return;await runMutation(async()=>{await client.saveDocument({expectedRevision:documentDetail.headRevision,title,bodyMarkdown:body,assetIds:referencedAssets(body)});setMode('read');},'已保存为新 revision。');}
+ async function filesSelected(files:File[]){const markdown=files.filter(file=>/\.(md|markdown)$/i.test(file.name)),images=files.filter(file=>!markdown.includes(file));if(markdown.length!==1||images.some(file=>!['image/png','image/jpeg','image/webp','image/gif'].includes(file.type))){setNotice('一次请选择恰好一份 Markdown，并只附 PNG/JPEG/WebP/GIF。');return;}const text=await markdown[0].text(),paths=importReferences(text);setImportDraft({files,markdown:markdown[0],images,paths,mappings:{}});}
+ async function submitImport(){if(!importDraft||!guard())return;const mappings=importDraft.paths.flatMap(path=>importDraft.mappings[path]===undefined?[]:[{sourcePath:path,imageIndex:Number(importDraft.mappings[path])}]);await runMutation(async()=>{await client.importDocument(importDraft.files,mappings);setImportDraft(null);},'导入成功。');}
+ async function uploadAsset(file:File){if(!documentDetail)return;await runMutation(async()=>{const value:any=await client.uploadDocumentAsset(file,documentDetail.headRevision);setStaged(items=>[...items,value]);},'图片已暂存；插入并保存后才进入新 revision。');}
+ async function saveAs(){if(!artifactDetail||artifactDetail.format!==undefined)return;await runMutation(()=>client.saveArtifactAsDocument(artifactDetail.id,artifactDetail.revision,artifactDetail.title),'已另存为独立文档；原 artifact 未改变。');}
+ function close(){if(guard())closeReader();}
+ const selectedKey=documentDetail?`document:${documentDetail.documentId}:${documentDetail.revision}`:artifactDetail?`artifact:${artifactDetail.id}:${artifactDetail.revision}`:'';
+ return <section className="artifact-reader document-workspace" id="artifact-reader" aria-label="文档工作区" aria-busy={mutating} hidden={!state.readerOpen}>
+  <h2 className="sr-only" id="document-workspace-heading" tabIndex={-1}>文档</h2>
+  <header className="reader-header document-toolbar">
+   <div className="document-picker"><button ref={trigger} className="document-picker-trigger" data-library-toggle aria-haspopup="listbox" aria-expanded={libraryOpen} aria-controls="document-picker-list" onClick={()=>setLibraryOpen(!libraryOpen)}><span><strong>{current?.title||'选择文档或方案'}</strong><small>{documentDetail?`Markdown Document · exact r${documentDetail.revision} · ${documentDetail.editable?'可编辑':'历史只读'}`:artifactDetail?`${artifactDetail.format==='html'?'HTML':'Markdown'} Artifact · exact v${artifactDetail.revision} · 固定版本只读`:'打开下拉菜单浏览'}</small></span><span aria-hidden="true">▾</span></button>
+    <section className="document-picker-menu" id="document-picker-list" role="listbox" aria-label="文档与已发布方案" hidden={!libraryOpen}><label className="artifact-search"><Icon name="search"/><input ref={search} value={query} onChange={event=>setQuery(event.target.value)} placeholder="搜索标题" aria-label="搜索文档或方案"/></label><div className="picker-actions"><button className="text-button" onClick={()=>importInput.current?.click()}>导入 Markdown</button></div><h3 id="document-group">可编辑 Markdown Documents</h3>{documents.map(item=>{const key=`document:${item.documentId}:${item.revision}`;return <button role="option" className="document-picker-item" aria-selected={selectedKey===key} key={key} onClick={()=>void choose(item)}><span><strong>{item.title}</strong><small>r{item.revision} · Markdown</small></span><em>可编辑</em></button>;})}<h3 id="artifact-group">已发布方案 / Artifacts</h3>{artifacts.map(item=>{const key=`artifact:${item.artifactId}:${item.revision}`;return <button role="option" className="document-picker-item" aria-selected={selectedKey===key} key={key} onClick={()=>void choose(item)}><span><strong>{item.title}</strong><small>v{item.revision} · {item.bodyFormat}</small></span><em>只读</em></button>;})}{!state.catalogLoading&&!state.catalogItems.length&&<p className="library-empty">没有匹配对象，请修改搜索词。</p>}{state.catalogLoading&&<p className="library-empty" role="status">正在搜索…</p>}{state.catalogCursor&&<button className="history-button" onClick={()=>void client.loadDocumentCatalog({query,more:true})}>加载更多</button>}</section>
+   </div>
+   <div className="reader-tools"><input ref={importInput} type="file" hidden multiple accept=".md,.markdown,image/png,image/jpeg,image/webp,image/gif" onChange={event=>{void filesSelected(Array.from(event.currentTarget.files||[]));event.currentTarget.value='';}}/>{documentDetail&&documentDetail.editable&&mode==='read'&&<button className="reader-button" onClick={()=>void beginEdit()}>编辑</button>}<button className="toolbar-button reader-icon-button" aria-label="收起文档" onClick={close}><Icon name="collapse"/></button></div>
+  </header>
+  {notice&&<div className="reader-notice" role="status">{notice}</div>}
+  {state.documentReceipt&&!['committed','rejected'].includes(state.documentReceipt.status)&&<div className="document-receipt" role="alert"><strong>保存结果待确认</strong><span>request …{state.documentReceipt.requestId.slice(-8)} · {state.documentReceipt.status}</span><button className="reader-button" onClick={()=>void client.queryDocumentRequest()}>查询结果</button>{state.documentReceipt.status==='missing'&&<button className="reader-button" onClick={()=>void client.retryDocumentRequest()}>同 requestId 重试</button>}</div>}
+  <div className="artifact-scroll">
+   {documentDetail&&mode==='read'&&<article className="artifact-document document-reading"><div className="document-reading-banner"><strong>安全只读阅读态</strong><span>打开和浏览不会调用模型。</span><label>版本 <select value={documentDetail.revision} onChange={event=>{if(guard())void client.openDocument(documentDetail.documentId,Number(event.target.value));}}>{documentDetail.revisions.map(item=><option key={item.revision} value={item.revision}>r{item.revision} · {item.title}</option>)}</select></label>{documentDetail.revision!==documentDetail.headRevision&&<button className="reader-button" onClick={()=>void runMutation(()=>client.restoreDocument(documentDetail.revision,documentDetail.headRevision),'历史版本已恢复为新 revision。')}>恢复为新版本</button>}</div><h1>{documentDetail.title}</h1><MarkdownMessage text={documentDetail.bodyMarkdown} document={{documentId:documentDetail.documentId,revision:documentDetail.revision}}/></article>}
+   {documentDetail&&mode==='edit'&&<article className="document-editor"><div className="document-edit-banner"><strong>编辑 Markdown 源文</strong><span>不自动保存；成功保存后返回只读。</span><em>{dirty?'未保存':'未修改'}</em></div><label>标题<input value={title} maxLength={320} onChange={event=>setTitle(event.target.value)}/></label><div className="editor-tabs"><button className={!preview?'active':''} onClick={()=>setPreview(false)}>源文</button><button className={preview?'active':''} onClick={()=>setPreview(true)}>安全预览</button></div>{preview?<MarkdownMessage text={body} document={{documentId:documentDetail.documentId,revision:documentDetail.revision}}/>:<textarea className="document-source" value={body} onChange={event=>setBody(event.target.value)} spellCheck={false}/>}<div className="document-editor-footer"><span>{[...body].length} / 128000 字符 · {new TextEncoder().encode(body).length} / 524288 字节</span><button className="primary-button" disabled={!dirty||mutating} onClick={()=>void save()}>{mutating?'保存中…':'保存'}</button>{dirty&&<button className="reader-button" onClick={()=>{const armed=client.armDraftSnapshot({draftTitleCandidate:title,bodyMarkdown:body,assetIds:referencedAssets(body)});setNotice(armed?'下一条消息将使用一次性 immutable 草稿快照。':'无法武装草稿快照。');}}>随下一条提供草稿</button>}<button className="reader-button" onClick={()=>{if(guard()){void client.endEditorSession('cancel');setMode('read');}}}>取消</button></div><aside className="document-assets"><h3>本文档图片</h3><input ref={assetInput} type="file" hidden accept="image/png,image/jpeg,image/webp,image/gif" onChange={event=>{const file=event.currentTarget.files?.[0];if(file)void uploadAsset(file);event.currentTarget.value='';}}/><button className="reader-button" onClick={()=>assetInput.current?.click()}>上传图片</button>{[...documentDetail.assets,...staged].map((asset:any)=><div className="document-asset-row" key={asset.assetId}><span>{asset.displayName||asset.assetId}</span><button className="text-button" onClick={()=>setBody(value=>value+`\n\n${asset.suggestedMarkdown||`![${asset.displayName||'图片'}](asset:${asset.assetId})`}\n`)}>插入</button><button className="text-button" onClick={()=>{if(referencedAssets(body).includes(asset.assetId)){setNotice('请先从正文移除该图片引用。');return;}void runMutation(async()=>{const result=await client.deleteDocumentAsset(asset.assetId,documentDetail.headRevision);setStaged(items=>items.filter(item=>item.assetId!==asset.assetId));return result;},value=>value?.cleanupStatus==='pending'?`图片已从当前可用列表移除；物理文件清理已排队${value.cleanupError?`（${value.cleanupError}）`:''}。`:'图片已从当前可用列表移除，物理文件已清理。');}}>移除</button></div>)}</aside></article>}
+   {artifactDetail&&<article className={`artifact-document${artifactDetail.format==='html'?' html-artifact':''}`}><div className="document-reading-banner"><strong>已发布 artifact · 固定版本 · 只读</strong><span>publication 不属于文档编辑事务。</span></div><div className="document-meta"><span>v{artifactDetail.revision}</span><span>{artifactDetail.format==='html'?'HTML':artifactDetail.format==='unknown'?'未知格式':'Markdown'}</span></div>{artifactDetail.format==='html'?<HtmlPlan artifact={artifactDetail} client={client}/>:artifactDetail.format==='unknown'?<p>此格式无法在这里阅读。</p>:<><MarkdownMessage text={artifactDetail.content}/><button className="primary-button" onClick={()=>void saveAs()}>另存为可编辑文档</button></>}</article>}
+   {!current&&!state.artifactLoading&&<div className="reader-empty"><Icon name="doc"/><h2>打开一份文档</h2><button className="reader-button" onClick={()=>setLibraryOpen(true)}>浏览文档与方案</button></div>}
+  </div>
+  {importDraft&&<div className="document-modal" role="dialog" aria-modal="true" aria-label="图片路径映射"><div><h2>映射 Markdown 图片路径</h2><p>系统不会按 basename 猜测。每个引用可选择一份图片或保留缺图。</p>{importDraft.paths.map(path=><label key={path}><code>{path}</code><select value={importDraft.mappings[path]??''} onChange={event=>setImportDraft({...importDraft,mappings:{...importDraft.mappings,[path]:event.target.value}})}><option value="">保留缺图</option>{importDraft.images.map((file,index)=><option value={index} key={index}>{file.name}</option>)}</select></label>)}<div><button className="reader-button" onClick={()=>setImportDraft(null)}>取消</button><button className="primary-button" onClick={()=>void submitImport()}>确认导入</button></div></div></div>}
+ </section>;
 }

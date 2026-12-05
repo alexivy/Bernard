@@ -65,6 +65,7 @@ export function createBranchTools({bernardRoot=resolve(ROOT,'../../../../core/ag
       return promptObservation;
     },
     instructions:`${prompt}\n你是Bernard执行分支；任务和来源由宿主绑定。不要递归派单或直接发送Web/IM消息。重要进展、提问或附件通过bernard_branch_status交main审阅。\n`+
+      `动手前先核对前提与现状：若发现关键前提冲突、高代价歧义或不可逆方案选择，不得静默脑补跑完实现，立即用bernard_branch_status(kind="question")说明已核实事实与选项并等待确认。涉及代码改动、排查分析或方案研究时，最终答复简明写清结论、实测覆盖与未覆盖缺口（不以“测试通过”代指全面验证）、自行补齐的假设或风险及可抽检的关键文件路径/commit/产物位置（简单查询保持直答）。\n`+
       (toolsRoot?`已验证可复用工具目录：${toolsRoot}。核对原件后用bernard_mem_memory的entity:"tool",op:"remember"保存说明、验证范围与完整files，纳入共享检索。bernard_verified_tool仅拷原件，不能代替共享登记。`:'复用工具通过bernard_mem_memory的entity:"tool"保存文件本体与索引，不猜原生文件写入目录。'),
     async execute(params,context={}){
       const name=params.tool||params.name,review=context.review===true||context.mode==='review';
@@ -84,7 +85,7 @@ export function createBranchTools({bernardRoot=resolve(ROOT,'../../../../core/ag
           const session=sessionPrefix+sessionId;
           const value=await callTool(config,name,args,callId,context.signal,{client:executor,session,turn:context.turnId||params.turnId,
             requestId:JSON.stringify([executor,session,callId]),requestIdentityScope:context.requestIdentityScope,
-            contextManager:sessionPrefix.startsWith('claude-')?'claude-native':'codex-native'});
+            contextManager:sessionPrefix.startsWith('claude-')?'claude-native':sessionPrefix.startsWith('agy-')?'agy-native':'codex-native'});
           return result(name==='bernard_mem_context'&&args?.op==='status'?{...value,host:{...value.host,...await status(context),prompt_observation:promptObservation,mode:review?'review':'branch'}}:value);
         }
         args=Object.fromEntries(Object.entries(args).filter(([,value])=>value!==null));

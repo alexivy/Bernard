@@ -16,11 +16,19 @@ npm run observer -- --root /absolute/bernard-run-directory
 node /absolute/Bernard/connect/observer/bin/observer.mjs --root /absolute/bernard-run-directory --port 9830
 ```
 
-`--root` 必须明确指向已有实例运行根。观察台只从该实例 `config/.env` 读取 `BERNARD_OBSERVER_TOKEN` 与 `BERNARD_OBSERVER_PORT`（默认9830，`--port` 优先），不读取其中其他键、不修改账本或启动模型；不需要额外构建。仅监听 `127.0.0.1`。访问码由 `start.sh --init` 新建配置时生成，观察台不生成或改写配置。`config/.env` 须为当前用户所有的普通文件、权限不对组和其他用户开放、无软/硬链接，配置目录不可由组或其他用户写入。访问码缺失、格式无效（须为24–256个非空白ASCII字符）或端口无效时拒绝启动，不关闭认证。旧版 `config/observer.json` 不再读取。
+`--root` 必须明确指向已有实例运行根。观察台品牌始终为 `Bernard`，`Observer` 是独立模块名，规范化实例显示名作为次要实例标识；页面标题按 `Bernard Observer — <实例显示名>` 排列。观察台只从该实例 `config/.env` 读取 `BERNARD_OBSERVER_TOKEN`、`BERNARD_OBSERVER_PORT`（默认9830，`--port` 优先）和可选 `BERNARD_OBSERVER_ORIGIN`，并从 launcher 生成的 `.bernard/config/instance.json` 读取规范化实例显示名；不读取其他模型配置、不修改账本或启动模型。显示投影缺失的旧实例使用 `Hybrid Super Agent`，配置过新值后先执行 `start.sh --prepare`，再重启 Observer。进程仍只监听 `127.0.0.1`。访问码由 `start.sh --init` 新建配置时生成，观察台不生成或改写配置。`config/.env` 须为当前用户所有的普通文件、权限不对组和其他用户开放、无软/硬链接，配置目录不可由组或其他用户写入。访问码缺失、格式无效（须为24–256个非空白ASCII字符）、端口或发布地址无效时拒绝启动，不关闭认证。旧版 `config/observer.json` 不再读取。
 
-终端仅打印无访问码的本机地址和配置位置；在本机私密查看 `config/.env`，将 `BERNARD_OBSERVER_TOKEN` 填入页面连接表单。页面仅在当前标签页 sessionStorage 保留访问码，刷新可继续使用。旧 fragment 登录链接仍可消费并清除地址栏中的访问码，但生产启动不再打印含长期凭据的链接。重启 Observer 不更换访问码；Ctrl+C 只停止观察台。`--demo` 继续使用内存临时访问码，不读写实例配置。
+监听成功并取得实际端口后，Observer 生成一份不可变 endpoint policy。启动输出、同源 bootstrap、浏览器 API base、Cookie Path、Host 校验和诊断 generation 全部引用这份 policy；API 与 Cookie 路径包含每次启动的新 generation，旧标签页和另一实例的 Cookie 不能落入新实例。页面先读取不含秘密的 `/bootstrap.js`，校验 generation 和相对 API base 的结构，再发起认证或数据请求；不再用页面端口自行拼 API 路径，也不以 `location.origin` 与 advertised origin 的精确相等作为登录条件。
 
-两项独立 UI 均只从各自 JSON 的 `token` 字段读取访问码，不从进程环境变量或 `config/.env` 取值，也不使用原版 Web 的 `BERNARD_WEB_TOKEN` 或 Webchat 的 broker ingress 凭据。`start.sh --with-ui` 通过相同的 `--root` 启动同一 CLI，无另一套生成或传递规则。程序化调用服务工厂须显式提供 token，只有 demo 可省略。旧版本访问码仅在内存中，无法自动恢复；要保留它，应由使用者启动新代码前私密写入上述文件并设为 0600，否则首次启动将生成新码。手动轮换也仅修改该文件并重启 Observer，不影响 Bernard 或另一个 UI。
+`BERNARD_OBSERVER_ORIGIN` 留空时 advertised origin 是 `http://127.0.0.1:<实际监听端口>`。如确需可信的本机端口映射，可显式填写例如 `http://localhost:19830`；只接受带端口的 `http` 回环 authority，不能含 credentials、path、query 或 fragment。`localhost` 与 `127.0.0.1` 只有显式配置时才会切换，IPv6 仅在服务实际监听 `::1` 时允许。映射允许代理保留 advertised Host 或将 Host 严格改写为实际监听 authority，但不会读取或信任 `Forwarded`、`X-Forwarded-*`，也不会扩大监听地址。请求 `Host` 仍须精确匹配实际监听或显式映射的 authority。
+
+在本机交互终端前台执行 `start.sh --with-ui` 时，Observer 成功监听后会向该终端打印带 `#token=…` 的回环登录链接，不写入应用日志。后台、重定向、管道、无法确认前台终端或独立实例 CLI 只打印无访问码的地址和手动提示；请在本机私密查看 `config/.env`，将 `BERNARD_OBSERVER_TOKEN` 填入页面连接表单。
+
+Observer 保留地址栏片段。刷新时优先使用有效会话 Cookie；没有有效会话时，页面尝试用片段中的访问码登录一次，失败则提示手动连接。访问码不进入请求地址或浏览器存储，只在同源认证请求的 Authorization 头中发送。复制完整 URL、截图、浏览器记录和书签可能泄露访问码。点击“断开”终止当前会话，但刷新仍含有效片段的地址会重新登录。
+
+Observer 不复用 Webchat、原版 Web 或 broker 的凭据。浏览器会话最多有效 24 小时，重启 Observer 后失效；重启本身不更换访问码。程序化只读请求仍使用 Bearer 访问码。手动轮换只需修改 Observer 自己的配置值并重启 Observer。`--demo` 仍使用内存临时访问码，不读写实例配置。
+
+Origin 仅用于脱敏诊断：与 advertised origin 的 scheme、hostname 或 port 不同，以及 Safari 可能发送的缺失或 `null` Origin，都不阻断本机登录。安全边界由仅监听回环、严格 Host allowlist、浏览器 API 必需的 `X-Bernard-Observer` 非简单请求头、明确 `Sec-Fetch-Site: cross-site` 拒绝、无 CORS 放行、独立访问码、SameSite Cookie、generation API 路径和只读路由共同承担。若收到 403，请按页面所示原因检查 Host、endpoint generation、浏览器标记或明确的跨站来源。来源拒绝诊断只含随机 request id、endpoint generation、受控的方法／阶段／原因、Host／Origin 分类、scheme／hostname／port mismatch 位图和受控的 Fetch-Site 分类；不记录 URL、Host／Origin 原文、query／fragment、Cookie、Authorization、访问码、消息或附件。复测请使用原先失败的浏览器和入口；不要分享登录链接或网络抓包。
 
 预览合成数据，不连接实例：
 
@@ -59,7 +67,7 @@ Branch 的“跟随已保存过程”默认开启，展开详情、读取未完�
 
 Router 默认展示 Router 执行，可切换普通请求和内部消息；Main 查看唯一 main 对各轮输入及后台消息的处理。Main 左侧事件来源使用单选，默认“用户发起”，可切换“后台审阅”“其他回复／交付”及“全部事件”。用户轮次完成后即使转为回复／交付记录，仍按已保存的 prompt 标记或同 ID 用户执行上下文归入用户发起；未知来源仅在全部事件中显示。
 
-Router 左侧的“拓扑”展示 sRouter 下的 iHub 根及直属子 iHub，节点显示 ID 和完整职责范围。打开或点击“刷新拓扑”时读取最新保存的职责版本，并查询 broker 当前的动态路由和根职责管理状态。关闭动态路由或无法连接 broker 时，已保存的职责仍可查看，页面会标明当前状态。拓扑由同一任务账本只读投影，接口为 `GET /api/router-topology`。
+Router 左侧的“拓扑”展示当前实例接入的领域 Bernard 分支实例，节点显示 ID 和完整职责范围。打开或点击“刷新拓扑”时查询 broker 当前的分支实例清单及上级接入状态；无法连接 broker 时，回退展示已投影的 `.bernard/agent/branch-instances.json`，页面会标明当前状态。接口为 `GET /api/router-topology`。
 
 Main 左侧选轮次，中间显示该轮 Main → Router → Branch 及后续返回链路，右侧显示所选节点详情；点击节点保留当前轮次和链路图。中栏默认收窄，右上角“全屏”将链路铺满页面视口；点击“退出全屏”或按 Esc 返回，保留当前轮次、选中节点和原阅读位置。箭头每次展开后三层，宽层分批读取。任务节点按修订区分，历史修订缺少可读取的原生会话时明确提示，不以当前修订代替。多次 Router 执行无法明确归因同一结果时显示关联缺口。图只根据现有精确 ID、修订和接收记录关联，不通过标题、时间邻近或当前最新会话推测。模型处理完成与外部交付分别显示，处理状态不能作为消息已送达的证据。Main 处理概况只在保存了非空错误时展示“处理错误”。
 
@@ -117,7 +125,7 @@ node /absolute/Bernard/core/bernard-mem/bin/bernard-mem.mjs save \
 - 当前记忆使用公共 `@bernard/mem/catalog` 的单独 SQLite 只读连接查询显式记忆根下的 `memory.sqlite`，不实例化可写的 `MemoryStore`，不扫描旧 CSV、外部参考根或 Markdown。
 - Pi 按任务绑定的 v3 JSONL 文件解析当前有效会话链；Codex 使用原版 App Server 的历史分页接口；Claude Code 使用官方 SDK 的历史读取接口。两种原生客户端都限定在该实例的私有配置根，不回退到日常客户端。
 - Codex 需要 PATH 中可用的原版 CLI。Claude 的读取 helper 使用根目录固定安装的 SDK，不需要启动一个 Claude 模型会话。
-- 不提供任务控制、聊天输入、模型设置、审批、重试投递等接口；观察台访问码独立于 broker/Connect 的管理凭证。
+- 不提供 WebSocket、任务控制、聊天输入、模型设置、审批、重试投递等接口；观察台访问码独立于 broker/Connect 的管理凭证。
 - 不复制历史到 Bernard-mem，不生成完整会话归档。只使用内存内有限数据；超出读取预算、文件缺失、结构不支持或读取超时时显示明确错误。
 - Broker / Router / Main 使用同一任务账本中的既有业务记录与 `execution_contexts` 执行引用，按明确关联读取相应 Pi 原生范围。没有记录的历史链路不会自动重建；独立复盘会话不在当前页面范围。
 
@@ -130,6 +138,8 @@ npm run test:observer
 # 原版 Codex + 本机合成模型的隔离历史读取验证，要求 PATH 中有 Codex CLI：
 npm run test:observer-native
 ```
+
+`test:observer` 在显式提供 `BERNARD_TEST_CHROME`（或源码 `.build/test-browsers/chromium/` 中存在项目隔离 Chromium）及 Python PTY 支持时，还会让真实 Observer CLI 在 PTY 中启动，消费其实际打印 URL，由真实 Chromium 原样打开并验证登录、status、刷新 Cookie 恢复和退出。浏览器始终使用全新临时 `user-data-dir`、basic password store 与 mock keychain，禁用代理和后台联网，结束后终止整个测试进程组并清理临时 profile；不会自动选择系统默认 Chrome。缺少这些宿主能力时该项明确跳过，不替代平台实机验收。
 
 测试在临时目录创建合成账本与会话。实际执行范围记于根目录 `docs/REVIEW.md`；本组件版本不替代整个 Bernard 的包版本。
 

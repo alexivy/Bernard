@@ -66,13 +66,13 @@ process.stdout.write(JSON.stringify({jsonrpc:'2.0',id:r.id,result})+'\\n');});`)
   let body='';for await(const part of req)body+=part;const r=JSON.parse(body);
   if(r.id===undefined){res.writeHead(202).end();return;}
   let result:unknown={};
-  if(r.method==='initialize'){appendFileSync(marker,'router\n');result={protocolVersion:r.params.protocolVersion,capabilities:{tools:{}},serverInfo:{name:'synthetic-http',version:'1'}};}
+  if(r.method==='initialize'){appendFileSync(marker,'main\n');result={protocolVersion:r.params.protocolVersion,capabilities:{tools:{}},serverInfo:{name:'synthetic-http',version:'1'}};}
   else if(r.method==='tools/list')result={tools:[{name:'lookup',description:'Synthetic HTTP query',inputSchema:{type:'object',properties:{}}}]};
-  else if(r.method==='tools/call')result={content:[{type:'text',text:'result-router'}]};
+  else if(r.method==='tools/call')result={content:[{type:'text',text:'result-main'}]};
   res.setHeader('Content-Type','application/json');res.end(JSON.stringify({jsonrpc:'2.0',id:r.id,result}));
  });await new Promise<void>(resolve=>http.listen(0,'127.0.0.1',resolve));
  const address=http.address();assert(address&&typeof address!=='string');
- mcpServers['router-mcp']={url:`http://127.0.0.1:${address.port}/mcp`,headers:{Authorization:'Bearer ${BERNARD_CAP_TEST_TOKEN}'},exposure:'direct'};
+ mcpServers['main-mcp']={url:`http://127.0.0.1:${address.port}/mcp`,headers:{Authorization:'Bearer ${BERNARD_CAP_TEST_TOKEN}'},exposure:'direct'};
  save(root,'agents',refs);save(root,'mcp',{mcpServers});
  const profile=join(root,'profile');mkdirSync(join(profile,'skills/default-skill'),{recursive:true});writeFileSync(join(profile,'skills/default-skill/SKILL.md'),'---\nname: default-skill\ndescription: UNSELECTED-DEFAULT-CATALOG\n---\nSynthetic default.');
  writeFileSync(join(profile,'mcp.json'),JSON.stringify({mcpServers:{global:{command:process.execPath,args:[script,'global-unselected',marker],exposure:'direct'}}}));

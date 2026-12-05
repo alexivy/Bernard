@@ -10,11 +10,8 @@ import {VisibleHistoryClient} from '../runtime/visible-history-client.mjs';
 // [CC] Internal plain-JS protocol is also executed by standalone watchdogs without a TS loader.
 // @ts-ignore
 import {queryInput,DAY,LIMITS,checkedTime} from '../runtime/visible-history-protocol.mjs';
-import {historyPolicy,historyGrant} from '../runtime/visible-history-scope.ts';
 
 const web='webchat:bernard',feishu='feishu:synthetic-owner',bridge='bridge:web:synthetic';
-const routes=[web,feishu,bridge,'feishu:other-user','feishu:group'].map(channel=>({channel,origin:channel}));
-const policy=historyPolicy({version:1,same_source:false,bindings:[{subject:'synthetic-owner',channels:[web,feishu,bridge]},{subject:'other',channels:['feishu:other-user']}]},routes)!;
 const now=Date.now(),from=new Date(now-3600000).toISOString(),until=new Date(now-1000).toISOString();
 const search={op:'search',from,until};
 const delay=(ms:number)=>new Promise(r=>setTimeout(r,ms));
@@ -24,7 +21,7 @@ function fixture(){
  const root=realpathSync(mkdtempSync(join(tmpdir(),'visible-history-')));mkdirSync(join(root,'.bernard/agent'),{recursive:true});
  const filename=join(root,'.bernard/agent/tasks.sqlite'),db=new DatabaseSync(filename);
  db.exec('PRAGMA journal_mode=WAL;CREATE TABLE main_turns(id TEXT PRIMARY KEY,route TEXT,kind TEXT,payload TEXT,status TEXT,created INTEGER,approved INTEGER)');
- let serial=0,checks=0,scope:any={role:'front',channel:web,project:'synthetic',execution:{id:'execution',token:'synthetic-only',runtime_epoch:'epoch',authority_version:1},grant:historyGrant(policy,web,'synthetic')};
+ let serial=0,checks=0,scope:any={role:'front',project:'synthetic',execution:{id:'execution',token:'synthetic-only',runtime_epoch:'epoch',authority_version:1}};
  const client=new VisibleHistoryClient({root,capture:()=>scope,authorize:async fixed=>{checks++;assert.deepEqual(fixed,scope);}});
  const put=(payload:any,options:any={})=>{const id=options.id||'turn-'+(++serial);db.prepare('INSERT INTO main_turns VALUES(?,?,?,?,?,?,?)').run(id,options.route||web,options.kind||'reply',typeof payload==='string'?payload:JSON.stringify(payload),options.status||'delivered',options.created??now-10000,options.approved??1);return id;};
  const prompt=(message:string,options:any={})=>put({type:'prompt',message},options);
@@ -45,38 +42,49 @@ test('time defaults, explicit offsets, exact 24h, invalid/future ranges, flags a
  for(const pattern of ['', '  ',null])assert.throws(()=>queryInput({op:'search',pattern},anchor),/invalid_pattern/);
  for(const flags of ['g','y','v','ii'])assert.throws(()=>queryInput({op:'search',pattern:'x',flags},anchor),/unsupported_flags/);
  assert.throws(()=>queryInput({op:'search',pattern:'x'.repeat(1025)},anchor),/invalid_pattern/);
- for(const input of [{limit:11},{path:'/synthetic'},{sql:'SELECT 1'},{roles:[]},{channels:['feishu:other']}])assert.throws(()=>queryInput({...search,...input},anchor));
+ const request={op:'search',pattern:'x'};
+ for(const input of [{limit:11},{path:'/synthetic'},{sql:'SELECT 1'},{roles:[]},{channels:['internal:main']},{channels:['feishu:\nother']}])assert.throws(()=>queryInput({...request,...input},anchor));
+ assert.deepEqual(queryInput({...request,channels:['feishu:owner room','feishu:*']},anchor).channels,['feishu:*','feishu:owner room']);
+ assert.equal(queryInput(request,anchor).channels,undefined);
  assert.throws(()=>queryInput({op:'next',cursor:'a'.repeat(48),pattern:'change'},anchor),/invalid_cursor/);
 });
 
-test('explicit host identity bindings: full set by default, exact source optional, no route-derived permission',()=>{
- assert.equal(historyGrant(undefined,web,'synthetic'),undefined);
- assert.deepEqual(historyGrant(policy,feishu,'synthetic')?.channels,[bridge,feishu,web].sort());
- assert.equal(historyGrant(policy,'feishu:group','synthetic'),undefined);
- const same=historyPolicy({version:1,same_source:true,bindings:[]},routes)!;
- assert.deepEqual(historyGrant(same,feishu,'synthetic')?.channels,[feishu]);
- assert.throws(()=>historyPolicy({version:1,same_source:false,bindings:[{subject:'x',channels:[feishu]},{subject:'y',channels:[feishu]}]},routes));
- assert.throws(()=>historyPolicy({version:1,same_source:false,bindings:[{subject:'x',channels:['feishu:*']}]},routes));
-});
-
-test('cross-channel dual-role pagination holds one immutable snapshot including late approvals',async()=>{
+test('default cross-channel query holds one immutable snapshot across every public instance source',async()=>{
  const f=fixture();try{
   const old=f.put({type:'prompt',message:'old input',decision:{send:true,message:'late main'}},{route:feishu,approved:0});
   f.put({type:'prompt',message:'web input',decision:{send:true,message:'web main'}});
   f.put({type:'prompt',message:'bridge input',decision:{send:true,message:'bridge main'}},{route:bridge});
   f.prompt('OTHER USER',{route:'feishu:other-user'});f.prompt('GROUP',{route:'feishu:group'});
   let page=await f.client.request({...search,limit:1});assert(!page.error,JSON.stringify(page));
-  assert.equal(page.items[0].text,'bridge input');const first=page;
+  assert.equal(page.items[0].text,'GROUP');const first=page;
   f.db.prepare('UPDATE main_turns SET approved=99 WHERE id=?').run(old);f.prompt('NEW AFTER SNAPSHOT');
   f.db.prepare("UPDATE main_turns SET payload=? WHERE id=?").run(JSON.stringify({type:'prompt',message:'CHANGED'}),old);
   const items=[...page.items];let replayChecked=false;
   while(page.next_cursor){const cursor=page.next_cursor;page=await f.client.request({op:'next',cursor});assert(!page.error,JSON.stringify(page));items.push(...page.items);
    if(page.next_cursor&&!replayChecked){assert.deepEqual(await f.client.request({op:'next',cursor}),page);replayChecked=true;}
   }
-  assert.deepEqual(items.map(x=>x.text),['bridge input','bridge main','web input','web main','old input']);
-  assert.equal(new Set(items.map(x=>x.id)).size,5);assert.deepEqual(first.coverage.channels,[bridge,feishu,web].sort());assert.equal(f.checks>10,true);
+  assert.deepEqual(items.map(x=>x.text),['GROUP','OTHER USER','bridge input','bridge main','web input','web main','old input']);
+  assert.equal(new Set(items.map(x=>x.id)).size,7);assert.deepEqual(first.coverage.channels,[]);assert.equal(first.coverage.channel_scope,'all_instance_sources');assert.equal(f.checks>10,true);
   assert.equal(f.db.prepare('SELECT count(*) n FROM main_turns').get()!.n,6);
  }finally{await f.close();}
+});
+
+test('channels is an optional ordinary result filter, not an authorization scope',async()=>{
+ const f=fixture();try{
+  f.prompt('web only',{route:web});f.prompt('feishu only',{route:feishu});f.prompt('bridge only',{route:bridge});
+  const all=await f.client.request(search);assert.deepEqual(new Set(all.items.map((x:any)=>x.channel)),new Set([web,feishu,bridge]));
+  f.scope={...f.scope,execution:{...f.scope.execution,id:'channel-filter'}};
+  const filtered=await f.client.request({...search,channels:[feishu]});assert.deepEqual(filtered.items.map((x:any)=>x.text),['feishu only']);
+  assert.deepEqual(filtered.coverage.channels,[feishu]);
+ }finally{await f.close();}
+});
+
+test('history client never reads another Bernard instance ledger',async()=>{
+ const current=fixture(),other=fixture();try{
+  current.prompt('CURRENT INSTANCE');other.prompt('OTHER INSTANCE SECRET');
+  const page=await current.client.request({...search,pattern:'INSTANCE'});assert.deepEqual(page.items.map((x:any)=>x.text),['CURRENT INSTANCE']);
+  assert(!JSON.stringify(page).includes('OTHER INSTANCE SECRET'));
+ }finally{await current.close();await other.close();}
 });
 
 test('strict text predicates, approved background main replies, silence/protocol/internal exclusion',async()=>{
@@ -113,6 +121,34 @@ test('Unicode, escaped metacharacters, full-body tail and boundary matching prec
  }finally{await f.close();}
 });
 
+test('valid i/m/s/u flags and positive role/source filters preserve the documented taxonomy',async()=>{
+ const f=fixture();try{
+  f.put({type:'prompt',message:'HELLO user',decision:{send:true,message:'hello MAIN'}});
+  f.put({notice:{message:'internal'},decision:{send:true,message:'line one\nLINE TWO'}},{kind:'review'});
+  f.put({system_fault_of:'turn-x',decision:{send:true,message:'fault\nnotice'}},{kind:'reply'});
+  const cases=[
+   [{pattern:'hello',flags:'i',roles:['user'],sources:['user_input']},['HELLO user']],
+   [{pattern:'^LINE TWO$',flags:'m',roles:['main'],sources:['background_review']},['line one\nLINE TWO']],
+   [{pattern:'fault.notice',flags:'s',roles:['main'],sources:['system_notice']},['fault\nnotice']],
+   [{pattern:'\\u{48}ELLO',flags:'u',roles:['user','main'],sources:['user_input','main_reply']},['HELLO user']],
+  ] as const;
+  for(const [filters,expected] of cases){f.scope={...f.scope,execution:{...f.scope.execution,id:'filter-'+filters.flags}};const page=await f.client.request({...search,...filters});assert.deepEqual(page.items.map((item:any)=>item.text),expected);}
+ }finally{await f.close();}
+});
+
+test('request close and terminal pages invalidate every cursor in the snapshot',async()=>{
+ const f=fixture();try{
+  for(let i=0;i<3;i++)f.prompt('cursor '+i);
+  const opened=await f.client.request({...search,limit:1});assert(opened.next_cursor);
+  assert.deepEqual(await f.client.request({op:'close',cursor:opened.next_cursor}),{closed:true,read_only:true});
+  assert.equal((await f.client.request({op:'next',cursor:opened.next_cursor})).error,'invalid_or_expired_cursor');
+  f.scope={...f.scope,execution:{...f.scope.execution,id:'terminal-cursor'}};
+  const first=await f.client.request({...search,limit:2});assert(first.next_cursor);
+  const final=await f.client.request({op:'next',cursor:first.next_cursor});assert.equal(final.next_cursor,null);assert.equal(final.has_more,false);
+  assert.equal((await f.client.request({op:'next',cursor:first.next_cursor})).error,'invalid_or_expired_cursor');
+ }finally{await f.close();}
+});
+
 test('physical row scan cap, no-match partial coverage, oversized raw payload and final escaped JSON budget',async()=>{
  const f=fixture();try{
   f.prompt('MATCH OLD');f.db.exec('BEGIN');for(let i=0;i<1001;i++)f.prompt('unrelated',{route:'feishu:other-user'});f.db.exec('COMMIT');
@@ -138,16 +174,17 @@ test('unsafe patterns and empty-match admission; authentic pathological backtrac
  const f=fixture();try{const p=await f.client.request({op:'search',pattern:'.*'});assert.equal(p.error,'pattern_matches_empty');}finally{await f.close();}
 });
 
-test('authority changes, unbound/other sources, forged/cross-filter cursors and database replacement fail closed',async()=>{
+test('authority changes, forged/cross-filter cursors and database replacement fail closed',async()=>{
  const f=fixture();try{
   for(let i=0;i<3;i++)f.prompt('synthetic visible');
-  assert.equal((await f.client.request({...search,channels:['feishu:other-user']})).error,'invalid_filter');
+  const filtered=await f.client.request({...search,channels:['feishu:other-user']});assert.equal(filtered.items.length,0);assert(!filtered.error);
+  f.scope={...f.scope,execution:{...f.scope.execution,id:'cursor-scope'}};
   const p=await f.client.request({...search,limit:1});assert(p.next_cursor);
   assert.equal((await f.client.request({op:'next',cursor:p.next_cursor,channels:[web]})).error,'invalid_cursor');
   assert.equal((await f.client.request({op:'next',cursor:'0'.repeat(48)})).error,'invalid_or_expired_cursor');
-  f.scope={...f.scope,grant:{...f.scope.grant,channels:[web]}};
+  f.scope={...f.scope,project:'another-instance'};
   const denied=await f.client.request({op:'next',cursor:p.next_cursor});assert.equal(denied.error,'authorization_changed');assert(!denied.items);
-  f.scope={...f.scope,grant:historyGrant(policy,web,'synthetic')};
+  f.scope={...f.scope,project:'synthetic'};
   const p2=await f.client.request({...search,limit:1});f.scope={...f.scope,execution:{...f.scope.execution,authority_version:2}};
   assert.equal((await f.client.request({op:'next',cursor:p2.next_cursor})).error,'authorization_changed');
   const p3=await f.client.request({...search,limit:1});
@@ -169,15 +206,17 @@ test('post-await authorization is compared to frozen capability, cancellation an
  }finally{await f.close();}
 });
 
-test('revocation after actual matching discards all text; bound Feishu works and unbound/group sources fail',async()=>{
+test('revocation after actual matching discards text; public routes work while internal routes stay excluded',async()=>{
  const f=fixture();try{
   f.prompt('sensitive synthetic result',{route:feishu});
   let scope=f.scope,calls=0;
-  const c=new VisibleHistoryClient({root:f.root,capture:()=>scope,authorize:async()=>{if(++calls===3)scope={...scope,grant:{...scope.grant,version:'revoked'}};}});
+  const c=new VisibleHistoryClient({root:f.root,capture:()=>scope,authorize:async()=>{if(++calls===3)scope={...scope,execution:{...scope.execution,authority_version:2}};}});
   const revoked=await c.request(search);assert.equal(revoked.error,'authorization_changed');assert(!JSON.stringify(revoked).includes('sensitive'));assert.equal((c as any).searches.size,0);await c.close();
-  f.scope={...f.scope,channel:feishu,grant:historyGrant(policy,feishu,'synthetic')};
-  const im=await f.client.request(search);assert.equal(im.items[0].channel,feishu);
-  for(const channel of ['feishu:group','unbound:other']){f.scope={...f.scope,channel,grant:historyGrant(policy,channel,'synthetic')};assert.equal((await f.client.request(search)).error,'history_scope_denied');}
+  f.prompt('group visible',{route:'feishu:group'});f.prompt('custom visible',{route:'custom:owner'});f.prompt('spaced visible',{route:'feishu:owner room'});
+  f.prompt('internal hidden',{route:'internal:main'});f.prompt('upstream hidden',{route:'upstream:parent'});
+  f.scope={...f.scope,execution:{...f.scope.execution,id:'public-routes'}};
+  const visible=await f.client.request({...search,pattern:'visible'});assert.deepEqual(new Set(visible.items.map((x:any)=>x.channel)),new Set(['feishu:group','custom:owner','feishu:owner room']));
+  assert(!JSON.stringify(visible).includes('internal hidden'));assert(!JSON.stringify(visible).includes('upstream hidden'));
  }finally{await f.close();}
 });
 

@@ -1,8 +1,9 @@
+import {mockMainPublication} from '../../../core/agent/tests/mock-main-publication.ts';
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {spawnSync} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
-import {mkdtempSync,mkdirSync,readFileSync,writeFileSync} from 'node:fs';
+import {mkdtempSync,mkdirSync,readFileSync,renameSync,writeFileSync} from 'node:fs';
 import {get as httpGet} from 'node:http';
 import {request as httpsRequest} from 'node:https';
 import {createServer} from 'node:net';
@@ -14,13 +15,15 @@ import {DatabaseSync} from 'node:sqlite';
 import {TaskStore} from '../../../core/agent/src/store.ts';
 import {MainIngress} from '../../../core/agent/runtime/main-ingress.ts';
 import {BranchReportHost} from '../../../core/agent/runtime/branch-reports.ts';
+import {digest} from '../../../core/agent/runtime/team-messages.ts';
 import {Artifacts} from '../../../core/agent/runtime/artifacts.ts';
 import {HTML_LIMITS,freezeHtml} from '../../../core/agent/runtime/artifact-html.mjs';
-import {readPublishedArtifact} from '../../../core/agent/runtime/artifact-reader.mjs';
+import {publicationDigest,readPublishedArtifact} from '../../../core/agent/runtime/artifact-reader.mjs';
 import {createCatalog} from '../lib/catalog.mjs';
 import {createBrokerClient} from '../lib/broker-client.mjs';
 import {createWebchatServer} from '../lib/server.mjs';
 import {createHtmlPreview} from '../lib/html-preview.mjs';
+import {staticHtml} from '../lib/static-artifact.mjs';
 
 const origin={role:'front',project:'bernard',channel:'webchat:bernard'};
 const token='synthetic-artifact-webchat-access-123456';
@@ -58,14 +61,32 @@ async function wait(check){const end=Date.now()+5000;while(!check()){if(Date.now
 test('legacy Markdown format and byte content survive the additive broker migration',()=>{
  const db=new DatabaseSync(':memory:');
  try{
-  new Artifacts(db);db.exec('ALTER TABLE artifact_versions DROP COLUMN format');
+  new Artifacts(db);db.exec('ALTER TABLE artifact_versions DROP COLUMN format; ALTER TABLE artifact_publications DROP COLUMN content_digest');
   const id=randomUUID();
   db.prepare('INSERT INTO artifacts(artifact_id,work_id,work_title,origin) VALUES(?,?,?,?)').run(id,'test','test',JSON.stringify(origin));
   db.prepare('INSERT INTO artifact_versions(artifact_id,title,summary,content) VALUES(?,?,?,?)').run(id,'Markdown','summary','# Legacy\n');
   db.prepare('INSERT INTO artifact_publications(artifact_id,context_id) VALUES(?,?)').run(id,'legacy');
+  const value={title:'Markdown',summary:'summary',content:'# Legacy\n'};
+  db.prepare('INSERT INTO artifact_calls(producer_key,fingerprint,artifact_id) VALUES(?,?,?)').run('legacy',digest({work:'test',producer:'',taskRevision:0,value}),id);
   const old=readPublishedArtifact(db,id,1);assert.equal(old.content,'# Legacy\n');assert.equal(old.format,undefined);
   new Artifacts(db);assert.deepEqual(readPublishedArtifact(db,id,1),old);
+  db.prepare('UPDATE artifact_versions SET content=? WHERE artifact_id=?').run('changed',id);
+  assert.equal(readPublishedArtifact(db,id,1),null);
  }finally{db.close();}
+});
+
+test('static projection keeps structural text, never attributes, and bounds markup and depth',async()=>{
+ const content='<h1 style="color: red">Heading</h1><p><a href="/not-requested">linked &amp; readable</a></p><ol><li>Item</li></ol>'+
+  '<table><tbody><tr><th>Column</th><td><code>&lt;sample&gt;</code></td></tr></tbody></table><img src="/not-requested">'+
+  '<script>fixture is not shown</script><style>fixture is not shown</style><form action="/not-requested"><button>submit</button></form>';
+ const result=await staticHtml(freezeHtml({content}));
+ assert.equal(result.limited,true);
+ assert.equal(result.nodes[0].tag,'h1');
+ const serialized=JSON.stringify(result);
+ for(const text of ['Heading','linked & readable','Item','Column','<sample>'])assert.ok(serialized.includes(text));
+ assert.doesNotMatch(serialized,/not-requested|color: red|fixture is not shown|submit/);
+ for(const over of ['<div>'.repeat(51)+'too deep','<hr>'.repeat(4097)+'too many','<script>no visible content</script>'])
+   assert.deepEqual(await staticHtml(freezeHtml({content:over})),{nodes:[],limited:true});
 });
 
 test('invalid static packages are refused before any bytes can be saved',()=>{
@@ -89,20 +110,20 @@ test('main and branch review freeze HTML bytes for authenticated downloads and d
  const store=new TaskStore(join(agent,'tasks.sqlite'),root,join(root,'branch')),db=store.db;
  db.exec('PRAGMA journal_mode=WAL');
  const branch=new BranchReportHost(store,{cwd:root,stateRoot:agent});
- let binding,next=()=>{},prompt;
+ const subject='a'.repeat(64);let binding,next=()=>{},prompt;
  const ingress=new MainIngress({db,root,token:ingressToken,project:origin.project,routes:[{channel:origin.channel,origin:origin.channel,delivery:'catalog'}],
-  validatePrompt:id=>({ok:true,session_id:'fixture-main',turn_id:id}),prepare:(_route,_prompt,info)=>{binding=info.execution;},
+  webInput:{authority:()=>({subject})},validatePrompt:id=>({ok:true,session_id:'fixture-main',turn_id:id}),prepare:(_route,_prompt,info)=>{binding=info.execution;},
   runner:{async state(){return {};},async close(){},async control(){return {};},async run(command,event){
    prompt=command.message;event({type:'agent_start'});ingress.beginExecution(binding);
-   const run=next;next=()=>{};await run();return 'NO_REPLY';
+   const run=next;next=()=>{};await run();return mockMainPublication(ingress,binding,'合成公开产物说明。');
   }},deliver:async()=>{throw Error('No external delivery in fixture');}});
  const socket=join(agent,'broker.sock'),native=createServer(peer=>{peer.on('error',()=>{});const first=createInterface({input:peer});first.once('line',line=>{first.close();ingress.attach(peer,JSON.parse(line));});});
  const tls=certificate(root);let app,preview;
  const loadConfig=()=>({project:origin.project,channel:origin.channel,broker_socket:socket,ingress_token:ingressToken});
  async function start(enabled){
-  const catalog=createCatalog(root);
+  const catalog=createCatalog(root,{attachmentSubject:subject});
   if(enabled){preview=createHtmlPreview({catalog,...tls,port:0,lifetime:4000});await preview.start();}
-  app=createWebchatServer({catalog,preview,localHtmlPreview:enabled,sender:createBrokerClient({loadConfig,retryMs:10}),token,instanceId:'artifact-fixture'});
+  app=createWebchatServer({catalog,attachmentSubject:subject,preview,localHtmlPreview:enabled,sender:createBrokerClient({loadConfig,retryMs:10}),token,instanceId:'artifact-fixture'});
   await listen(app.server);
   const url=`http://127.0.0.1:${app.server.address().port}`;
   const login=async()=>{
@@ -118,7 +139,7 @@ test('main and branch review freeze HTML bytes for authenticated downloads and d
    await wait(()=>{
     const turn=db.prepare('SELECT approved,status FROM main_turns WHERE id=?').get(id);
     return fails?turn?.status==='failed':Number(turn?.approved)>0;
-   });
+   });return id;
   };
   return {url,cookie,request,login,get,submit};
  }
@@ -146,20 +167,24 @@ test('main and branch review freeze HTML bytes for authenticated downloads and d
    one=save(single,'html');assert.equal(read(one).content,single.content);
    assert.equal(one.published,false);publish(md,one);
   };
-  await browser.submit('create Markdown and HTML');
+  const parent=await browser.submit('create Markdown and HTML');
   assert.equal((await browser.get(pinned(md))).artifact.content,'# Notes\n');
   const mdFile=await browser.request(pinned(md,'/download'));
-  assert.match(mdFile.headers.get('content-type'),/^text\/markdown/);assert.equal(await mdFile.text(),'# Notes\n');
+  assert.equal(mdFile.headers.get('content-type'),'text/markdown; charset=utf-8');
+  assert.equal(mdFile.headers.get('content-disposition'),`attachment; filename="${md.id}-r${md.revision}.md"`);
+  assert.equal(await mdFile.text(),'# Notes\n');
   const disabled=(await browser.get(pinned(one))).artifact;
   assert.equal(disabled.preview,'disabled');assert.equal(disabled.localPreview,false);assert.equal(disabled.content,undefined);
+  assert.deepEqual(disabled.staticBody,{nodes:[{tag:'p',children:['Standalone fixture']}],limited:false});
   assert.equal((await localEntry(browser,one)).status,403);
   assert.equal((await browser.request(pinned(one,'/preview'),permit)).status,403);
   const htmlFile=await browser.request(pinned(one,'/download'));
   assert.equal(htmlFile.headers.get('content-type'),'application/octet-stream');
-  assert.match(htmlFile.headers.get('content-disposition'),/^attachment;.*\.html"$/);
+  assert.equal(htmlFile.headers.get('content-disposition'),`attachment; filename="${one.id}-r${one.revision}.html"`);
   assert.equal(await htmlFile.text(),single.content);
 
   const [job]=store.dispatch([{op:'start',title:'Fixture branch',instruction:'Prepare a synthetic static site.',executor:'pi'}]);
+  db.prepare('INSERT INTO execution_tasks(context_id,task_id,revision) VALUES(?,?,?)').run(parent,job.id,job.revision);
   store.claim(job.id,job.revision);store.setSession(job.id,'fixture-branch-session');
   db.prepare('INSERT INTO task_origins VALUES(?,?)').run(job.id,JSON.stringify(origin));
   const report=candidate=>({kind:'artifact',message:'Synthetic site ready for review.',background:'Synthetic branch fixture.',candidate});
@@ -201,8 +226,22 @@ test('main and branch review freeze HTML bytes for authenticated downloads and d
   const foreignId=randomUUID();
   db.prepare('INSERT INTO artifacts(artifact_id,work_id,work_title,origin) VALUES(?,?,?,?)').run(foreignId,'foreign-work','Other project',JSON.stringify({...origin,project:'other-project'}));
   db.prepare('INSERT INTO artifact_versions(artifact_id,title,summary,content,format) VALUES(?,?,?,?,?)').run(foreignId,'Foreign fixture','Synthetic',JSON.stringify(freezeHtml(single)),'html');
-  db.prepare('INSERT INTO artifact_publications(artifact_id,context_id) VALUES(?,?)').run(foreignId,'foreign-review');
+  const rawVersion=id=>db.prepare('SELECT a.*,v.revision,v.title,v.summary,v.content,v.format,v.task_revision FROM artifacts AS a JOIN artifact_versions AS v USING(artifact_id) WHERE a.artifact_id=?').get(id);
+  const recordPublication=id=>db.prepare('INSERT INTO artifact_publications(artifact_id,context_id,content_digest) VALUES(?,?,?)').run(id,'fixture-review',publicationDigest(rawVersion(id)));
+  recordPublication(foreignId);
+  assert.equal(readPublishedArtifact(db,foreignId,1,'other-project').id,foreignId);
   assert.equal((await localEntry(browser,{id:foreignId,revision:1})).status,404);
+  for(const action of ['', '/access','/download'])assert.equal((await browser.request(pinned({id:foreignId,revision:1},action))).status,404);
+  assert.equal((await browser.request('/api/messages',{id:randomUUID(),text:'Foreign project',readingContext:{artifactId:foreignId,revision:1}})).status,404);
+  assert.ok(!(await browser.get('/api/artifacts')).artifacts.some(row=>row.id===foreignId));
+  const unknown={id:randomUUID(),revision:1},foreignBytes='verified synthetic unsupported bytes';
+  db.prepare('INSERT INTO artifacts(artifact_id,work_id,work_title,origin) VALUES(?,?,?,?)').run(unknown.id,'future-work','Synthetic future format',JSON.stringify(origin));
+  db.prepare('INSERT INTO artifact_versions(artifact_id,title,summary,content,format) VALUES(?,?,?,?,?)').run(unknown.id,'Future fixture','Synthetic',foreignBytes,'future-format');
+  recordPublication(unknown.id);
+  const unknownBody=(await browser.get(pinned(unknown))).artifact;
+  assert.equal(unknownBody.format,'unknown');assert.equal(unknownBody.content,undefined);
+  const unknownDownload=await browser.request(pinned(unknown,'/download'));
+  assert.equal(unknownDownload.headers.get('content-type'),'application/octet-stream');assert.equal(await unknownDownload.text(),foreignBytes);
   assert.equal((await localEntry(browser,md)).status,403);
   assert.equal((await localEntry(browser,multi)).status,403);
   next=()=>{oneUpdated=save({...single,artifact_id:one.id,expected_revision:1,content:updatedContent},'update-html');};
@@ -247,6 +286,7 @@ test('main and branch review freeze HTML bytes for authenticated downloads and d
   assert.equal((await fixtureRequest(tls,grant,'/data.json')).status,404);
   assert.equal((await fixtureRequest(tls,grant,'/unknown.json',session)).status,404);
   const download=await browser.request(pinned(multi,'/download'));assert.equal(download.headers.get('content-type'),'application/zip');
+  assert.equal(download.headers.get('content-disposition'),`attachment; filename="${multi.id}-r${multi.revision}.zip"`);
   const zip=join(root,'fixture.zip');writeFileSync(zip,Buffer.from(await download.arrayBuffer()));
   const names=run('unzip',['-Z1',zip]).toString().trim().split('\n');assert.deepEqual(names,site.files.map(f=>f.path).sort());
   for(const file of site.files)assert.deepEqual(run('unzip',['-p',zip,file.path]),file.base64?Buffer.from(file.base64,'base64'):Buffer.from(file.content));
@@ -283,8 +323,40 @@ test('main and branch review freeze HTML bytes for authenticated downloads and d
   const live=await (await browser.request(pinned(one,'/preview'),permit)).json();
   const liveBoot=await fixtureRequest(tls,live,new URL(live.action).pathname,{origin:browser.url},'code='+live.code);
   assert.equal(liveBoot.status,303);
+  const withdraw={artifact_id:one.id,revision:one.revision};
+  next=()=>assert.throws(()=>ingress.stageActions(binding,{artifact_withdrawal:withdraw}),/artifact_work_denied/);
+  await browser.submit('Quoted example only: /撤回方案 '+one.id+' '+one.revision);
+  assert.equal((await browser.request(pinned(one,'/access'))).status,200);
+  next=()=>ingress.stageActions(binding,{artifact_withdrawal:withdraw});
+  await browser.submit(`/撤回方案 ${one.id} ${one.revision}`);
+  for(const action of ['', '/access','/download'])assert.equal((await browser.request(pinned(one,action))).status,404);
+  assert.equal((await browser.request('/api/messages',{id:randomUUID(),text:'Not accepted',readingContext:{artifactId:one.id,revision:one.revision}})).status,404);
+  assert.ok(!(await browser.get('/api/artifacts')).artifacts.some(row=>row.id===one.id&&row.revision===one.revision));
+  assert.equal((await fixtureRequest(tls,live,liveBoot.headers.location,{cookie:liveBoot.headers['set-cookie'][0].split(';')[0]})).status,404);
+  next=()=>assert.throws(()=>publish(one),/artifact_withdrawn/);
+  await browser.submit('Do not republish the withdrawn version');
+  const updateRow=db.prepare('SELECT content FROM artifact_versions WHERE artifact_id=? AND revision=?').get(updated.id,updated.revision);
+  const changed=freezeHtml({...site,files:site.files.map(file=>file.path==='data.json'?{...file,content:'{"pages":100}'}:file)});
+  db.prepare('UPDATE artifact_versions SET content=? WHERE artifact_id=? AND revision=?').run(JSON.stringify(changed),updated.id,updated.revision);
+  for(const action of ['', '/access','/download'])assert.equal((await browser.request(pinned(updated,action))).status,404);
+  assert.equal((await browser.request('/api/messages',{id:randomUUID(),text:'Changed package not accepted',readingContext:{artifactId:updated.id,revision:updated.revision}})).status,404);
+  assert.equal((await browser.request(pinned(multi))).status,200);
+  assert.equal((await browser.get(ref(multi))).artifact.revision,multi.revision);
+  const legacyDownload=await browser.request(ref(multi)+'/download');
+  assert.equal(new URL(legacyDownload.url).search,`?revision=${multi.revision}`);
+  db.prepare('UPDATE artifact_versions SET content=? WHERE artifact_id=? AND revision=?').run(updateRow.content,updated.id,updated.revision);
   assert.equal((await browser.request('/api/logout',{})).status,200);
   assert.equal((await localEntry(browser,one)).status,401);
   assert.equal((await fixtureRequest(tls,live,liveBoot.headers.location,{cookie:liveBoot.headers['set-cookie'][0].split(';')[0]})).status,404);
+  const nextSession=await browser.login(),database=join(agent,'tasks.sqlite');
+  renameSync(database,database+'.displaced');
+  try{
+   for(const path of ['/api/artifacts',pinned(multi),pinned(multi,'/access'),pinned(multi,'/download')]){
+    const response=await browser.request(path,undefined,nextSession);
+    assert.ok([403,409,503].includes(response.status));assert.ok(!(await response.text()).includes(site.title));
+   }
+   const response=await browser.request('/api/messages',{id:randomUUID(),text:'Ledger unavailable',readingContext:{artifactId:multi.id,revision:1}},nextSession);
+   assert.ok([403,409,503].includes(response.status));
+  }finally{renameSync(database+'.displaced',database);}
  }finally{await app?.close();await ingress.close();await new Promise(resolve=>native.close(resolve));db.close();}
 });

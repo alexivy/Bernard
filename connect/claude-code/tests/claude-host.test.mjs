@@ -7,6 +7,14 @@ import {spawn,execFileSync} from 'node:child_process';
 import {EventEmitter} from 'node:events';
 import {PassThrough,Writable} from 'node:stream';
 import {ClaudeClient} from '../lib/claude-client.mjs';
+import {queryOptions} from '../lib/sdk-host.mjs';
+
+test('SDK query options apply the exact frozen model, thinking and effort without changing permissions',()=>{
+  const options=queryOptions({cwd:'/synthetic',mode:'branch',mcpServer:{},approvedTools:[],nativeOptions:{permissionMode:'plan'},
+    runtime:{model:'claude-opus-5-5',thinking:{type:'adaptive'},effort:'high'}});
+  assert.equal(options.model,'claude-opus-5-5');assert.deepEqual(options.thinking,{type:'adaptive'});assert.equal(options.effort,'high');
+  assert.equal(options.permissionMode,'plan');assert.equal(options.allowDangerouslySkipPermissions,undefined);
+});
 
 test('client distinguishes invalid JSON, process exit, request timeout and write failure without raw transport data',async()=>{
   for(const kind of ['json','shape','handler','exit','signal','timeout','write']){
@@ -191,6 +199,6 @@ test('close tolerates EPERM while the owned process group is exiting',{skip:proc
     await client.start();assert.equal(client.group,pid);
     await client.close();
     assert.equal(calls[0],'SIGTERM');assert.ok(calls.filter(value=>value===0).length>3);
-    assert.equal(client.group,undefined);
+    assert.equal(client.group,undefined);assert.equal(client.stopVerified,true);
   }finally{process.kill=kill;}
 });

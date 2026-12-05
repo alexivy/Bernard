@@ -33,6 +33,8 @@ export function taskSnapshot(jobs: Job[], query = "", offset = 0) {
     [...jobs].sort((a, b) => Number(["queued", "running", "paused"].includes(b.status)) - Number(["queued", "running", "paused"].includes(a.status)) || b.updated - a.updated);
   const tasks = selected.slice(offset, offset + 24).map(j => ({
     id: j.id, title: j.title, status: j.status, revision: j.revision, cwd: j.cwd,
+    ...(j.pause_reason ? { pause_reason: j.pause_reason } : {}),
+    ...(j.waiting_message_id ? { waiting_message_id: j.waiting_message_id } : {}),
     result: j.result?.slice(0,120)??null, error:j.error?.slice(0,120)??null,
     summary:(j.result||j.error||'').slice(0,120), result_path: j.result_path,
   }));
@@ -46,18 +48,4 @@ export function resultNotice(job: Job): string {
   return `**${job.title} · v${job.revision} · ${job.status === "failed" ? "失败" : "完成"}**\n\n` +
     (job.result || job.error || "无结果").slice(0, 1400) +
     (job.result_path ? `\n\n完整结果：${job.result_path}` : "");
-}
-
-/** All active branches plus a bounded recent inactive tail; deterministic ties. */
-export function routerSnapshot(store:import('./store.ts').TaskStore,recent=8){
- const jobs=store.db.prepare("SELECT * FROM tasks WHERE status IN ('queued','running','paused') ORDER BY created,id").all() as unknown as Job[];
- const inactive=store.db.prepare("SELECT * FROM tasks WHERE status NOT IN ('queued','running','paused') ORDER BY updated DESC,id LIMIT ?").all(recent) as unknown as Job[];
- return [...jobs,...inactive].map(j=>{
-  const active=['queued','running','paused'].includes(j.status);
-  const requirement=active?store.db.prepare("SELECT revision,action,substr(text,1,300) text FROM requirements WHERE task_id=? AND action IN ('start','update') ORDER BY revision DESC LIMIT 1").get(j.id):undefined;
-  const executor=store.db.prepare('SELECT executor FROM task_executors WHERE task_id=?').get(j.id)?.executor;
-  return {id:j.id,title:j.title,status:j.status,revision:j.revision,executor,
-   ...(active?{pause_reason:j.pause_reason,waiting_message_id:j.waiting_message_id,requirements:requirement?[requirement]:[]}:{}),
-   summary:(j.error||j.result||'').slice(0,active?200:120)};
- });
 }

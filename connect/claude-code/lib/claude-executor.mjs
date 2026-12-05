@@ -9,6 +9,7 @@ import {sanitize} from '../../codex/plugins/bernard-codex/lib/context.mjs';
 import {TeamMessages} from '../../../core/agent/runtime/team-messages.ts';
 import {deliveryText} from '../../../core/agent/runtime/team-receiver.ts';
 import {pendingBranchDeliveries,bindBranchDeliveries,resumeWaitingReply} from '../../../core/agent/runtime/branch-delivery.ts';
+import {sameWorkOrigin} from '../../../core/agent/runtime/work-orders.ts';
 import {instanceContext} from '../../../core/agent/src/instance-context.ts';
 import {readNativeExecutorOptions,readTaskNativeExecutorOptions,bindNativeExecutorOptions,getBoundNativeExecutorOptions,getPriorBoundNativeOptionKeys} from '../../../core/agent/runtime/native-execution-options.mjs';
 import {nativeInteraction} from './native-interaction.mjs';
@@ -55,14 +56,17 @@ export function createClaudeCodeExecutor({store,config,state=join(config.stateRo
     const origin=Object.fromEntries(Object.entries(origins[0]).filter(([key])=>['role','project','channel','notification_policy','session_id','turn_id'].includes(key)));
     return new Set(origins.map(origin=>JSON.stringify([origin.role,origin.project,origin.channel]))).size===1?{origin}:unknown();
   };
+  function revisionContext(job){
+    const sources=store.db.prepare('SELECT s.origin,r.response FROM task_sources s JOIN receipts r ON r.id=\'route:\'||s.route_id WHERE s.task_id=?').all(job.id);
+    const origins=sources.filter(source=>JSON.parse(source.response).some(value=>value.id===job.id&&value.revision===job.revision)).map(source=>JSON.parse(source.origin));
+    return origins.length?sameOrigin(origins):unknown();
+  }
   function admittedContext(job,previous){
     // A same-version restart/answer is not another admission. Its earlier
     // receipt cannot clear uncertainty about native inputs from that run.
     if(previous)return unknown();
     // Read the immutable receipt for this version, never the task's oldest route.
-    const sources=store.db.prepare('SELECT s.origin,r.response FROM task_sources s JOIN receipts r ON r.id=\'route:\'||s.route_id WHERE s.task_id=?').all(job.id);
-    const origins=sources.filter(source=>JSON.parse(source.response).some(value=>value.id===job.id&&value.revision===job.revision)).map(source=>JSON.parse(source.origin));
-    if(origins.length)return sameOrigin(origins);
+    const version=revisionContext(job);if(version.origin.channel)return version;
     // A fresh standalone task has no earlier native input that could override it.
     if(!previous&&job.revision===1&&!job.session_file){
       const source=store.db.prepare('SELECT origin FROM task_origins WHERE task_id=?').get(job.id);
@@ -74,10 +78,10 @@ export function createClaudeCodeExecutor({store,config,state=join(config.stateRo
   // id the CLI never wrote.
   const nativeSession=entry=>entry.recorded===false?null:entry.sessionId||null;
   function saveContext(entry){
-    const value={version:1,task_id:entry.job.id,revision:entry.job.revision,run_id:entry.runId,
+    const value={version:2,task_id:entry.job.id,revision:entry.job.revision,run_id:entry.runId,
       session_ref:entry.sessionRef||entry.job.session_file||null,
       native_session:nativeSession(entry),input:entry.latestInput||null,user:entry.latestUser||null,
-      context:entry.sourceUnknown?unknown():entry.sourceContext,phase:entry.phase,...(entry.review?{review:entry.review}:{})};
+      context:entry.sourceUnknown?unknown():entry.sourceContext,proven_origin:entry.provenContext?.origin||null,phase:entry.phase,...(entry.review?{review:entry.review}:{})};
     store.db.prepare('UPDATE claude_runs SET session_id=?,source_context=? WHERE task_id=? AND revision=? AND run_id=?')
       .run(nativeSession(entry),JSON.stringify(value),entry.job.id,entry.job.revision,entry.runId);
   }
@@ -90,7 +94,7 @@ export function createClaudeCodeExecutor({store,config,state=join(config.stateRo
       .run(entry.sessionRef,entry.job.id,entry.job.revision,placeholder);
     store.setSession(entry.job.id,entry.sessionRef);saveContext(entry);
   }
-  function invalidateContext(entry){entry.sourceUnknown=true;entry.sourceContext=unknown();saveContext(entry);}
+  function invalidateContext(entry){entry.sourceUnknown=true;entry.sourceContext=unknown();entry.provenContext=undefined;saveContext(entry);}
   const ack=(d,receipt)=>{
     if(receipt.executor!==id||receipt.session_file!==d.target_session||receipt.session_id!==parseClaudeSession(d.target_session)||!receipt.entry_id)throw Error('claude_receipt_binding_invalid');
     new TeamMessages(store.db).ack(Number(d.delivery_id),receipt);
@@ -120,22 +124,40 @@ export function createClaudeCodeExecutor({store,config,state=join(config.stateRo
     // Native transcript writes can lag during a tool call: until the newest
     // input is on disk, the broker-authenticated original source still holds.
     const newest=result.latestInput||(entry.originalSourceKnown&&input===entry.originalInput?input:undefined);
-    entry.latestUser=newest;
+    entry.latestUser=result.latestUser||newest;
     // A genuine user entry that Bernard did not send (someone else typing into
     // the native session) still makes the source unknown.
     const foreign=result.latestUser&&!entry.sentInputs.has(result.latestUser);
-    if(foreign){entry.sourceUnknown=true;entry.sourceContext=unknown();}
+    if(foreign){entry.sourceUnknown=true;entry.sourceContext=unknown();entry.provenContext=undefined;}
     else if(newest&&newest===entry.originalInput&&entry.originalSourceKnown){
-      entry.sourceUnknown=false;entry.sourceContext=entry.originalSource;
+      entry.sourceUnknown=false;entry.sourceContext=entry.originalSource;entry.provenContext=entry.originalSource;
     }else if(newest&&newest===input){
       const rows=store.db.prepare("SELECT DISTINCT m.message_id,m.origin FROM team_deliveries d JOIN team_messages m ON m.message_id=d.message_id WHERE d.target_kind='task' AND d.target_id=? AND d.target_revision=? AND d.target_session=? AND d.status='delivered' AND json_extract(d.receipt,'$.entry_id')=?")
         .all(entry.job.id,entry.job.revision,entry.sessionRef,newest);
       entry.sourceContext={...sameOrigin(rows.map(row=>JSON.parse(row.origin))),related:rows.map(row=>String(row.message_id))};
-      entry.sourceUnknown=!entry.sourceContext.origin.channel;
-    }else{entry.sourceUnknown=true;entry.sourceContext=unknown();}
+      entry.sourceUnknown=!entry.sourceContext.origin.channel;if(!entry.sourceUnknown)entry.provenContext=entry.sourceContext;
+    }else if(entry.provenContext?.origin?.channel){entry.sourceUnknown=false;entry.sourceContext=entry.provenContext;}
+    else{entry.sourceUnknown=true;entry.sourceContext=unknown();}
     saveContext(entry);
   }
+  async function recoverLegacyContext(job){
+    const run=store.db.prepare('SELECT * FROM claude_runs WHERE task_id=? AND revision=?').get(job.id,job.revision);if(!run||!['completed','planned','failed'].includes(run.status)||!run.session_id||!run.source_context)return;
+    let saved;try{saved=JSON.parse(run.source_context);}catch{return;}if(saved.version!==1||saved.context?.origin?.channel)return;
+    const admitted=revisionContext(job);if(!admitted.origin.channel)return;
+    const deliveries=store.db.prepare("SELECT d.*,m.origin FROM team_deliveries d JOIN team_messages m ON m.message_id=d.message_id WHERE d.target_kind='task' AND d.target_id=? AND d.target_revision=? ORDER BY d.delivery_id").all(job.id,job.revision);
+    if(deliveries.length>128||deliveries.some(d=>!sameWorkOrigin(admitted.origin,JSON.parse(d.origin))))return;
+    const attempts=deliveries.map(d=>attempt(d).input).filter(Boolean),receiptIds=deliveries.map(d=>{try{return JSON.parse(d.receipt)?.entry_id;}catch{return undefined;}}).filter(Boolean),inputs=[...new Set([saved.input,...attempts,...receiptIds].filter(Boolean))];
+    const targets=[{id:'initial',text:`[Bernard独立执行分支；任务 ${job.id}；版本 ${job.revision}]`},...deliveries.map(d=>({id:'delivery:'+d.delivery_id,uuid:attempt(d).input,text:deliveryText(d)}))];
+    const client=clientFactory({cwd:job.cwd,environment:env()});try{await client.start();const result=await client.request('lookup',{sessionId:run.session_id,cwd:job.cwd,inputs,targets,auditUsers:true});
+      const initial=result.found?.find(item=>item.id==='initial')?.entry_id,known=new Set([...inputs,initial,...(result.found||[]).map(item=>item.entry_id)].filter(Boolean));
+      if(!initial||!(result.users||[]).every(uuid=>known.has(uuid)))return;
+      const related=deliveries.filter(d=>result.found?.some(item=>item.id==='delivery:'+d.delivery_id)).map(d=>String(d.message_id));
+      saved={...saved,version:2,context:{origin:admitted.origin,...(related.length?{related}: {})},proven_origin:admitted.origin};
+      store.db.prepare('UPDATE claude_runs SET source_context=? WHERE task_id=? AND revision=? AND run_id=? AND source_context=?').run(JSON.stringify(saved),job.id,job.revision,run.run_id,run.source_context);
+    }finally{await client.close().catch(()=>{});}
+  }
   const adapter={
+    prepareMessageContext:async job=>{try{await recoverLegacyContext(job);}catch{ /* Evidence stays unknown. */ }},
     validateNativeOptions:validateClaudeNativeOptions,
     validateTaskNativeOptions:validateClaudeTaskNativeOptions,
     resolveNativeOptions,
@@ -171,10 +193,11 @@ export function createClaudeCodeExecutor({store,config,state=join(config.stateRo
       if(!run||!['completed','planned','failed'].includes(run.status))return unknown();
       try{
         const saved=JSON.parse(run.source_context);
-        if(saved.version!==1||saved.task_id!==job.id||saved.revision!==job.revision||!run.run_id||saved.run_id!==run.run_id||
+        if(![1,2].includes(saved.version)||saved.task_id!==job.id||saved.revision!==job.revision||!run.run_id||saved.run_id!==run.run_id||
           saved.session_ref!==(current.session_file||null)||saved.native_session!==(run.session_id||null)||
           saved.native_session&&saved.session_ref!==prefix+saved.native_session)return unknown();
-        return saved.context?.origin?saved.context:unknown();
+        const context=saved.version===2&&saved.proven_origin?.channel?{origin:saved.proven_origin,...(Array.isArray(saved.context?.related)?{related:saved.context.related}:{})}:saved.context;
+        return context?.origin?.channel?context:unknown();
       }catch{return unknown();}
     },
     async acceptDelivery(d,kick,canResume,evidence){
@@ -188,8 +211,12 @@ export function createClaudeCodeExecutor({store,config,state=join(config.stateRo
         if(!entry||entry.question||entry.abort.signal.aborted)return 'waiting_executor';
         if(entry.phase!=='business')return entry.phase==='starting'?'waiting_executor':'requires_task_action';
         if(d.inflight_run_id||entry.sending.has(Number(d.delivery_id)))return 'inflight';
-        const input=randomUUID(),previous={input:entry.latestInput,user:entry.latestUser,unknown:entry.sourceUnknown,context:entry.sourceContext,original:entry.originalSourceKnown};
-        entry.latestInput=input;entry.originalSourceKnown=false;invalidateContext(entry);
+        const input=randomUUID(),previous={input:entry.latestInput,user:entry.latestUser,unknown:entry.sourceUnknown,context:entry.sourceContext,proven:entry.provenContext,original:entry.originalSourceKnown};
+        const message=store.db.prepare('SELECT origin FROM team_messages WHERE message_id=?').get(d.message_id),incoming=message?JSON.parse(message.origin):undefined;
+        const proven=entry.provenContext?.origin?.channel?entry.provenContext:!entry.sourceUnknown&&entry.sourceContext?.origin?.channel?entry.sourceContext:undefined;
+        entry.latestInput=input;entry.originalSourceKnown=false;
+        if(proven&&sameWorkOrigin(proven.origin,incoming)){entry.provenContext=proven;entry.sourceContext=proven;entry.sourceUnknown=false;saveContext(entry);}
+        else invalidateContext(entry);
         bindBranchDeliveries(store,[d],id,entry.sessionRef,JSON.stringify({run:entry.runId,input}));
         entry.sending.add(Number(d.delivery_id));entry.epoch++;entry.pendingInputs.add(input);entry.sentInputs.add(input);
         try{await entry.client.request('send',{uuid:input,sessionId:entry.sessionId,text:deliveryText(d)});}
@@ -199,7 +226,7 @@ export function createClaudeCodeExecutor({store,config,state=join(config.stateRo
           if(/claude_query_not_started|claude_input_closed/.test(String(error?.message))){
             store.db.prepare('UPDATE team_deliveries SET inflight_run_id=NULL WHERE delivery_id=?').run(d.delivery_id);
             entry.sending.delete(Number(d.delivery_id));entry.pendingInputs.delete(input);entry.sentInputs.delete(input);
-            Object.assign(entry,{latestInput:previous.input,latestUser:previous.user,sourceUnknown:previous.unknown,sourceContext:previous.context,originalSourceKnown:previous.original});
+            Object.assign(entry,{latestInput:previous.input,latestUser:previous.user,sourceUnknown:previous.unknown,sourceContext:previous.context,provenContext:previous.proven,originalSourceKnown:previous.original});
             saveContext(entry);return 'waiting_executor';
           }
           return 'session_evidence_unavailable';
@@ -213,10 +240,14 @@ export function createClaudeCodeExecutor({store,config,state=join(config.stateRo
       if(isPending(job))job={...job,session_file:null};
       const previous=store.db.prepare('SELECT 1 FROM claude_runs WHERE task_id=? AND revision=?').get(job.id,job.revision);
       const originalSource=admittedContext(job,previous),output=join(state,'claude-runs',job.id,'v'+job.revision);
-      const entry={job,output,originalSource,sourceContext:originalSource,nativeStatus:{},interactionAborts:new Map(),runId:randomUUID(),phase:'starting',epoch:0,abort:new AbortController(),pendingInputs:new Set(),sentInputs:new Set(),sending:new Set(),sourceUnknown:!originalSource.origin.channel};
-      // A pending/uncertain internal input can supersede the admitted source even
-      // when startup fails before the first native query is available.
-      if(store.db.prepare("SELECT 1 FROM team_deliveries WHERE target_kind='task' AND target_id=? AND target_revision=? AND status IN ('pending','inflight','blocked') LIMIT 1").get(job.id,job.revision))entry.sourceUnknown=true;
+      const entry={job,output,originalSource,sourceContext:originalSource,provenContext:originalSource.origin.channel?originalSource:undefined,nativeStatus:{},interactionAborts:new Map(),runId:randomUUID(),phase:'starting',epoch:0,abort:new AbortController(),pendingInputs:new Set(),sentInputs:new Set(),sending:new Set(),sourceUnknown:!originalSource.origin.channel};
+      // An unresolved input changes route provenance only when its origin differs;
+      // uncertainty about a same-origin effect still forbids replay but not return routing.
+      const proven=entry.provenContext?.origin,mismatch=proven&&store.db.prepare(`SELECT 1 FROM team_deliveries d JOIN team_messages m ON m.message_id=d.message_id
+       WHERE d.target_kind='task' AND d.target_id=? AND d.target_revision=? AND d.status IN ('pending','inflight','blocked')
+       AND (COALESCE(json_extract(m.origin,'$.role'),'')!=? OR COALESCE(json_extract(m.origin,'$.project'),'')!=? OR COALESCE(json_extract(m.origin,'$.channel'),'')!=?) LIMIT 1`)
+       .get(job.id,job.revision,proven.role,proven.project,proven.channel);
+      if(mismatch){entry.sourceUnknown=true;entry.sourceContext=unknown();entry.provenContext=undefined;}
       store.db.prepare('INSERT OR REPLACE INTO claude_runs(task_id,revision,output_dir,status,started,run_id) VALUES(?,?,?,\'starting\',?,?)').run(job.id,job.revision,output,Date.now(),entry.runId);
       saveContext(entry);
       try{
@@ -257,6 +288,7 @@ export function createClaudeCodeExecutor({store,config,state=join(config.stateRo
       const worker={get sessionFile(){return entry.sessionRef;},appliedRevision:job.session_file?job.applied_revision:0,
         run(events,revision){if(revision!==job.revision)throw Error('claude_revision_mismatch');if(pending||disposed)throw Error('claude_run_already_started');pending=run(events);return pending;},
         review(signal){if(reviewPending)return reviewPending;if(!entry.businessCompleted||disposed)return Promise.reject(Error('claude_review_requires_completed_business'));reviewPending=review(signal);return reviewPending;},abort:stop,
+        async verifyStopped(){if(!stopPending)return false;await stopPending;return [entry.client,entry.reviewClient].every(client=>!client||client.stopVerified===true);},
         dispose(){if(disposePending)return disposePending;disposed=true;return disposePending=Promise.resolve().then(async()=>{await stop();if(live.get(job.id)===entry)live.delete(job.id);});}};
       async function run(events){
         let businessError,diagnostic='';
@@ -379,9 +411,9 @@ export function createClaudeCodeExecutor({store,config,state=join(config.stateRo
           const deliveries=candidates.filter(d=>!d.inflight_run_id),input=randomUUID();
           entry.originalInput=input;entry.originalSourceKnown=candidates.length===0&&!entry.sourceUnknown;
           // Native MCP can elicit during initialization, before the first
-          // streamed prompt. The original task already has broker-authenticated
-          // provenance; never extend this fallback to queued internal inputs.
-          entry.latestInput=input;entry.sourceUnknown=!entry.originalSourceKnown;saveContext(entry);
+          // streamed prompt. The admitted/same-origin route remains proven even
+          // when queued input effects still need transcript evidence.
+          entry.latestInput=input;entry.sourceUnknown=!entry.provenContext?.origin?.channel;entry.sourceContext=entry.sourceUnknown?unknown():entry.provenContext;saveContext(entry);
           bindBranchDeliveries(store,deliveries,id,entry.sessionRef,JSON.stringify({run:entry.runId,input}));
           const prompt=`[Bernard独立执行分支；任务 ${job.id}；版本 ${job.revision}]\n事项：${job.title}\n工作目录：${job.cwd}\n`+
             events.map(event=>`要求v${event.revision}（${event.action}）：${event.text}`).join('\n\n')+deliveries.map(d=>'\n\n'+deliveryText(d)).join('')+
@@ -389,7 +421,9 @@ export function createClaudeCodeExecutor({store,config,state=join(config.stateRo
           const instructions=tools.instructions+'\n'+(environment.BERNARD_RUN_ROOT?instanceContext(config.cwd,'worker'):'')+
             '\n可按需使用原生能力；需要补充信息时用bernard_branch_status提问并等待。Web/IM外发交唯一main，不递归创建Bernard任务。原生权限和计划确认交宿主等待真实用户回复；不要自行批准或替用户作答。';
           checkActive();
-          await untilStopped(Promise.race([entry.client.request('start',{cwd:job.cwd,sessionId:entry.sessionId,...(job.session_file?{resume:entry.sessionId}:{}),mode:'branch',mcpServer,approvedTools:approved,nativeOptions:entry.nativeOptions,instructions}),result]));
+          const frozen=job.runtime_snapshot,reasoning=frozen?.resolved_native_reasoning;
+          const runtime=frozen?{model:frozen.resolved_model,...(reasoning&&typeof reasoning==='object'?reasoning:{})}:undefined;
+          await untilStopped(Promise.race([entry.client.request('start',{cwd:job.cwd,sessionId:entry.sessionId,...(job.session_file?{resume:entry.sessionId}:{}),mode:'branch',mcpServer,approvedTools:approved,nativeOptions:entry.nativeOptions,instructions,...(runtime?{runtime}:{})}),result]));
           // ACK and a terminal event may be consumed in the same stdout chunk.
           // Never reopen a settled run or send input to an ended native query.
           checkActive();

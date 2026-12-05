@@ -12,7 +12,7 @@ import { createMainContext } from '../src/main-context/index.ts';
 import { CheckpointStore } from '../src/main-context/store.ts';
 import { createBernardMem,BERNARD_MEM_TOOLS } from '../src/bernard-mem/index.ts';
 import bernard from '../src/bernard.ts';
-import { fakeResponses,routeReply,type Payload } from './fake-responses.ts';
+import { fakeResponses,type Payload } from './fake-responses.ts';
 
 const text=(p:Payload)=>JSON.stringify(p.input);
 const rawText=(p:Payload)=>p.input.map(item=>Array.isArray(item.content)?item.content.map((part:{text?:string})=>part.text||'').join('\n'):'').join('\n');
@@ -163,19 +163,24 @@ test('background main compaction preserves messages arriving while a candidate i
   }finally{await close(session);await server.close();}
 });
 
-test('Bernard smart tool routes multiple tasks and reopens completed branches without main selecting IDs',async()=>{
-  const cwd=mkdtempSync(join(tmpdir(),'bernard-smart-'));let mainCalls=0,routeCalls=0;
+test('Bernard direct dispatch creates multiple tasks and reopens completed branches with explicit task_id',async()=>{
+  const cwd=mkdtempSync(join(tmpdir(),'bernard-smart-'));let mainCalls=0;
+  const createdIds=new Map<string,string>();
   const server=await fakeResponses(p=>{
-    if(p.tools?.some(tool=>tool.name==='tada_route')){
-      routeCalls++;
-      const user=p.input.findLast(item=>item.role==='user') as any,input=JSON.parse(user.content.map((block:any)=>block.text||'').join(''));
-      const previous=input.catalog.find((job:any)=>job.title===input.work.title);
-      return routeReply(p,{target_id:previous?'task:'+previous.id:'branch'});
-    }
     if(p.model==='mock-worker')return {text:rawText(p).includes('requirements through v2')?'新版预算5000':'初版预算10000'};
+    // Capture real task_id returned synchronously by tada_tasks submit
+    for(const item of p.input){
+      if(item.type==='function_call_output'&&typeof item.output==='string'){
+        try{const out=JSON.parse(item.output);if(out.tasks?.[0]?.id&&out.tasks?.[0]?.title)createdIds.set(out.tasks[0].title,out.tasks[0].id);}catch{}
+      }
+    }
     const call=mainCalls++,phase=call%3,amended=call>=3;
     if(phase===2)return {text:'已受理，我会把结果带回来。'};
-    return {tool:{name:'tada_tasks',args:{op:'submit',title:phase===0?'旅行计划':'使用文档',message:phase===0?(amended?'旅行预算改5000，其他要求保留。':'制定旅行计划，预算10000。'):(amended?'使用文档同步说明预算5000，其他要求保留。':'编写旅行使用文档，说明预算10000。')}}};
+    const title=phase===0?'旅行计划':'使用文档';
+    const taskId=amended?createdIds.get(title):undefined;
+    return {tool:{name:'tada_tasks',args:{op:'submit',title,
+      ...(taskId?{task_id:taskId}:{}),
+      message:phase===0?(amended?'旅行预算改5000，其他要求保留。':'制定旅行计划，预算10000。'):(amended?'使用文档同步说明预算5000，其他要求保留。':'编写旅行使用文档，说明预算10000。')}}};
   });
   const envfile=join(cwd,'.env');writeFileSync(envfile,`TADA_BASE_URL=${server.baseUrl}\nTADA_API_KEY=local-fake\nTADA_MAIN_MODEL=mock-main\nTADA_WORKER_MODEL=mock-worker\nBERNARD_MEM_AUTO_COMPACT=false\n`);
   const previous=process.env.BERNARD_ENV_FILE;process.env.BERNARD_ENV_FILE=envfile;
@@ -190,20 +195,18 @@ test('Bernard smart tool routes multiple tasks and reopens completed branches wi
     const initialIds=first.map(message=>(message as {details:{task_id:string}}).details.task_id).sort();
     assert.deepEqual(all.slice(2).map(message=>(message as {details:{task_id:string}}).details.task_id).sort(),initialIds);
     assert.ok(all.slice(2).every(message=>(message as {details:{revision:number}}).details.revision===2));
-    assert.equal(mainCalls,6);assert.equal(routeCalls,4);
+    assert.equal(mainCalls,6);
     assert.deepEqual(session.getActiveToolNames().sort(),['tada_tasks',...BERNARD_MEM_TOOLS].sort());
     const main=server.requests.find(p=>p.model==='mock-main')!;
-    assert.equal(JSON.stringify(main.tools).includes('"task_id"'),false);
-    const worker=server.requests.find(p=>p.model==='mock-worker'&&!text(p).includes('[BERNARD ROUTER]'))!;
+    assert.equal(JSON.stringify(main.tools).includes('"task_id"'),true);
+    const worker=server.requests.find(p=>p.model==='mock-worker')!;
     for(const name of ['read','write','edit','bash','grep','find','ls',...BERNARD_MEM_TOOLS])assert.ok(worker.tools?.some(tool=>tool.name===name),name);
     const directory=createHash('sha256').update(session.sessionId).digest('hex').slice(0,24);
     const database=new DatabaseSync(join(cwd,'.bernard','pi',directory,'tasks.sqlite'));
     const before=database.prepare('SELECT id,session_file FROM tasks ORDER BY id').all();
-    database.prepare("UPDATE routes SET status='running',notified=0 WHERE id=(SELECT id FROM routes ORDER BY rowid LIMIT 1)").run();
     const callsBefore=server.requests.length;
     await session.reload();
-    await until(()=>database.prepare("SELECT count(*) AS n FROM routes WHERE status='completed'").get()!.n===4);
-    assert.equal(server.requests.length,callsBefore,'recovery must use persisted receipts without rerouting or rerunning');
+    assert.equal(server.requests.length,callsBefore,'recovery must use persisted receipts without rerunning');
     assert.deepEqual(database.prepare('SELECT id,session_file FROM tasks ORDER BY id').all(),before);
     database.close();
   }finally{await close(session);if(previous===undefined)delete process.env.BERNARD_ENV_FILE;else process.env.BERNARD_ENV_FILE=previous;await server.close();}

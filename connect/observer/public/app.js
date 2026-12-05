@@ -4,10 +4,21 @@ import {createTimeline} from './timeline.js';
 
 const $ = id => document.getElementById(id);
 const LIMITS = { tasks: 20, items: 30, preview: 600, detail: 16000, responseBytes: 512 * 1024, expanded: 3 };
+let apiBase,endpointPolicyError,instanceName;
+try {
+  const endpoint=globalThis.__BERNARD_OBSERVER_ENDPOINT__,generation=endpoint?.generation,origin=new URL(endpoint?.advertisedOrigin);
+  if(endpoint?.version!==1||typeof generation!=='string'||!/^[a-f0-9]{24}$/.test(generation)||
+    endpoint.apiBase!==`/api/observer/${generation}/`||origin.protocol!=='http:'||!['127.0.0.1','localhost','[::1]'].includes(origin.hostname)||
+    !origin.port||origin.origin!==endpoint.advertisedOrigin||typeof endpoint.instanceName!=='string'||!endpoint.instanceName.trim()||
+    Array.from(endpoint.instanceName.trim()).length>80||/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(endpoint.instanceName))throw new Error();
+  apiBase=endpoint.apiBase;
+  instanceName=endpoint.instanceName.trim();
+} catch { endpointPolicyError=new Error('观察台启动 endpoint 配置无效，请关闭此标签页并重新打开终端显示的地址。'); }
+if(instanceName){document.title=`Bernard Observer — ${instanceName}`;if($('instance-name'))$('instance-name').textContent=instanceName;}
 const executors = { 'pi-subagents-sdk': 'Pi', 'codex-cli': 'Codex', 'claude-code': 'Claude Code' };
 const statuses = { running: '执行中', queued: '排队中', paused: '已暂停', completed: '已完成', failed: '失败', cancelled: '已取消', interrupted: '已中断', inProgress: '执行中', pending: '待处理', succeeded: '成功', success: '成功', declined: '已拒绝', errored: '错误', unknown: '未知' };
 const kinds = { user: '输入', assistant: '助手', thinking: '思考', tool: '工具', system: '系统' };
-const state = { token: '', connected: false, view:'main', embeddedTask:false, eventPending:null, eventHasNew:false, task: null, tasks: [], taskGeneration: 0, viewGeneration: 0, taskController: null, eventController: null, detailInFlight: null, authController: null, taskPager: pager(), eventPager: pager(), details: new Map(), eventItems: [], filters: { query: '', executor: '', status: '' } };
+const state = { connected: false, view:'main', embeddedTask:false, eventPending:null, eventHasNew:false, task: null, tasks: [], taskGeneration: 0, viewGeneration: 0, taskController: null, eventController: null, detailInFlight: null, authController: null, taskPager: pager(), eventPager: pager(), details: new Map(), eventItems: [], filters: { query: '', executor: '', status: '' } };
 let searchTimer,memoryView,flowsView,navigationController,branchTimeline;
 let taskRows=new Map(),eventRows=new Map();
 
@@ -34,8 +45,11 @@ function date(value, short = false) {
 }
 function errorText(error) { return error?.name === 'AbortError' ? '' : bounded(error?.message || '请求失败，请稍后重试。', 500); }
 
-async function api(path, signal) {
-  const response = await fetch(path, { signal, cache: 'no-store', credentials: 'omit', referrerPolicy: 'no-referrer', headers: { Authorization: 'Bearer ' + state.token, Accept: 'application/json' } });
+async function api(path, signal, {method='GET',token,auth=false}={}) {
+  if(endpointPolicyError)throw endpointPolicyError;
+  const headers = {'X-Bernard-Observer':'1', Accept:'application/json'};
+  if (token !== undefined) headers.Authorization='Bearer '+token;
+  const response = await fetch(apiBase+path.slice('/api/'.length), {method, signal, cache:'no-store', mode:'same-origin', credentials:'same-origin', redirect:'error', referrerPolicy:'no-referrer', headers});
   if (Number(response.headers.get('content-length')) > LIMITS.responseBytes) { await response.body?.cancel(); throw new Error('返回内容超过页面读取上限。'); }
   let text = '';
   if (response.body) {
@@ -45,26 +59,30 @@ async function api(path, signal) {
   } else text = await response.text();
   let result; try { result = JSON.parse(text); } catch { throw new Error('观察服务返回了无效数据。'); }
   if (!response.ok) {
-    if (response.status === 401) disconnect({label:'访问码无效',invalid:true});
+    if (response.status === 401 && !auth && !signal?.aborted) disconnect({label:'会话已失效',invalid:true});
     const error = new Error(bounded(result?.error?.message || '请求失败，请稍后重试。', 500)); error.status = response.status; error.code = result?.error?.code; throw error;
   }
   return result;
 }
 
-function rememberToken(token) { state.token = token; try { if (token) sessionStorage.setItem('bernard-observer-token', token); else sessionStorage.removeItem('bernard-observer-token'); } catch { /* The in-memory token still works when storage is unavailable. */ } }
-function readToken() {
-  const fragment = new URLSearchParams(location.hash.slice(1));
-  const supplied = fragment.get('token');
-  if (location.hash) history.replaceState(null, '', location.pathname + location.search);
-  if (supplied && supplied.length <= 256) { rememberToken(supplied); return; }
-  try { state.token = bounded(sessionStorage.getItem('bernard-observer-token') || '', 256); } catch { /* Start with the sign-in form. */ }
-}
-
-async function connect() {
+async function connect(token) {
   state.authController?.abort(); const controller = state.authController = new AbortController();
   $('connect-button').disabled = true; notice('auth-error', ''); setConnection('正在连接');
   try {
-    const result = await api('/api/status', controller.signal);
+    let result;
+    if (token === undefined) {
+      try { result=await api('/api/status',controller.signal,{auth:true}); }
+      catch (error) {
+        if (error.status!==401 || controller.signal.aborted) throw error;
+        token=new URLSearchParams(location.hash.slice(1)).get('token');
+        if (token===null) { setConnection('未连接'); show('auth-panel',true); $('access-token').focus(); return; }
+      }
+    }
+    if (!result) {
+      if (!/^[\x21-\x7e]{24,256}$/.test(token)) throw new Error('访问码无效，请手动连接。');
+      await api('/api/login',controller.signal,{method:'POST',token,auth:true});
+      result=await api('/api/status',controller.signal,{auth:true});
+    }
     if (state.authController !== controller) return;
     if (!result.connected) throw new Error(result.notice || '尚未连接到 Bernard 任务账本。');
     state.connected = true; show('auth-panel', false); show('view-navigation',true); show('disconnect', true); show('demo-badge', result.demo === true);
@@ -319,16 +337,24 @@ async function inspectTask(target){
 }
 
 function disconnect({label='已断开',invalid=false}={}){
-  state.authController?.abort();state.authController=null;state.connected=false;clearBranchView();memoryView?.reset();flowsView?.reset();rememberToken('');$('connect-button').disabled=false;
-  show('auth-panel',true);show('workspace',false);show('memory-workspace',false);show('flows-workspace',false);show('view-navigation',false);show('disconnect',false);show('demo-badge',false);setConnection(label,invalid?'error':'');notice('auth-error',invalid?'访问码已失效，请重新连接。':'');
+  state.authController?.abort();state.authController=null;state.connected=false;clearBranchView();memoryView?.reset();flowsView?.reset();$('connect-button').disabled=false;
+  show('auth-panel',true);show('workspace',false);show('memory-workspace',false);show('flows-workspace',false);show('view-navigation',false);show('disconnect',false);show('demo-badge',false);setConnection(label,invalid?'error':'');notice('auth-error',invalid?'会话已失效，请手动重新连接。':'');
 }
 memoryView=createMemoryView({api,isActive:()=>state.connected&&state.view==='memory',announce});
 flowsView=createFlowsView({api,isActive:()=>state.connected&&['broker','main'].includes(state.view),announce,onNavigate:navigateFlow,onTaskInspect:inspectTask,onInspectorReset:resetTaskInspector});
 $('view-branches').addEventListener('click',()=>{if(state.view!=='branches')activateView('branches');});
 $('view-memory').addEventListener('click',()=>{if(state.view!=='memory')activateView('memory');});
 for(const view of ['broker','main'])$('view-'+view).addEventListener('click',()=>{if(state.view!==view)activateView(view);});
-$('auth-form').addEventListener('submit', event => { event.preventDefault(); rememberToken($('access-token').value.trim()); connect(); });
-$('disconnect').addEventListener('click',()=>disconnect());
+$('auth-form').addEventListener('submit', event => {
+  event.preventDefault(); if ($('connect-button').disabled) return;
+  const token=$('access-token').value.trim(); $('access-token').value=''; connect(token);
+});
+$('disconnect').addEventListener('click',async()=>{
+  disconnect(); $('connect-button').disabled=true;
+  try { await api('/api/logout',undefined,{method:'POST',auth:true}); }
+  catch (error) { notice('auth-error','未能确认浏览器会话已结束。'+(error.status===403?errorText(error):'请稍后重试。')); }
+  finally { $('connect-button').disabled=false; }
+});
 $('task-search').addEventListener('input', () => { clearTimeout(searchTimer); searchTimer = setTimeout(() => { state.filters.query = $('task-search').value.trim().slice(0, 120); resetTaskFilter(); }, 300); });
 for (const [id, key] of [['executor-filter', 'executor'], ['status-filter', 'status']]) $(id).addEventListener('change', () => { state.filters[key] = $(id).value; resetTaskFilter(); });
 $('refresh-tasks').addEventListener('click', () => loadTasks());
@@ -340,5 +366,5 @@ for (const direction of ['prev', 'next']) {
 }
 setInterval(()=>{if(document.hidden||!state.connected)return;if(state.view==='branches'&&$('auto-refresh').checked)loadTasks({quiet:true});if(branchVisible()&&$('follow-events').checked)loadEvents({mode:'poll'});},5000);
 document.addEventListener('visibilitychange', () => { if (document.hidden) { if (state.taskController) { state.taskController.abort(); state.taskController = null; state.taskGeneration++; $('refresh-tasks').disabled = false; $('task-list').setAttribute('aria-busy', 'false'); updatePager('tasks', state.taskPager); } } });
-readToken();
-if (state.token) connect(); else { show('auth-panel', true); $('access-token').focus(); }
+try { sessionStorage.removeItem('bernard-observer-token'); } catch {}
+connect();

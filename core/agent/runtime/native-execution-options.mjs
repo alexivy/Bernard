@@ -43,7 +43,7 @@ function readNativeExecutorConfig(root,executor){
  let value;try{value=JSON.parse(readFileSync(filename,'utf8'));}catch{fail('configuration is not valid JSON');}
  const sections=validateNativeExecutorsConfig(value);
  const selected=Object.hasOwn(sections,executor)?sections[executor]:{};
- if(executor==='codex-cli'&&Object.hasOwn(selected,'proxy')&&(info.mode&0o077))fail('proxy configuration must be private');
+ if((executor==='codex-cli'||executor==='antigravity-cli')&&Object.hasOwn(selected,'proxy')&&(info.mode&0o077))fail('proxy configuration must be private');
  return selected;
 }
 
@@ -55,15 +55,15 @@ function validateNativeProxy(value){
 
 export function readNativeExecutorOptions(root,executor){
  const value=readNativeExecutorConfig(root,executor);
- if(executor==='codex-cli'&&Object.hasOwn(value,'proxy')){
+ if((executor==='codex-cli'||executor==='antigravity-cli')&&Object.hasOwn(value,'proxy')){
   validateNativeProxy(value.proxy);
   delete value.proxy;
  }
  return value;
 }
 
-export function readNativeExecutorProxy(root){
- const value=readNativeExecutorConfig(root,'codex-cli');
+export function readNativeExecutorProxy(root,executor='codex-cli'){
+ const value=readNativeExecutorConfig(root,executor);
  return Object.hasOwn(value,'proxy')?validateNativeProxy(value.proxy):{};
 }
 

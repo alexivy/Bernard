@@ -1,7 +1,7 @@
 import { existsSync,readFileSync } from 'node:fs';
 import { resolve,isAbsolute } from 'node:path';
 import { parseEnv } from 'node:util';
-export interface BernardMemConfig { root:string; toolsRoot?:string; role:'main'|'worker'|'router'|'ihub'|'a2a'; }
+export interface BernardMemConfig { root:string; toolsRoot?:string; role:'main'|'worker'|'router'; }
 export function bernardMemConfig(cwd:string, overrides:Partial<BernardMemConfig>={},runRoot?:string):BernardMemConfig {
   const filename=process.env.BERNARD_ENV_FILE||process.env.TADA_ENV_FILE||resolve(cwd,'config/.env');
   const env={...(existsSync(filename)?parseEnv(readFileSync(filename,'utf8')):{}),...process.env};

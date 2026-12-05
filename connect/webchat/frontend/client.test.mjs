@@ -13,12 +13,12 @@ function memoryStorage() {
   return { getItem: (key) => values.get(key) ?? null,
     setItem: (key, value) => values.set(key, value), removeItem: (key) => values.delete(key) };
 }
-function setup(t, handler) {
+function setup(t, handler, extra={}) {
   const calls = [];
   const client = createChatClient({
     fetch: async (url, init) => { calls.push({ url, ...init }); return handler(url, init); },
-    uuid: () => '11111111-1111-4111-8111-111111111111', pollMs: 60000,
-    now: () => '2026-01-01T00:00:00.000Z',
+    uuid: extra.uuid??(() => '11111111-1111-4111-8111-111111111111'), pollMs: 60000,
+    now: () => '2026-01-01T00:00:00.000Z',...extra,
   });
   t.after(() => client.stop());
   return { client, calls };
@@ -214,6 +214,64 @@ test('offline sends retain drafts and do not attempt a POST', async (t) => {
   assert.equal(posts, 0);
   assert.equal(client.getSnapshot().draft, '离线草稿');
   assert.equal(client.getSnapshot().network, 'offline');
+});
+
+test('saved document selection is removable, restorable, and preserved for text and attachment sends',async t=>{
+ const documentId='123e4567-e89b-42d3-a456-426614174000',selectionToken='223e4567-e89b-42d3-a456-426614174000',posts=[];
+ const document={kind:'document',documentId,revision:2,selectionToken,headRevision:2,title:'Stable',bodyMarkdown:'# Stable',bodyFormat:'markdown',editable:true,revisions:[{revision:2,title:'Stable'}],assets:[]};
+ const {client}=setup(t,async(url,init={})=>{
+  if(url==='/api/session')return response({authenticated:true,instanceId:'synthetic-instance-a',attachmentsEnabled:true,attachmentScope:'a'.repeat(64)});
+  if(url.startsWith('/api/documents/'))return response({document});
+  if(url.startsWith('/api/message-requests/'))return response({requestId:url.split('/').at(-1),receiptStatus:'committed',dispatchPhase:'terminal'});
+  if(url.startsWith('/api/messages')&&init.method==='POST'){
+   let header;if(typeof init.body==='string')header=JSON.parse(init.body);else{const bytes=Buffer.from(await init.body.arrayBuffer()),size=bytes.readUInt32BE(0);header=JSON.parse(bytes.subarray(4,4+size));}
+   const privateInput=!(typeof init.body==='string');posts.push(header);return response({message:{...message(header.requestId??header.id,header.text,'accepted'),...(privateInput?{privateInput:true,handoffInput:true,attachments:[{index:0,name:'note.txt',mime:'text/plain',size:1}]}:{})},...(privateInput?{requestId:header.id,receiptStatus:'unknown',dispatchPhase:'frozen'}:{requestId:header.requestId,receiptStatus:'committed',dispatchPhase:'terminal'})});
+  }
+  return response({messages:[],cursor:'first',hasMore:false});
+ });
+ await client.start();await client.openDocument(documentId,2);
+ assert.deepEqual(client.readingSnapshot(),{selectionToken,editorSessionId:null});
+ client.removeReadingSelection();assert.equal(client.readingSnapshot(),undefined);
+ client.includeReadingSelection();client.setDraft('text');assert.equal(await client.submit(),true);assert.deepEqual(posts[0].readingSelection,{selectionToken,editorSessionId:null});
+ client.setDraft('attachment');client.addAttachments([new File(['x'],'note.txt',{type:'text/plain'})]);assert.equal(await client.submitAttachments(),false);assert.deepEqual(posts[1].readingSelection,{selectionToken,editorSessionId:null});await client.queryMessageRequest(posts[1].id);assert.equal(client.getNavigationState().unsettledSend,null);
+ assert.equal(posts.every(value=>value.draftSnapshotCandidate==null),true);
+});
+
+test('v10 active exact token does not follow catalog head and draft snapshot clears only at terminal',async t=>{
+ let ids=0;const documentId='123e4567-e89b-42d3-a456-426614174000',token1='11111111-1111-4111-8111-111111111111',token2='22222222-2222-4222-8222-222222222222',renewed='33333333-3333-4333-8333-333333333333',editorSessionId='44444444-4444-4444-8444-444444444444',posts=[];let catalogRevision=1,receipt='unknown';
+ const document=()=>({kind:'document',documentId,revision:1,headRevision:catalogRevision,title:'Stable',bodyMarkdown:'# Stable',bodyFormat:'markdown',editable:true,revisions:[{revision:1,title:'Stable'}],assets:[],selectionToken:token1});
+ const {client}=setup(t,async(url,init={})=>{
+  if(url==='/api/session')return response({authenticated:true,instanceId:'synthetic-instance-a'});
+  if(url.startsWith('/api/document-catalog'))return response({items:[{kind:'document',documentId,revision:catalogRevision,title:'Stable',bodyFormat:'markdown',editable:true,origin:'upload',selectionToken:catalogRevision===1?token1:token2}],nextCursor:null});
+  if(url==='/api/reading-selections/renew')return response({selectionToken:renewed,revision:1});
+  if(url.endsWith('/editor-sessions')&&init.method==='POST')return response({editorSessionId,baseRevision:1,expiresAt:'2026-01-01T01:00:00.000Z'},201);
+  if(url.startsWith('/api/documents/'))return response({document:document()});
+  if(url==='/api/messages'&&init.method==='POST'){const payload=JSON.parse(init.body);posts.push(payload);return response({message:{...message(payload.requestId,payload.text,'accepted')},requestId:payload.requestId,receiptStatus:'unknown',dispatchPhase:'frozen',readingContext:{kind:'documentDraftSnapshot',documentId,baseRevision:1,snapshotId:'55555555-5555-4555-8555-555555555555',bodyDigest:'a'.repeat(64),title:'Draft',viewMode:'editing'}});}
+  if(url.startsWith('/api/message-requests/'))return response({requestId:url.split('/').at(-1),receiptStatus:receipt,dispatchPhase:receipt==='committed'?'terminal':'frozen',mainTurnId:receipt==='committed'?'turn':undefined});
+  return response({messages:[],cursor:'first',hasMore:false});
+ },{uuid:()=>`00000000-0000-4000-8000-${String(++ids).padStart(12,'0')}`});
+ await client.start();await client.loadDocumentCatalog();await client.openCatalogItem(client.getSnapshot().catalogItems[0]);catalogRevision=2;await client.loadDocumentCatalog();assert.equal(client.readingSnapshot().selectionToken,token1);await client.renewReadingSelection();assert.equal(client.readingSnapshot().selectionToken,renewed);await client.startEditorSession();client.armDraftSnapshot({draftTitleCandidate:'Draft',bodyMarkdown:'# Draft',assetIds:[]});client.setDraft('first');assert.equal(await client.submit(),false);assert.ok(client.getNavigationState().unsettledSend);assert.ok(posts[0].draftSnapshotCandidate);receipt='committed';await client.queryMessageRequest(posts[0].requestId);assert.equal(client.getNavigationState().unsettledSend,null);client.setDraft('second');await client.submit();assert.equal(posts[1].draftSnapshotCandidate,null);assert.deepEqual(posts[1].readingSelection,{selectionToken:renewed,editorSessionId});
+});
+
+test('out-of-order document reads cannot replace the newest active selection',async t=>{
+ const firstId='123e4567-e89b-42d3-a456-426614174000',secondId='223e4567-e89b-42d3-a456-426614174000',first=Promise.withResolvers(),second=Promise.withResolvers(),detail=(documentId,selectionToken)=>response({document:{kind:'document',documentId,revision:1,selectionToken,headRevision:1,title:documentId,bodyMarkdown:'# body',bodyFormat:'markdown',editable:true,revisions:[{revision:1,title:documentId}],assets:[]}});
+ const {client}=setup(t,url=>{if(url==='/api/session')return response({authenticated:true,instanceId:'synthetic-instance-a'});if(url.includes(firstId))return first.promise;if(url.includes(secondId))return second.promise;return response({messages:[],cursor:'first',hasMore:false});});
+ await client.start();const older=client.openDocument(firstId,1),newer=client.openDocument(secondId,1);second.resolve(detail(secondId,'33333333-3333-4333-8333-333333333333'));await newer;first.resolve(detail(firstId,'44444444-4444-4444-8444-444444444444'));await older;assert.equal(client.getSnapshot().document.documentId,secondId);assert.equal(client.getSnapshot().activeSelection.documentId,secondId);
+});
+
+test('document catalog search stays server-side and message ranges post exact visible IDs',async t=>{
+ const calls=[],documentId='123e4567-e89b-42d3-a456-426614174000',selectionToken='223e4567-e89b-42d3-a456-426614174000';
+ const {client}=setup(t,(url,init={})=>{
+  calls.push({url,init});if(url==='/api/session')return response({authenticated:true,instanceId:'synthetic-instance-a'});
+  if(url.startsWith('/api/document-catalog'))return response({items:[{kind:'document',documentId,revision:1,selectionToken,title:'Alpha',bodyFormat:'markdown',editable:true,origin:'upload'}],nextCursor:null});
+  if(url==='/api/documents/from-messages')return response({documentId,revision:1,title:'Range'},201);
+  if(url.startsWith('/api/documents/'))return response({document:{kind:'document',documentId,revision:1,selectionToken,headRevision:1,title:'Range',bodyMarkdown:'# Range',bodyFormat:'markdown',editable:true,revisions:[{revision:1,title:'Range'}],assets:[]}});
+  return response({messages:[],cursor:'first',hasMore:false});
+ });
+ await client.start();await client.loadDocumentCatalog({query:'alpha'});assert.match(calls.find(call=>call.url.startsWith('/api/document-catalog')).url,/q=alpha/);assert.equal(client.getSnapshot().catalogItems[0].title,'Alpha');
+ await client.createDocumentFromMessages({title:'Range',startMessageId:'m1',endMessageId:'m3',messageIds:['m1','m2','m3'],copyImageAssetIds:[]});
+ const posted=calls.find(call=>call.url==='/api/documents/from-messages');assert.deepEqual(JSON.parse(posted.init.body),{title:'Range',startMessageId:'m1',endMessageId:'m3',messageIds:['m1','m2','m3'],copyImageAssetIds:[]});assert.equal(Object.hasOwn(posted.init.headers,'idempotency-key'),true);
+ await client.deleteDocumentAsset('223e4567-e89b-42d3-a456-426614174000',1);const deletion=calls.find(call=>call.init.method==='DELETE');assert.equal(deletion.init.body,undefined);assert.equal(Object.hasOwn(deletion.init.headers,'content-type'),false);
 });
 
 test('IME confirmation, modifier Enter and Shift+Enter never submit', () => {

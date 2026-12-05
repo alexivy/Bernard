@@ -2,10 +2,11 @@ import {existsSync,lstatSync,mkdirSync,readFileSync,readdirSync,realpathSync} fr
 import {join,resolve} from 'node:path';
 import {readNativeExecutorProxy} from './native-execution-options.mjs';
 
-const directoryName={codex:'.codex',claude:'.claude'};
-const executableKey='BERNARD_CLAUDE_EXECUTABLE';
+const directoryName={codex:'.codex',claude:'.claude',agy:'.gemini'};
+const executableKey={claude:'BERNARD_CLAUDE_EXECUTABLE',agy:'BERNARD_AGY_EXECUTABLE'};
 export function validNativeEnvKey(name,kind){
-  if(kind==='claude')return name===executableKey;
+  if(kind==='claude')return name===executableKey.claude;
+  if(kind==='agy'&&name===executableKey.agy)return true;
   return /^[A-Za-z_][A-Za-z0-9_]*$/.test(name)&&
     !/^(?:HOME|USERPROFILE|PATH|TMPDIR|TMP|TEMP|NODE_OPTIONS|LD_PRELOAD|DYLD_INSERT_LIBRARIES|CODEX_HOME|CLAUDE_CONFIG_DIR|CLAUDE_SECURESTORAGE_CONFIG_DIR)$/i.test(name)&&
     !/^(?:XDG_|BERNARD_|PI_|TADA_)/i.test(name)&&!/^(?:HTTP|HTTPS|ALL|NO)_PROXY$/i.test(name);
@@ -64,11 +65,15 @@ function nativeProfileStorage(root,kind,required=true){
     if(stat.isSymbolicLink()||!stat.isDirectory()||realpathSync(file)!==file)throw Error('native_profile_must_be_instance_directory');
   }
   const home=join(base,parts[2]);
-  for(const file of [...new Set(Object.values(fixedPaths(base))),join(base,'.bernard/home/.local')]){
+  for(const file of [...new Set(Object.values(fixedPaths(base))),join(base,'.bernard/home/.local'),
+    ...(kind==='agy'?[join(home,'antigravity-cli'),join(home,'config')]:[])]){
     let stat;try{stat=lstatSync(file);}catch(error){if(error.code==='ENOENT')continue;throw error;}
     if(stat.isSymbolicLink()||!stat.isDirectory())throw Error('native_state_directory_must_be_private');
   }
-  for(const name of kind==='codex'?['config.toml','auth.json',...readdirSync(home).filter(name=>name.endsWith('.config.toml'))]:['settings.json','.claude.json','.credentials.json']){
+  const profileFiles=kind==='codex'?['config.toml','auth.json',...readdirSync(home).filter(name=>name.endsWith('.config.toml'))]:
+    kind==='claude'?['settings.json','.claude.json','.credentials.json']:
+    [join('antigravity-cli','settings.json'),join('config','hooks.json'),join('config','mcp_config.json')];
+  for(const name of profileFiles){
     const file=join(home,name);
     let stat;try{stat=lstatSync(file);}catch(error){if(error.code==='ENOENT')continue;throw error;}
     if(stat.isSymbolicLink()||!stat.isFile()||stat.nlink!==1)throw Error('native_profile_file_must_be_private');
@@ -85,31 +90,52 @@ export function assertNativeProfile(root,kind){
   return home;
 }
 
-const foreignVariable=name=>/^(?:OPENAI_|ANTHROPIC_|CLAUDE_|CODEX_|TADA_|AWS_|AZURE_|BEDROCK_|VERTEX_|GOOGLE_|GEMINI_|GCLOUD_|CLOUD_ML_|CLOUDSDK_|PI_CODING_AGENT_DIR$|NODE_OPTIONS$|LD_PRELOAD$|DYLD_INSERT_LIBRARIES$)/i.test(name)||
-  /^(?:(?:HTTP|HTTPS|ALL|NO)_PROXY|BERNARD_LLM_PROXY|BERNARD_(?:MAIN|ROUTER|BRANCH|A2A)_(?:MODEL|BASE_URL|API|THINKING|CONTEXT_WINDOW|MAX_OUTPUT_TOKENS)(?:_.*)?|BERNARD_(?:API_KEY|BASE_URL|MODEL|API|THINKING))$/i.test(name);
+const foreignVariable=name=>/^(?:OPENAI_|ANTHROPIC_|CLAUDE_|CODEX_|AGY_|ANTIGRAVITY_|TADA_|AWS_|AZURE_|BEDROCK_|VERTEX_|GOOGLE_|GEMINI_|GCLOUD_|CLOUD_ML_|CLOUDSDK_|PI_CODING_AGENT_DIR$|NODE_OPTIONS$|LD_PRELOAD$|DYLD_INSERT_LIBRARIES$)/i.test(name)||
+  /^(?:(?:HTTP|HTTPS|ALL|NO)_PROXY|BERNARD_LLM_PROXY|BERNARD_UPSTREAM_TOKEN|BERNARD_(?:MAIN|ROUTER|BRANCH|A2A)_(?:MODEL|BASE_URL|API|THINKING|CONTEXT_WINDOW|MAX_OUTPUT_TOKENS)(?:_.*)?|BERNARD_(?:API_KEY|BASE_URL|MODEL|API|THINKING|CONTEXT_WINDOW|MAX_OUTPUT_TOKENS))$/i.test(name);
+
+function mergeLoopbackNoProxy(proxy){
+  const hasProxy=Object.keys(proxy).some(key=>/^(?:HTTP|HTTPS|ALL)_PROXY$/i.test(key)&&proxy[key]?.trim());
+  if(!hasProxy)return proxy;
+  const loopback=['127.0.0.1','localhost','::1'];
+  const existing=String(proxy.NO_PROXY||proxy.no_proxy||'').split(',').map(item=>item.trim()).filter(Boolean);
+  const merged=[...new Set([...existing,...loopback])].join(',');
+  return {...proxy,NO_PROXY:merged,no_proxy:merged};
+}
 
 /** Explicit native references prefer the private executor file; shared refs may use .env. */
 export function nativeEnvironment(root,kind,environment=process.env,{envKeys=[]}={}){
   assertNativeProfile(root,kind);const base=realpathSync(resolve(root));
-  const dedicated=nativeExecutorValues(root,kind),other=otherExecutorKeys(root,kind==='codex'?'claude':'codex');
+  const dedicated=nativeExecutorValues(root,kind);
+  const other=new Set();
+  for(const sibling of Object.keys(directoryName))if(sibling!==kind)for(const key of otherExecutorKeys(root,sibling))other.add(key);
+  const allExecKeys=new Set(Object.values(executableKey));
   const env={...environment};
-  for(const name of Object.keys(env))if(foreignVariable(name)||envKeys.includes(name)||Object.hasOwn(dedicated,name)||other.has(name)||name===executableKey)delete env[name];
+  for(const name of Object.keys(env))if(foreignVariable(name)||envKeys.includes(name)||Object.hasOwn(dedicated,name)||other.has(name)||allExecKeys.has(name))delete env[name];
   const filename=join(base,'config/.env');
   if(existsSync(filename)){
     const stat=lstatSync(filename);
     if(realpathSync(join(base,'config'))!==join(base,'config')||stat.isSymbolicLink()||!stat.isFile()||stat.nlink!==1)throw Error('native_credentials_file_must_be_private');
   }
   const values=existsSync(filename)?parseNativeEnv(readFileSync(filename,'utf8')):{};
-  if(kind==='codex')Object.assign(env,readNativeExecutorProxy(root));
+  if(kind==='codex')Object.assign(env,readNativeExecutorProxy(root,'codex-cli'));
+  if(kind==='agy')Object.assign(env,mergeLoopbackNoProxy(readNativeExecutorProxy(root,'antigravity-cli')));
   for(const name of envKeys){
     if(!validNativeEnvKey(name,'codex'))throw Error('native_provider_env_key_invalid');
     if(Object.hasOwn(dedicated,name)&&Object.hasOwn(values,name)&&dedicated[name]!==values[name])throw Error('native_executor_env_source_conflict:'+name);
     if(Object.hasOwn(dedicated,name))env[name]=dedicated[name];
     else if(Object.hasOwn(values,name))env[name]=values[name];
   }
-  if(kind==='claude'&&dedicated[executableKey]?.trim())env[executableKey]=dedicated[executableKey].trim();
+  if(kind==='agy'){
+    for(const [name,value] of Object.entries(dedicated)){
+      if(name===executableKey.agy)continue;
+      env[name]=value;
+    }
+    env.AGY_CLI_DISABLE_AUTO_UPDATE='true';
+  }
+  const execKey=executableKey[kind];
+  if(execKey&&dedicated[execKey]?.trim())env[execKey]=dedicated[execKey].trim();
   // A launcher-resolved fallback is safe only when there is no explicit private selection.
-  else if(kind==='claude'&&environment[executableKey])env[executableKey]=environment[executableKey];
+  else if(execKey&&environment[execKey])env[execKey]=environment[execKey];
   const temporary=join(base,'.bernard/tmp');
   try{const stat=lstatSync(temporary);if(stat.isSymbolicLink()||!stat.isDirectory())throw Error('native_tmp_must_be_private');}catch(error){if(error.code!=='ENOENT')throw error;mkdirSync(temporary,{mode:0o700});}
   return {...env,...fixedPaths(base),

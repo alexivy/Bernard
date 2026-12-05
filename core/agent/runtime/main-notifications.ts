@@ -1,3 +1,4 @@
+import {registerPublicReplyFilter} from './public-reply-filter.mjs';
 import type {DatabaseSync} from 'node:sqlite';
 import type {Origin} from './broker-client.ts';
 import type {ExecutionRecord} from './execution-context.ts';
@@ -6,7 +7,7 @@ import {MainDelegations} from './main-delegation.ts';
 import {digest} from './team-messages.ts';
 import {NoticeError} from './notice-contract.ts';
 
-type Route={channel:string;origin:string;delivery?:'catalog'};
+type Route={channel:string;origin:string;delivery?:'catalog'|'upstream'};
 export type NotificationUpdate={op:'add'|'remove';work_ref:string;target_ref:string};
 type Work={ref:string;origin:Origin;result_ref?:string;pending?:boolean};
 export type NotificationDelivery={id:number;work_ref:string;result_ref:string;target:string;route:string;origin:string;context_id:string;binding_context:string;message:string;state:string;attempts:number;due:number;created:number;error:string|null;reported:number};
@@ -32,8 +33,8 @@ export class MainNotifications{
   db.prepare("UPDATE main_notification_outbox SET state='uncertain',error='delivery_interrupted_unknown',reported=0,updated=? WHERE state='sending'").run(Date.now());
  }
  private has(table:string){return !!this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table);}
- targets(){return [...new Map(this.routes().filter(route=>route.channel!=='internal:main'&&route.delivery!=='catalog'&&!route.origin.startsWith('bridge:')).map(route=>[route.origin,{target_ref:route.origin,channel:route.origin.split(':')[0]}])).values()];}
- private target(ref:string){const route=this.routes().find(route=>route.origin===ref&&route.channel!=='internal:main'&&route.delivery!=='catalog'&&!route.origin.startsWith('bridge:'));return route||fail('notification_target_unavailable');}
+ targets(){return [...new Map(this.routes().filter(route=>route.channel!=='internal:main'&&route.delivery!=='catalog'&&route.delivery!=='upstream'&&!route.origin.startsWith('bridge:')).map(route=>[route.origin,{target_ref:route.origin,channel:route.origin.split(':')[0]}])).values()];}
+ private target(ref:string){const route=this.routes().find(route=>route.origin===ref&&route.channel!=='internal:main'&&route.delivery!=='catalog'&&route.delivery!=='upstream'&&!route.origin.startsWith('bridge:'));return route||fail('notification_target_unavailable');}
  resolve(ref:string):Work{
   const task=/^task:(.+)@(\d+)$/.exec(ref);
   if(task){
@@ -45,25 +46,18 @@ export class MainNotifications{
    const canonical='task:'+row.id+'@'+row.revision;
    return {ref:canonical,origin:identity(parse(row.origin)),...(['completed','failed'].includes(String(row.status))?{result_ref:canonical+':'+row.status}:{})};
   }
-  if(ref.startsWith('ihub:')){
-   const row=this.has('ihub_matters')&&this.db.prepare('SELECT envelope,status,summary,error FROM ihub_matters WHERE id=?').get(ref.slice(5));
-   if(!row)return fail('notification_work_missing');
-   if(['cancelled','cancelling'].includes(String(row.status)))return fail('notification_work_cancelled');
-   return {ref,origin:identity(parse(row.envelope).origin),...(['completed','blocked','interrupted'].includes(String(row.status))?{result_ref:ref+':'+row.status+':'+digest([row.summary,row.error])}:{})};
-  }
   if(ref.startsWith('route:')){
    const id=ref.slice(6),row=this.has('routes')&&this.db.prepare('SELECT * FROM routes WHERE id=?').get(id),source=this.db.prepare('SELECT origin FROM route_origins WHERE route_id=?').get(id);
    if(!row||!source)return fail('notification_work_missing');
    const columns=new Set(this.db.prepare('PRAGMA table_info(routes)').all().map(column=>column.name));
-   if(columns.has('parent_route_id')&&Number(this.db.prepare('SELECT count(*) AS n FROM routes WHERE parent_route_id=?').get(id)!.n)>1)return fail('notification_work_ambiguous_choose_task_or_ihub');
-   if(this.has('ihub_matters')&&this.db.prepare('SELECT 1 FROM ihub_matters WHERE id=?').get(ref))return this.resolve('ihub:'+ref);
+   if(columns.has('parent_route_id')&&Number(this.db.prepare('SELECT count(*) AS n FROM routes WHERE parent_route_id=?').get(id)!.n)>1)return fail('notification_work_ambiguous_choose_task');
    const operations=this.has('branch_admission_ops')?this.db.prepare('SELECT status,result FROM branch_admission_ops WHERE batch_receipt=? ORDER BY seq').all(ref):[];
-   if(operations.length>1)return fail('notification_work_ambiguous_choose_task_or_ihub');
+   if(operations.length>1)return fail('notification_work_ambiguous_choose_task');
    if(operations.some(operation=>operation.status==='pending'))return {ref,origin:identity(parse(source.origin)),pending:true};
    const jobs=operations.filter(operation=>operation.status==='admitted').flatMap(operation=>parse(operation.result));
    const accepted=this.db.prepare('SELECT response FROM receipts WHERE id=?').get(ref);
    const tasks=jobs.length?jobs:accepted?parse(accepted.response):[];
-   if(tasks.length>1)return fail('notification_work_ambiguous_choose_task_or_ihub');
+   if(tasks.length>1)return fail('notification_work_ambiguous_choose_task');
    if(tasks.length===1)return this.resolve('task:'+tasks[0].id+'@'+tasks[0].revision);
    if(row.status==='failed')return fail('notification_work_not_admitted');
    return {ref,origin:identity(parse(source.origin)),pending:true};
@@ -86,7 +80,6 @@ export class MainNotifications{
      try{for(const step of new MainDelegations(this.db).read(receipt.slice(14)).chain)if('task_id' in step)refs.add('task:'+step.task_id+'@'+step.revision);}catch{}
     }
    }
-   if(this.has('ihub_reports'))for(const report of this.db.prepare("SELECT matter_id FROM ihub_reports WHERE json_extract(receipt,'$.message_id')=?").all(source.message_id))refs.add('ihub:'+report.matter_id);
   }
   return refs;
  }
@@ -102,16 +95,12 @@ export class MainNotifications{
     if(op.status==='pending')return true;
     for(const assigned of parse(op.result)){const current=this.db.prepare('SELECT revision,status FROM tasks WHERE id=?').get(assigned.id);if(!current||current.revision!==assigned.revision||!['completed','failed','cancelled'].includes(String(current.status)))return true;}
    }
-   if(this.has('ihub_mailbox')){
-    const plan=this.db.prepare("SELECT decision FROM team_route_plans WHERE message_id=? AND status='accepted'").get(message.message_id),receipts=plan?parse(plan.decision).ihub_receipt:undefined;
-    for(const id of typeof receipts==='string'?[receipts]:receipts||[]){const matter=this.db.prepare('SELECT t.status FROM ihub_mailbox AS m JOIN ihub_matters AS t ON t.id=m.matter_id WHERE m.id=?').get(id);if(!matter||!['completed','blocked','interrupted','cancelled'].includes(String(matter.status)))return true;}
-   }
   }
   return false;
  }
  validate(context:ExecutionRecord,payload:any,actions:MainActions){
   if(actions.notification_updates?.length){
-   if(context.mode!=='user'||payload.schedule||payload.native_interaction_result?.handled)return fail('notification_update_requires_user_turn');
+   if(context.mode!=='user'||payload.schedule)return fail('notification_update_requires_user_turn');
    for(const update of actions.notification_updates){
     if(update.op==='remove'){
      const prior=this.db.prepare('SELECT origin FROM main_notification_bindings WHERE work_ref=? AND target=?').get(update.work_ref,update.target_ref);
@@ -120,7 +109,7 @@ export class MainNotifications{
    }
   }
   if(actions.result_for){
-   if(payload.schedule||payload.native_interaction_result?.handled||actions.team_messages.some(message=>message.work))return fail('notification_result_has_pending_work');
+   if(payload.schedule||actions.team_messages.some(message=>message.work))return fail('notification_result_has_pending_work');
    const work=this.owned(actions.result_for,context.origin);
    if(!work.result_ref)return fail('notification_result_not_final');
    if(this.unfinishedFollowup(work.ref))return fail('notification_result_has_pending_work');
@@ -177,9 +166,10 @@ export class MainNotifications{
  }
  valid(row:NotificationDelivery){
   try{
+   registerPublicReplyFilter(this.db);
    const work=this.owned(row.work_ref,parse(row.origin)),route=this.target(row.target);
    return work.result_ref===row.result_ref&&!this.unfinishedFollowup(work.ref)&&route.channel===row.route&&!!this.db.prepare("SELECT 1 FROM main_notification_bindings WHERE resolved_ref=? AND target=? AND active=1 AND error IS NULL").get(row.work_ref,row.target)&&
-    !!this.db.prepare("SELECT 1 FROM main_turns WHERE id=? AND approved>0 AND json_extract(payload,'$.notification_result.result_ref')=?").get(row.context_id,row.result_ref);
+    !!this.db.prepare("SELECT 1 FROM main_turns WHERE id=? AND approved>0 AND json_extract(payload,'$.notification_result.result_ref')=? AND NOT bernard_withheld_reply(kind,?,json_extract(payload,'$.publicReplyVersion'))").get(row.context_id,row.result_ref,row.message);
   }catch(error){if(!(error instanceof NoticeError))throw error;return false;}
  }
  pending(){return this.db.prepare("SELECT * FROM main_notification_outbox WHERE state='pending' ORDER BY id").all() as unknown as NotificationDelivery[];}

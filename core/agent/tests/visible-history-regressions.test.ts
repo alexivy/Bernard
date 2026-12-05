@@ -24,7 +24,7 @@ function fixture(){
  const root=realpathSync(mkdtempSync(join(tmpdir(),'hr-')));mkdirSync(join(root,'.bernard/agent'),{recursive:true});
  const filename=join(root,'.bernard/agent/tasks.sqlite'),db=new DatabaseSync(filename);
  db.exec('PRAGMA journal_mode=WAL;CREATE TABLE main_turns(id TEXT PRIMARY KEY,route TEXT,kind TEXT,payload TEXT,status TEXT,created INTEGER,approved INTEGER)');
- const scope={role:'front',channel:'webchat:bernard',project:'synthetic',execution:{id:'test',token:'synthetic-only',runtime_epoch:'epoch',authority_version:1},grant:{subject:'synthetic-owner',project:'synthetic',channels:['webchat:bernard'],version:'v1'}};
+ const scope={role:'front',project:'synthetic',execution:{id:'test',token:'synthetic-only',runtime_epoch:'epoch',authority_version:1}};
  let authorize=async()=>{},serial=0;
  const client=new VisibleHistoryClient({root,capture:()=>scope,authorize:()=>authorize()});
  const search={op:'search',from:new Date(Date.now()-3600000).toISOString(),until:new Date(Date.now()-1000).toISOString(),limit:1};
@@ -84,7 +84,7 @@ test('P1 close during blocked matching and failed startup both reap actual execu
   f.put('a'.repeat(40000)+'!');const pending=f.client.request({...f.search,pattern:'^(a|aa)+$'});
   await wait(()=>[...(f.client as any).searches].some((e:any)=>e.workerStage==='item'));
   const entry:any=[...(f.client as any).searches][0];await f.client.close();await pending;assert.equal(alive(entry.workerPid),false);
-  const c=new VisibleHistoryClient({root:join(f.root,'missing'),capture:()=>({role:'front',channel:'webchat:bernard',project:'synthetic',execution:{id:'test',token:'synthetic'},grant:{subject:'synthetic',project:'synthetic',channels:['webchat:bernard'],version:'v1'}}),authorize:async()=>{}});
+  const c=new VisibleHistoryClient({root:join(f.root,'missing'),capture:()=>({role:'front',project:'synthetic',execution:{id:'test',token:'synthetic'}}),authorize:async()=>{}});
   const failed=await c.request(f.search);assert(failed.error);assert.equal((c as any).searches.size,0);await c.close();
  }finally{await f.close();}
 });
@@ -109,11 +109,24 @@ test('P2 real helper enumerates large unauthorized/out-of-range rows without pro
  const f=fixture();try{
   f.put('MATCH');const raw=Buffer.byteLength(JSON.stringify({type:'prompt',message:'MATCH'}));
   const large='x'.repeat(16*1024*1024);
-  for(let i=0;i<4;i++)f.put(large,'feishu:unbound-other');
+  for(let i=0;i<4;i++)f.put(large,'internal:unbound-other');
   f.put(large,'webchat:bernard',Date.now()-2*86400000);f.put(large);
   const result=await f.client.request({...f.search,pattern:'MATCH',limit:10});assert(!result.error,JSON.stringify(result));
   assert.equal(result.items.length,1);assert.equal(result.scan.page_rows,7);assert.equal(result.scan.page_payload_probes,2);assert.equal(result.scan.page_payload_reads,1);
   assert.equal(result.scan.page_raw_bytes,raw);assert.equal(result.scan.total.raw_bytes,raw);assert.equal(result.coverage.unprocessed.payload_too_large,1);assert.equal(result.incomplete,true);
+ }finally{await f.close();}
+});
+
+test('Webchat attachment turns expose approved text but never attachment bytes to visible history',async()=>{
+ const f=fixture();try{
+  f.put('ordinary synthetic line');
+  f.db.prepare('INSERT INTO main_turns VALUES(?,?,?,?,?,?,?)').run('attachment','webchat:bernard','web_attachment',
+   JSON.stringify({type:'attachment_prompt',message:'attachment synthetic line',webBatch:'must-not-leak',webParts:[{name:'secret.png'}],decision:{send:true,message:'attachment synthetic reply'}}),
+   'delivered',Date.now()-10000,2);
+  const result=await f.client.request({...f.search,limit:10});
+  assert(!result.error,JSON.stringify(result));assert.deepEqual(result.items.map((item:any)=>item.text),['attachment synthetic line','attachment synthetic reply','ordinary synthetic line']);
+  assert.equal(result.scan.page_rows,2);assert.equal(result.scan.page_payload_reads,2);
+  assert.doesNotMatch(JSON.stringify(result),/must-not-leak|secret\.png/);
  }finally{await f.close();}
 });
 
@@ -153,7 +166,7 @@ test('P4 abort closes an actual pending broker socket; pre-abort opens no connec
  const server=createServer(s=>{connected++;peers.add(s);s.on('data',()=>{});s.on('close',()=>{closed++;peers.delete(s);});});
  await new Promise<void>(r=>server.listen(path,r));try{
   const controller=new AbortController();const pending=jsonRequest(path,{op:'main_tool_check'},10000,2000000,controller.signal);await wait(()=>connected===1);controller.abort();
-  await assert.rejects(pending,(e:any)=>e.code==='query_cancelled');await wait(()=>closed===1);
-  await assert.rejects(jsonRequest(path,{},10000,2000000,controller.signal),(e:any)=>e.code==='query_cancelled');await delay(20);assert.equal(connected,1);
+  await assert.rejects(pending,(e:any)=>e.code==='TASK_REQUEST_ABORTED'&&e.context.effect==='unknown');await wait(()=>closed===1);
+  await assert.rejects(jsonRequest(path,{},10000,2000000,controller.signal),(e:any)=>e.code==='TASK_REQUEST_ABORTED'&&e.context.effect==='none');await delay(20);assert.equal(connected,1);
  }finally{for(const s of peers)s.destroy();await new Promise<void>(r=>server.close(()=>r()));rmSync(root,{recursive:true,force:true});}
 });

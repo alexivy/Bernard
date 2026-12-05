@@ -4,6 +4,7 @@ import {readFileSync} from 'node:fs';
 import vm from 'node:vm';
 
 const publicRoot=new URL('../public/',import.meta.url);
+const endpoint={version:1,generation:'0'.repeat(24),advertisedOrigin:'http://127.0.0.1:9830',apiBase:'/api/observer/'+('0'.repeat(24))+'/',instanceName:'Hybrid Super Agent'};
 const task={id:'task:synthetic/branch',title:'Synthetic branch',executor:'pi-subagents-sdk',revision:2,status:'running',updated:1};
 const event=id=>({id,ref:'ref:'+id,kind:'assistant',title:id,preview:id});
 const settle=async predicate=>{for(let i=0;i<100;i++){if(predicate())return;await new Promise(resolve=>setImmediate(resolve));}assert.fail('branch UI did not settle');};
@@ -32,9 +33,9 @@ function fixture(handler){
   elements.get('branch-content').append(elements.get('task-view'));
   const document={hidden:false,getElementById:id=>elements.get(id),createElement:tag=>new Element(tag),createTextNode:text=>String(text),addEventListener(){}};
   const timeline=readFileSync(new URL('timeline.js',publicRoot),'utf8').replace('export function createTimeline','function createTimeline');
-  const app=readFileSync(new URL('app.js',publicRoot),'utf8').replace(/^import .*;\s*$/gm,'').replace(/readToken\(\);\s*if \(state\.token\)[\s\S]*$/,'');
+  const app=readFileSync(new URL('app.js',publicRoot),'utf8').replace(/^import .*;\s*$/gm,'').replace(/\nconnect\(\);\s*$/,'');
   let flowOptions;
-  const context={document,URLSearchParams,AbortController,TextDecoder,Intl,Date,Map,Set,JSON,Number,console,createMemoryView:()=>({deactivate(){},reset(){}}),createFlowsView:options=>{flowOptions=options;return {deactivate(){},reset(){},activate(){}};},sessionStorage:{removeItem(){}},setInterval:callback=>intervals.push(callback),setTimeout,clearTimeout,fetch:async(url,options)=>{calls.push(url);const result=await handler(url,options);return new Response(JSON.stringify(result?.data??result),{status:typeof result?.status==='number'?result.status:200});}};
+  const context={document,URL,URLSearchParams,AbortController,TextDecoder,Intl,Date,Map,Set,JSON,Number,console,createMemoryView:()=>({deactivate(){},reset(){}}),createFlowsView:options=>{flowOptions=options;return {deactivate(){},reset(){},activate(){}};},location:{hash:'',origin:endpoint.advertisedOrigin},__BERNARD_OBSERVER_ENDPOINT__:endpoint,setInterval:callback=>intervals.push(callback),setTimeout,clearTimeout,fetch:async(url,options)=>{const path=url.replace(endpoint.apiBase,'/api/');calls.push(path);const result=await handler(path,options);return new Response(JSON.stringify(result?.data??result),{status:typeof result?.status==='number'?result.status:200});}};
   vm.runInNewContext(timeline+'\n'+app+'\nglobalThis.branchApp={state,selectTask,loadTasks,loadEvents,inspectTask,resetTaskInspector,clearBranchView,activateView};',context);
   return {elements,calls,intervals,app:context.branchApp,flowOptions};
 }

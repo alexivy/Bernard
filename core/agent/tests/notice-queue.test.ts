@@ -14,7 +14,7 @@ test('five temporary failures retain retry eligibility and one control fault; fa
  const f=fixture();try{
   const id=f.messages.accept({producer_key:'source',sender_kind:'branch',source_task_id:'00000000-0000-4000-8000-123456789abc',source_revision:1,origin,kind:'progress',background:'existing work',message:'facts'});
   f.messages.acceptPlan(id,{deliveries:[{target_kind:'task',target_id:'target',background:'work',message:'facts'}],task_actions:[]},'router',{});
-  const d=f.store.db.prepare('SELECT * FROM team_deliveries').get()!,runtime=new TeamRuntime(f.store,{} as any,{} as any,{} as any);
+  const d=f.store.db.prepare('SELECT * FROM team_deliveries').get()!,runtime=new TeamRuntime(f.store,{} as any,{} as any);
   for(let i=1;i<=7;i++){
    const before=Date.now();(runtime as any).failure(d,Error('temporary failure'));
    const row=f.store.db.prepare('SELECT * FROM team_deliveries').get()!;
@@ -58,8 +58,7 @@ test('final_only questions and blocking failures with attachments reach main whi
   f.store.db.prepare("UPDATE tasks SET status='paused',pause_reason='waiting_reply',waiting_message_id=? WHERE id=?").run(q!,job.id);
   const received:string[]=[];
   const main={enqueueTeam(d:any,msg:any){received.push(String(msg.message_id));const event_id='main-'+d.delivery_id;f.store.db.prepare("INSERT OR IGNORE INTO main_turns VALUES(?,'pending')").run(event_id);return {event_id};},confirmTurn(){}};
-  const router={snapshot:()=>[],targets:()=>[{id:'main',kind:'main'}],infer:async(_i:any,submit:any)=>submit({target_id:'main',reason:'Report to the authorized main.'})};
-  const runtime=new TeamRuntime(f.store,router as any,{kick(){}} as any,executor,main as any);
+  const runtime=new TeamRuntime(f.store,{kick(){}} as any,executor,main as any);
   await (runtime as any).routePending();
   const delivery=(id:string)=>f.store.db.prepare('SELECT * FROM team_deliveries WHERE message_id=?').get(id)!;
   await (runtime as any).deliver(delivery(q!));await (runtime as any).deliver(delivery(failure!));

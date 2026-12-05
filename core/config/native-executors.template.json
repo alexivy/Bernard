@@ -2,5 +2,8 @@
   "codex-cli": {
     "proxy": {}
   },
-  "claude-code": {}
+  "claude-code": {},
+  "antigravity-cli": {
+    "proxy": {}
+  }
 }

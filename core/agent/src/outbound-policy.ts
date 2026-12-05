@@ -4,7 +4,6 @@ const platform='(?:feishu|lark|telegram|slack|discord|dingtalk|wecom|wechat|weix
 const mutation='(?:send|reply|post|publish|create|update|patch|delete|upload)';
 export function directMessageDelivery(name:string,input:unknown){
   const payload=JSON.stringify(input??{});
-  if(/(?:^|\b)(?:a2a|mcp__a2a)/i.test(name))return false;
   const provider=new RegExp('(?:^|[_:.\\s])'+platform+'(?:$|[_:.\\s])','i').test(name);
   if(provider&&new RegExp(mutation,'i').test(name)){
     if(/(?:get|list|search|read|fetch|query)[_-]/i.test(name)&&!/(?:send|reply|create|update|patch|delete|upload)/i.test(name))return false;

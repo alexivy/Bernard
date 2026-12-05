@@ -6,7 +6,7 @@ import type {ExecutionRecord} from './execution-context.ts';
 import type {Origin} from './broker-client.ts';
 import type {Job} from '../src/store.ts';
 import {transaction,digest} from './team-messages.ts';
-import {ARTIFACT_LIMITS,artifactHasFormat,artifactMetadataColumns,artifactBody,artifactReference,artifactMetadata,artifactHref,readingReference,readPublishedArtifact,listPublishedArtifacts,type ReadingContext} from './artifact-reader.mjs';
+import {ARTIFACT_LIMITS,artifactHasFormat,publicationHasDigest,publicationDigest,candidateMatches,artifactMetadataColumns,artifactBody,artifactReference,artifactMetadata,artifactHref,readingReference,readPublishedArtifact,listPublishedArtifacts,type ReadingContext} from './artifact-reader.mjs';
 import {artifactDownload,freezeHtml,reviewHtml,type HtmlInputFile} from './artifact-html.mjs';
 
 export type ArtifactCandidate={artifact_id?:string;expected_revision?:number;title:string;summary:string;format?:'markdown'|'html';content?:string;entry?:string;files?:HtmlInputFile[]};
@@ -39,27 +39,15 @@ export class Artifacts {
    create_time INTEGER NOT NULL DEFAULT 0,update_time INTEGER NOT NULL DEFAULT 0);
    CREATE TABLE IF NOT EXISTS artifact_publications(
    id INTEGER PRIMARY KEY AUTOINCREMENT,artifact_id TEXT NOT NULL,revision INTEGER NOT NULL DEFAULT 1,context_id TEXT NOT NULL,
-   create_time INTEGER NOT NULL DEFAULT 0,update_time INTEGER NOT NULL DEFAULT 0,UNIQUE(artifact_id,revision));`);
+   create_time INTEGER NOT NULL DEFAULT 0,update_time INTEGER NOT NULL DEFAULT 0,UNIQUE(artifact_id,revision));
+   CREATE INDEX IF NOT EXISTS artifact_calls_revision ON artifact_calls(artifact_id,revision);
+   CREATE TABLE IF NOT EXISTS artifact_withdrawals(
+   artifact_id TEXT NOT NULL,revision INTEGER NOT NULL,context_id TEXT NOT NULL,create_time INTEGER NOT NULL,
+   PRIMARY KEY(artifact_id,revision));`);
   if(!artifactHasFormat(db))db.exec("ALTER TABLE artifact_versions ADD COLUMN format TEXT NOT NULL DEFAULT 'markdown'");
+  if(!publicationHasDigest(db))db.exec('ALTER TABLE artifact_publications ADD COLUMN content_digest TEXT');
  }
  private has(table:string){return !!this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table);}
- /** Follow actual parent mail receipts, not model-supplied work labels or a shared node ID. */
- private rootMatter(id:string,origin?:Origin):Work{
-  const seen=new Set<string>();
-  while(!seen.has(id)&&seen.size<64){
-   seen.add(id);
-   const row=this.has('ihub_matters')&&this.db.prepare('SELECT envelope,status FROM ihub_matters WHERE id=?').get(id);
-   if(!row||['cancelled','cancelling'].includes(String(row.status)))return fail('artifact_work_missing_or_stale');
-   const envelope=parse(row.envelope);
-   if(origin&&!sameOrigin(origin,envelope.origin))return fail('artifact_work_denied');
-   origin??=envelope.origin;
-   if(envelope.parent?.kind!=='ihub')return {id:'ihub:'+id,title:String(envelope.work?.title||envelope.background||id).slice(0,ARTIFACT_LIMITS.title),origin:envelope.origin,producerTaskId:'',taskRevision:0};
-   const parent=this.has('ihub_mailbox')&&this.db.prepare('SELECT matter_id FROM ihub_mailbox WHERE id=?').get(envelope.parent.mail_id);
-   if(!parent)return fail('artifact_work_missing_or_stale');
-   id=String(parent.matter_id);
-  }
-  return fail('artifact_work_invalid_parent_chain');
- }
  private work(ref:string):Work {
   if(typeof ref!=='string'||ref.length>1024)return fail('artifact_invalid_work');
   const task=/^task:(.+?)(?:@(\d+))?$/.exec(ref);
@@ -67,12 +55,8 @@ export class Artifacts {
    const row=this.has('tasks')&&this.has('task_origins')&&this.db.prepare('SELECT t.id,t.title,t.revision,t.status,o.origin FROM tasks AS t JOIN task_origins AS o ON o.task_id=t.id WHERE t.id=?').get(task[1]);
    if(!row||row.status==='cancelled'||task[2]&&Number(task[2])!==row.revision)return fail('artifact_work_missing_or_stale');
    const origin=parse(row.origin);
-   const parent=this.has('ihub_operations')&&this.has('branch_admission_ops')&&this.db.prepare(`SELECT h.matter_id FROM ihub_operations AS h JOIN branch_admission_ops AS o ON o.batch_receipt=h.receipt
-    WHERE o.task_id=? AND o.status='admitted' AND json_extract(o.result,'$[0].revision')=? ORDER BY o.rowid DESC LIMIT 1`).get(row.id,row.revision);
-   const work=parent?this.rootMatter(String(parent.matter_id),origin):{id:'task:'+row.id,title:String(row.title),origin};
-   return {...work,producerTaskId:String(row.id),taskRevision:Number(row.revision)};
+   return {id:'task:'+row.id,title:String(row.title),origin,producerTaskId:String(row.id),taskRevision:Number(row.revision)};
   }
-  if(ref.startsWith('ihub:'))return this.rootMatter(ref.slice(5));
   if(ref.startsWith('turn:')){
    const row=this.has('execution_contexts')&&this.db.prepare("SELECT origin FROM execution_contexts WHERE id=? AND mode IN ('user','review')").get(ref.slice(5));
    if(row)return {id:ref,title:'主会话产物',origin:parse(row.origin),producerTaskId:'',taskRevision:0};
@@ -89,11 +73,6 @@ export class Artifacts {
   if(context.mode==='user'||work.id==='turn:'+context.id)return;
   if(context.mode!=='review')return fail('artifact_work_denied');
   if(work.producerTaskId&&this.db.prepare('SELECT 1 FROM execution_tasks WHERE context_id=? AND task_id=? AND revision=?').get(context.id,work.producerTaskId,work.taskRevision))return;
-  // An iHub report arrives without a source_task_id. Its durable report/delivery
-  // binds this review to that root matter and its proven descendants, not siblings
-  // from another matter or a task merely sharing an iHub node/session.
-  if(work.id.startsWith('ihub:')&&this.has('ihub_reports')&&this.db.prepare(`SELECT 1 FROM ihub_reports AS r JOIN team_deliveries AS d ON d.message_id=json_extract(r.receipt,'$.message_id')
-   WHERE r.matter_id=? AND d.receiver_key=? AND d.target_kind='main'`).get(work.id.slice(5),context.id))return;
   return fail('artifact_work_not_bound_to_review');
  }
  private candidate(input:unknown):ArtifactCandidate{
@@ -163,14 +142,29 @@ export class Artifacts {
   return {artifacts:rows.slice(0,limit).map(receiptMetadata),nextCursor:rows.length>limit?Buffer.from(JSON.stringify({scope,last:Number(rows[limit-1].seq)})).toString('base64url'):null};
  }
  validatePublications(context:ExecutionRecord,items:readonly ArtifactPublication[]){
-  for(const item of items){
-   const row=this.row(item.artifact_id,item.revision),work=this.workForRow(row);this.allowed(context,work);
+  return items.map(item=>{
+   const row=this.row(item.artifact_id,item.revision,true),work=this.workForRow(row);this.allowed(context,work);
    if(work.taskRevision!==row.task_revision)return fail('artifact_work_missing_or_stale');
-  }
+   if(this.db.prepare('SELECT 1 FROM artifact_withdrawals WHERE artifact_id=? AND revision=?').get(item.artifact_id,item.revision))return fail('artifact_withdrawn');
+   const hash=publicationDigest(row);
+   if(!hash||!candidateMatches(this.db,row))return fail('artifact_content_changed');
+   return {...item,hash};
+  });
  }
  publish(context:ExecutionRecord,items:readonly ArtifactPublication[]){
-  this.validatePublications(context,items);
-  for(const item of items){const now=Date.now();this.db.prepare('INSERT OR IGNORE INTO artifact_publications(artifact_id,revision,context_id,create_time,update_time) VALUES(?,?,?,?,?)').run(item.artifact_id,item.revision,context.id,now,now);}
+  for(const item of this.validatePublications(context,items)){const now=Date.now();this.db.prepare('INSERT OR IGNORE INTO artifact_publications(artifact_id,revision,context_id,create_time,update_time,content_digest) VALUES(?,?,?,?,?,?)').run(item.artifact_id,item.revision,context.id,now,now,item.hash);}
+ }
+ validateWithdrawal(context:ExecutionRecord,item:ArtifactPublication,message:unknown){
+  const row=this.row(item.artifact_id,item.revision);
+  if(context.mode!=='user'||!sameProject(context.origin,parse(row.origin))||message!==`/撤回方案 ${item.artifact_id} ${item.revision}`)return fail('artifact_work_denied');
+  if(!row.published)return fail('artifact_not_found');
+ }
+ withdraw(context:ExecutionRecord,item:ArtifactPublication,message:unknown){
+  this.validateWithdrawal(context,item,message);
+  transaction(this.db,()=>{
+   this.db.prepare('INSERT INTO artifact_withdrawals(artifact_id,revision,context_id,create_time) VALUES(?,?,?,?)').run(item.artifact_id,item.revision,context.id,Date.now());
+   this.db.prepare('DELETE FROM artifact_publications WHERE artifact_id=? AND revision=?').run(item.artifact_id,item.revision);
+  });
  }
  freezeReading(value:unknown,project='bernard'):ReadingContext|undefined{
   const ref=readingReference(value);if(!ref)return;

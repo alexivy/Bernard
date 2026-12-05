@@ -8,7 +8,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {DatabaseSync} from 'node:sqlite';
-import {fakeResponses,routeReply} from './fake-responses.ts';
+import {fakeResponses,mainReply} from './fake-responses.ts';
 
 const repo=fileURLToPath(new URL('../../../',import.meta.url));
 const channel='feishu:synthetic-chat';
@@ -18,7 +18,7 @@ const branchResult='SYNTHETIC_SCHEDULE_BRANCH_RESULT';
 const reviewed='SYNTHETIC_SCHEDULE_REVIEWED_RESULT';
 const premature='SYNTHETIC_SCHEDULE_PREMATURE_ACK';
 const silentWork='SYNTHETIC_SCHEDULE_SILENT_NO_HANDOFF';
-const historyWork='SYNTHETIC_SCHEDULE_HISTORY_QUERY',historyReply='SYNTHETIC_SCHEDULE_HISTORY_CHECKED';
+const historyWork='SYNTHETIC_SCHEDULE_HISTORY_QUERY',historyReply='SYNTHETIC_BLOCKED: history checked; missing required input to hand off';
 
 test('scheduled requests are authenticated, deduplicated and routed by main before any branch runs', {timeout:90000},async()=>{
  const root=mkdtempSync(join(process.platform==='darwin'?'/private/tmp':tmpdir(),'b-scheduled-')),delivered=[];
@@ -34,23 +34,18 @@ test('scheduled requests are authenticated, deduplicated and routed by main befo
     const output=payload.input.findLast(item=>item.type==='function_call_output'&&item.call_id===call.call_id);
     const raw=JSON.stringify(output?.output);assert(raw.includes(reviewed),raw);assert(raw.includes('turn_created'),raw);
     for(const hidden of [mainWork,branchWork,branchResult,premature,silentWork,historyWork])assert(!raw.includes(hidden),'internal schedule/team material must not be user speech: '+hidden);
-    for(const source of [channel,'webchat:bernard','bridge:web-admin:bernard'])assert(raw.includes(source),'default full bound history set: '+source);
-    historyChecked=true;return {text:historyReply};
+    assert(raw.includes(channel),'default all-instance search returns the recorded external route');
+    assert(raw.includes('all_instance_sources'),'coverage reports the unfiltered instance scope');
+    historyChecked=true;return mainReply(payload,historyReply);
    }
-   if(last.includes(branchResult))return {text:reviewed};
-   if(last.includes(silentWork))return {text:'NO_REPLY'};
+   if(last.includes(branchResult))return mainReply(payload,reviewed);
+   if(last.includes(silentWork))return mainReply(payload,null);
    assert(last.includes(mainWork),'main sees the authenticated scheduled prompt');
    assert(last.includes('[BERNARD_SCHEDULED]'));
    const submitted=payload.input.slice(payload.input.indexOf(user)+1).some(item=>item.type==='function_call'&&item.name==='tada_tasks');
-   if(submitted)return {text:premature};
+   if(submitted)return mainReply(payload,premature);
    await mainGate;
    return {tool:{name:'tada_tasks',args:{op:'submit',title:'Synthetic scheduled branch',message:branchWork,executor:'pi-subagents-sdk'}}};
-  }
-  if(payload.model==='gpt-router'){
-   if(last.includes(branchResult))return routeReply(payload,{target_id:'main'});
-   const input=JSON.parse(typeof user.content==='string'?user.content:user.content.map(item=>item.text||'').join(''));
-   assert.equal(input.work.instruction,branchWork);assert.equal(input.source.scheduled,true);assert(!last.includes(mainWork),'Router does not receive scheduled raw history for processing');
-   return routeReply(payload,{target_id:'branch'});
   }
   assert.equal(payload.model,'gpt-branch');
   assert(JSON.stringify(payload.input).includes(branchWork));
@@ -76,11 +71,10 @@ test('scheduled requests are authenticated, deduplicated and routed by main befo
   }
  };
  try{
-  // [CC] Only synthetic host bindings; ordinary configured routes do not grant history access.
+  // [CC] Broker main history is active from the instance ledger without a separate configuration file.
   mkdirSync(join(root,'config'));
-  writeFileSync(join(root,'config/main-history.json'),JSON.stringify({version:1,same_source:false,bindings:[{subject:'synthetic-owner',channels:[channel,'webchat:bernard','bridge:web-admin:bernard']}]}));
   writeFileSync(join(root,'config/pi-branch.json'),JSON.stringify({base_url:model.baseUrl,api_key:'synthetic-key',model:'gpt-branch',thinking:'off'}),{mode:0o600});
-  const values={BERNARD_BASE_URL:model.baseUrl,BERNARD_MODEL:'gpt-main',BERNARD_ROUTER_MODEL:'gpt-router',
+  const values={BERNARD_BASE_URL:model.baseUrl,BERNARD_MODEL:'gpt-main',
    BERNARD_API_KEY:'synthetic-key',BERNARD_THINKING:'off',BERNARD_WEB_TOKEN:'synthetic-web',BERNARD_LLM_PROXY:'',
    BERNARD_FEISHU_ENABLED:'true',BERNARD_FEISHU_APP_ID:'synthetic-app',BERNARD_FEISHU_APP_SECRET:'synthetic-secret',
    BERNARD_FEISHU_OWNER_OPEN_ID:'synthetic-owner',BERNARD_FEISHU_CHAT_ID:'synthetic-chat'};
@@ -123,6 +117,8 @@ test('scheduled requests are authenticated, deduplicated and routed by main befo
   assert.equal(origin.confirmation,undefined);assert.equal(origin.original_request,mainWork);
   assert.deepEqual(db.prepare('SELECT executor FROM task_executors').all().map(item=>item.executor),['pi-subagents-sdk']);
   assert.deepEqual(delivered.map(item=>[item.session_key,item.message]),[[channel,reviewed]]);
+  const handoff=db.prepare('SELECT approved,payload,result FROM main_turns WHERE id=?').get(id);
+  assert(handoff.approved>0);assert.equal(handoff.result,null);assert.equal(JSON.parse(handoff.payload).decision.send,false);
   assert.equal((await rpc(request)).data.id,accepted.data.id);
   const silent=await rpc({...request,request_key:'synthetic-scheduled-silent-trigger',task:silentWork});
   assert.equal(silent.ok,true,JSON.stringify(silent));
@@ -135,6 +131,9 @@ test('scheduled requests are authenticated, deduplicated and routed by main befo
   await until(()=>historyChecked&&delivered.some(item=>item.message===historyReply),'merged scheduled execution can query visible history');
   const historyTurn=db.prepare('SELECT kind,approved,payload FROM main_turns WHERE id=?').get(history.data.id.slice(2));
   assert.equal(historyTurn.kind,'scheduled');assert(historyTurn.approved>0);assert.equal(JSON.parse(historyTurn.payload).decision.message,historyReply);
+  const blocked=await status(request.token,history.data.id);assert.equal(blocked.ok,true);
+  assert.equal(blocked.data.jobs[0].state,'waiting');assert.equal(blocked.data.jobs[0].stage,'main');
+  assert.equal(delivered.filter(item=>item.message===historyReply).length,1);
  }finally{
   releaseMain();db?.close();
   if(broker&&broker.exitCode===null&&broker.signalCode===null){

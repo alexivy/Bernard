@@ -4,7 +4,7 @@ import {request} from 'node:http';
 import {createServer as createSocketServer} from 'node:net';
 import {createInterface} from 'node:readline';
 import {DatabaseSync} from 'node:sqlite';
-import {mkdtempSync,mkdirSync,writeFileSync,symlinkSync,renameSync,rmSync,realpathSync} from 'node:fs';
+import {mkdtempSync,mkdirSync,readFileSync,writeFileSync,symlinkSync,renameSync,rmSync,realpathSync} from 'node:fs';
 import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {createWebchatServer} from '../lib/server.mjs';
@@ -56,9 +56,26 @@ test('authentication requires the exact local origin and exchanges access codes 
   const setCookie=login.headers['set-cookie'][0];assert.match(setCookie,/; HttpOnly;/);assert.match(setCookie,/; SameSite=Strict;/);assert.match(setCookie,/; Path=\//);
   assert(!setCookie.includes(TOKEN));assert.equal(JSON.parse(login.text).instanceId,'synthetic-instance-a');
   const session=await f.http('/api/session',{headers:{cookie:login.cookie}});assert.equal(session.status,200);
+  assert.equal(JSON.parse(session.text).instanceName,'Hybrid Super Agent');assert.equal(JSON.parse(login.text).instanceName,undefined);
   const health=await f.http('/api/health',{headers:{cookie:login.cookie}});assert.equal(health.status,200);assert(!health.text.includes(TOKEN));
   const logout=await f.http('/api/logout',{method:'POST',headers:{cookie:login.cookie}});assert.equal(logout.status,200);assert.match(logout.headers['set-cookie'][0],/Max-Age=0/);
   assert.equal((await f.http('/api/session',{headers:{cookie:login.cookie}})).status,401);
+});
+
+test('configured display names are JSON-escaped and projected only to the authenticated session response',async t=>{
+  for(const instanceName of ['hermia','上海 </script> "quoted" 🚀']){
+    const f=await fixture(t,{instanceName}),login=await f.login();
+    assert.ok(!login.text.includes(instanceName));
+    for(const [path,cookie] of [['/',login.cookie],['/api/health',login.cookie],['/api/messages',login.cookie],['/api/session','']])
+      assert.ok(!(await f.http(path,{headers:{cookie}})).text.includes(instanceName));
+    assert.equal(JSON.parse((await f.http('/api/session',{headers:{cookie:login.cookie}})).text).instanceName,instanceName);
+  }
+});
+
+test('invalid instance display names fail before a Webchat listener is created',()=>{
+  const catalog={},sender={};
+  for(const instanceName of ['', 'x'.repeat(81), 'line\nfeed', '\nwrapped\n', '\twrapped\t', 'bidi\u202ename'])
+    assert.throws(()=>createWebchatServer({catalog,sender,token:TOKEN,instanceId:'synthetic',instanceName}));
 });
 
 test('sessions cannot be copied between independent instances even when a cookie name is rewritten',async t=>{
@@ -78,6 +95,12 @@ test('static paths stay inside the built assets and never reveal access codes or
   assert.equal(index.headers['cache-control'],'no-store');assert.equal(index.headers['referrer-policy'],'no-referrer');
   assert.match(index.headers['content-security-policy'],/script-src 'self'/);assert.match(index.headers['content-security-policy'],/frame-ancestors 'none'/);
   assert.equal((await f.http('/assets/client.js')).status,200);
+  const mark=readFileSync(new URL('../frontend/public/assets/bernard-mark.svg',import.meta.url),'utf8');
+  writeFileSync(join(f.assets,'assets/bernard-mark.svg'),mark);
+  writeFileSync(join(f.assets,'assets/other.svg'),mark);
+  const icon=await f.http('/assets/bernard-mark.svg');
+  assert.equal(icon.status,200);assert.equal(icon.headers['content-type'],'image/svg+xml');assert.equal(icon.text,mark);
+  assert.equal((await f.http('/assets/other.svg')).status,404);
   for(const pathname of ['/../private.txt','/%2e%2e/private.txt','/assets/%2e%2e/%2e%2e/private.txt','/assets/..%2f..%2fprivate.txt','/package.json','/.bernard/config/webchat.json','/assets/leak.js']){
     const response=await f.http(pathname);assert(response.status>=400,pathname);assert(!response.text.includes(secret));assert(!response.text.includes(TOKEN));
   }
@@ -101,6 +124,29 @@ test('invalid message bodies, query fields and unsupported control endpoints can
   assert.equal(accepted.status,200);assert.equal(JSON.parse(accepted.text).message.text,'visible user text');
   const duplicate=await f.http('/api/messages',{method:'POST',headers,value:{id,text:'changed duplicate text'}});
   assert.equal(duplicate.status,409);assert.equal(JSON.parse(duplicate.text).code,'WEBCHAT_REQUEST_CONFLICT');assert.equal(f.calls.length,1);
+});
+
+test('document HTTP exposes only stable commands and fails closed on draft candidates',async t=>{
+ const documentCalls=[],submissions=[],documents={documents:[{kind:'document',documentId:randomUUID(),revision:1,title:'Alpha',bodyFormat:'markdown',editable:true,origin:'upload'}],nextCursor:null};
+ const messageRequests=[];const sender={status:()=>({status:'connected',connected:true}),validateSource(){},async messageRequest(action,requestId){messageRequests.push({action,requestId});return {requestId,dispatchPhase:action==='query'?'frozen':'in_flight',receiptStatus:'unknown'};},async documents(input){documentCalls.push(input);if(input.op==='catalog')return documents;if(input.op==='message-range')return {documentId:randomUUID(),revision:1,title:input.title};if(input.op==='asset-delete')return {documentId:input.documentId,assetId:input.assetId,deleted:true,cleanupStatus:'pending',cleanupError:'EACCES'};return {documentId:input.documentId,revision:2,title:'Saved'};},async submit(id,text,reference,input,subject,messageContext){submissions.push({id,text,reference,input,subject,messageContext});return {request_id:id};},async close(){}};
+ const catalog={assertSource(){},listMessages:()=>({messages:[],after:'cursor',before:null,hasMore:false}),listRecentStatuses:()=>[],getUserMessage:id=>({id,role:'user',text:'saved',requestId:id,status:'accepted',createdAt:'2026-01-01T00:00:00.000Z'}),listArtifacts:()=>({artifacts:[],nextCursor:null}),close(){}};
+ const f=await fixture(t,{sender,catalog}),{cookie}=await f.login(),headers={cookie};
+ const listed=await f.http('/api/document-catalog?limit=10&q=alp',{headers});assert.equal(listed.status,200);assert.equal(documentCalls[0].op,'catalog');assert.equal(documentCalls[0].q,'alp');
+ const rangeRequest=randomUUID(),range=await f.http('/api/documents/from-messages',{method:'POST',headers:{...headers,'idempotency-key':rangeRequest},value:{title:'Range',startMessageId:'m1',endMessageId:'m2',messageIds:['m1','m2'],copyImageAssetIds:[]}});assert.equal(range.status,201);assert.equal(documentCalls[1].op,'message-range');assert.equal(documentCalls[1].requestId,rangeRequest);
+ const beforeOverride=documentCalls.length,override=await f.http('/api/documents/from-messages',{method:'POST',headers:{...headers,'idempotency-key':randomUUID()},value:{op:'asset-delete',requestId:randomUUID(),documentId:randomUUID(),title:'Range',startMessageId:'m1',endMessageId:'m2',messageIds:['m1','m2'],copyImageAssetIds:[]}});assert.equal(override.status,400);assert.equal(documentCalls.length,beforeOverride);
+ const deleted=await f.http(`/api/documents/${documents.documents[0].documentId}/assets/${randomUUID()}`,{method:'DELETE',headers:{...headers,'if-match-document-revision':'1','idempotency-key':randomUUID()}});if(deleted.status!==200)throw Error(deleted.text);assert.deepEqual(JSON.parse(deleted.text).cleanupStatus,'pending');assert.equal(JSON.parse(deleted.text).cleanupError,'EACCES');
+ const requestId=randomUUID(),readingSelection={selectionToken:randomUUID(),editorSessionId:null};
+ const accepted=await f.http('/api/messages',{method:'POST',headers:{...headers,'idempotency-key':requestId},value:{requestId,text:'saved selection',messageAttachments:[],readingSelection,draftSnapshotCandidate:null}});assert.equal(accepted.status,200);assert.deepEqual(submissions[0].messageContext,{messageAttachments:[],readingSelection,draftSnapshotCandidate:null});
+ const badId=randomUUID(),canonical=await f.http('/api/messages',{method:'POST',headers:{...headers,'idempotency-key':badId},value:{requestId:badId,text:'forged',messageAttachments:[],readingSelection:{...readingSelection,revision:1},draftSnapshotCandidate:null}});assert.equal(canonical.status,400);assert.equal(JSON.parse(canonical.text).code,'READING_CONTEXT_EXACT_REVISION_REQUIRED');
+ const queried=await f.http('/api/message-requests/'+requestId,{headers});assert.equal(queried.status,200);assert.equal(JSON.parse(queried.text).dispatchPhase,'frozen');const retried=await f.http('/api/message-requests/'+requestId+'/retry',{method:'POST',headers:{...headers,'idempotency-key':requestId}});assert.equal(retried.status,200);assert.equal(JSON.parse(retried.text).dispatchPhase,'in_flight');assert.deepEqual(messageRequests,[{action:'query',requestId},{action:'retry',requestId}]);
+ const retryPayload=await f.http('/api/message-requests/'+requestId+'/retry',{method:'POST',headers:{...headers,'idempotency-key':requestId},value:{text:'changed'}});assert.equal(retryPayload.status,400);assert.equal(messageRequests.length,2);
+});
+
+test('document asset endpoint streams broker-authorized large files and removes the transfer',async t=>{
+ const documentId=randomUUID(),assetId=randomUUID(),transferKey=randomUUID(),bytes=Buffer.alloc(2*1024*1024,0x61);let transferPath;
+ const sender={status:()=>({status:'connected',connected:true}),validateSource(){},async documents(input){assert.deepEqual(input,{op:'asset-read',assetId,documentId,revision:1});return{transferKey,transferPath,mimeType:'image/png',byteSize:bytes.length};},async close(){}};
+ const catalog={assertSource(){},listMessages:()=>({messages:[],after:'cursor',before:null,hasMore:false}),listRecentStatuses:()=>[],close(){}};
+ const f=await fixture(t,{sender,catalog});transferPath=join(f.directory,transferKey);writeFileSync(transferPath,bytes);const{cookie}=await f.login(),response=await f.http(`/api/document-assets/${assetId}?documentId=${documentId}&revision=1`,{headers:{cookie}});assert.equal(response.status,200);assert.equal(Number(response.headers['content-length']),bytes.length);assert.equal(response.text.length,bytes.length);assert.equal(response.headers['x-content-type-options'],'nosniff');const{existsSync}=await import('node:fs');await until(()=>!existsSync(transferPath));assert.equal(existsSync(transferPath),false);
 });
 
 test('receipt mismatch and internal failures remain retryable without exposing raw errors; close owns only injected resources',async t=>{

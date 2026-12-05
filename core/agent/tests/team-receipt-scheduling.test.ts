@@ -33,7 +33,7 @@ test('inflight and all other pending statuses obey due, including explicit chang
 test('runtime passes its evidence check to the executor; steer acceptance is never ACK and lost ACK is recovered before cancellation',async()=>{
  const f=fixture(),executor=new SubagentExecutor(f.store,{cwd:f.root,stateRoot:f.root} as any,{} as any,{} as any);let checks=0,steers=0;
  const inspect=executor.inspectDelivery.bind(executor);executor.inspectDelivery=(d,batch)=>{checks++;return inspect(d,batch);};
- const runtime=new TeamRuntime(f.store,{} as any,{kick(){},occupiedSlots:0,maxConcurrent:3} as any,executor);
+ const runtime=new TeamRuntime(f.store,{kick(){},occupiedSlots:0,maxConcurrent:3} as any,executor);
  try{
   f.store.claim(f.job.id,1);const d=f.add('single');
   (executor as any).live.set(f.job.id,{runId:'run',file:f.file,stopped:false,process:{request:async()=>{steers++;}}});
@@ -54,14 +54,14 @@ test('Pi receipts are independently verified outside the broker; changed ancestr
 test('a cold pending batch groups multiple messages for the same session into one scan',async()=>{
  const f=fixture(),counts={scans:0,bytes:0,records:0,maxRecordBytes:0};let accepts=0;
  const executor={inspectDelivery:(d:any,batch:NativeReceiptBatch)=>{(batch as any).stats=counts;return batch.inspect(d);},acceptDelivery:async()=>{accepts++;return 'waiting_capacity';}};
- const runtime=new TeamRuntime(f.store,{} as any,{kick(){},occupiedSlots:3,maxConcurrent:3} as any,receiver(executor) as any);
+ const runtime=new TeamRuntime(f.store,{kick(){},occupiedSlots:3,maxConcurrent:3} as any,receiver(executor) as any);
  try{f.add('one');f.add('two');(runtime as any).deliverPending();await wait(()=>accepts===2);assert.equal(counts.scans,1);assert.equal(counts.records,2);}
  finally{await runtime.close();f.store.close();}
 });
 test('unchanged durable blocks stop scanning; file, task, executor and explicit retry wake them',async()=>{
  const f=fixture();let checks=0,accepts=0,generation=0;
  const executor={deliveryState:()=>generation,inspectDelivery:(d:any,batch:NativeReceiptBatch)=>{checks++;return batch.inspect(d);},acceptDelivery:async()=>{accepts++;return 'manual_pause';}};
- const runtime=new TeamRuntime(f.store,{} as any,{kick(){},occupiedSlots:0,maxConcurrent:3} as any,receiver(executor) as any);
+ const runtime=new TeamRuntime(f.store,{kick(){},occupiedSlots:0,maxConcurrent:3} as any,receiver(executor) as any);
  try{
   const d=f.add('blocked');f.store.db.prepare("UPDATE team_deliveries SET status='blocked',blocked_reason='manual_pause',due=?").run(Date.now()+60000);
   (runtime as any).deliverPending();await wait(()=>accepts===1);await new Promise(r=>setTimeout(r,5));
@@ -75,7 +75,7 @@ test('unchanged durable blocks stop scanning; file, task, executor and explicit 
 test('unchanged corrupt evidence is not reread; repaired receipt can ACK without executing the task',async()=>{
  const f=fixture();let accepts=0,checks=0;
  const executor={inspectDelivery:(d:any,b:NativeReceiptBatch)=>{checks++;return b.inspect(d);},acceptDelivery:async()=>{accepts++;return 'waiting_executor';}};
- const runtime=new TeamRuntime(f.store,{} as any,{kick(){}} as any,receiver(executor) as any);
+ const runtime=new TeamRuntime(f.store,{kick(){}} as any,receiver(executor) as any);
  try{
   const d=f.add('repair');appendFileSync(f.file,'{"broken"');(runtime as any).deliverPending();await wait(()=>f.store.db.prepare('SELECT blocked_reason FROM team_deliveries').get()?.blocked_reason==='session_evidence_unavailable');await new Promise(r=>setTimeout(r,5));
   (runtime as any).deliverPending();assert.equal(checks,1);assert.equal(accepts,0);
@@ -88,7 +88,7 @@ test('unchanged corrupt evidence is not reread; repaired receipt can ACK without
 test('temporary waits wake on capacity changes and retain a timed fallback for unobserved readiness',async()=>{
  const f=fixture();let accepts=0;const controller={kick(){},occupiedSlots:3,maxConcurrent:3};
  const executor={acceptDelivery:async()=>{accepts++;return 'waiting_capacity';}};
- const runtime=new TeamRuntime(f.store,{} as any,controller as any,receiver(executor) as any);
+ const runtime=new TeamRuntime(f.store,controller as any,receiver(executor) as any);
  try{
   f.add('temporary');(runtime as any).deliverPending();await wait(()=>accepts===1);await new Promise(r=>setTimeout(r,5));
   (runtime as any).deliverPending();assert.equal(accepts,1);
@@ -101,7 +101,7 @@ test('temporary waits wake on capacity changes and retain a timed fallback for u
 test('a changed-during-read snapshot is retried even after native writing has stopped',async()=>{
  const f=fixture();let checks=0,accepts=0;const d=f.add('snapshot-race');f.manager.appendMessage({role:'user',content:deliveryText(d),timestamp:2});
  const executor={inspectDelivery:(row:any,b:NativeReceiptBatch)=>{if(++checks===1)throw Error('team_session_changed_during_scan');return b.inspect(row);},acceptDelivery:async()=>{accepts++;return 'waiting_executor';}};
- const runtime=new TeamRuntime(f.store,{} as any,{kick(){}} as any,receiver(executor) as any);
+ const runtime=new TeamRuntime(f.store,{kick(){}} as any,receiver(executor) as any);
  try{
   (runtime as any).deliverPending();await wait(()=>f.store.db.prepare('SELECT blocked_reason FROM team_deliveries').get()?.blocked_reason==='waiting_session_evidence');await new Promise(r=>setTimeout(r,5));
   f.store.db.prepare('UPDATE team_deliveries SET due=0').run();(runtime as any).deliverPending();await wait(()=>f.store.db.prepare('SELECT status FROM team_deliveries').get()?.status==='delivered');assert.equal(accepts,0);assert.equal(checks,2);

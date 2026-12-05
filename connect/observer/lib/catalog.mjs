@@ -1,5 +1,5 @@
 import { DatabaseSync } from 'node:sqlite';
-import { lstatSync, realpathSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { resolve, join, basename } from 'node:path';
 import { createHash } from 'node:crypto';
 import { createConnection } from 'node:net';
@@ -50,8 +50,23 @@ function brokerSocket(root, filename) {
   return stat;
 }
 
+function readProjectedBranchInstances(root) {
+  const filename = join(root, '.bernard/agent/branch-instances.json');
+  if (!existsSync(filename)) return [];
+  try {
+    const stat = lstatSync(filename);
+    if (stat.isSymbolicLink() || !stat.isFile() || stat.nlink !== 1 || stat.size > 1024 * 1024) return [];
+    const parsed = JSON.parse(readFileSync(filename, 'utf8'));
+    const list = Array.isArray(parsed?.instances) ? parsed.instances : [];
+    return list
+      .filter(item => item && typeof item.id === 'string' && item.enabled !== false && typeof item.responsibility === 'string')
+      .slice(0, 64)
+      .map(item => ({ id: item.id, executor_id: `bernard:${item.id}`, responsibility: item.responsibility.slice(0, 1024) }));
+  } catch { return []; }
+}
+
 async function brokerHealth(root) {
-  const unavailable = { routing: 'unavailable', manager: null };
+  const unavailable = { routing: 'unavailable', upstream_enabled: null, instances: null };
   const filename = join(root, '.bernard/agent/broker.sock');
   let initial, socket;
   try {
@@ -78,15 +93,22 @@ async function brokerHealth(root) {
     });
     socket.on('data', chunk => {
       buffer += chunk;
-      if (Buffer.byteLength(buffer) > 4096) return finish(unavailable);
+      if (Buffer.byteLength(buffer) > 65536) return finish(unavailable);
       const end = buffer.indexOf('\n');
       if (end === -1) return;
       try {
         const response = JSON.parse(buffer.slice(0, end));
         if (response?.ok !== true || response.data?.ready !== true) return finish(unavailable);
-        const { dynamic_routing, ihub_root_manager } = response.data;
-        if (dynamic_routing !== undefined && typeof dynamic_routing !== 'boolean') return finish(unavailable);
-        finish({ routing: dynamic_routing ? 'enabled' : 'disabled', manager: typeof ihub_root_manager === 'boolean' ? ihub_root_manager : null });
+        const raw = Array.isArray(response.data.branch_instances) ? response.data.branch_instances : [];
+        const instances = raw
+          .filter(item => item && typeof item.id === 'string' && typeof item.responsibility === 'string')
+          .slice(0, 64)
+          .map(item => ({ id: item.id, executor_id: typeof item.executor_id === 'string' ? item.executor_id : `bernard:${item.id}`, responsibility: item.responsibility.slice(0, 1024) }));
+        finish({
+          routing: instances.length ? 'enabled' : 'disabled',
+          upstream_enabled: typeof response.data.upstream_enabled === 'boolean' ? response.data.upstream_enabled : null,
+          instances,
+        });
       } catch { finish(unavailable); }
     });
     socket.once('error', () => finish(unavailable));
@@ -197,29 +219,15 @@ export function createCatalog(instanceRoot) {
       });
     },
     async getRouterTopology() {
-      const snapshot = read(() => {
-        const table = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ihub_topology_versions'").get();
-        if (!table) return { revision: null, nodes: [] };
-        const latest = db.prepare(`SELECT revision, length(CAST(nodes AS BLOB)) AS size
-          FROM ihub_topology_versions ORDER BY revision DESC LIMIT 1`).get();
-        if (!latest) return { revision: 0, nodes: [] };
-        if (!Number.isSafeInteger(latest.revision) || latest.revision < 1 || latest.size > 4 * 1024 * 1024)
-          throw failure('OBSERVER_INCOMPATIBLE_SOURCE', 'iHub 拓扑快照无效。');
-
-        // Extract public fields in SQLite so prompts never enter the projection.
-        const rows = db.prepare(`SELECT json_extract(node.value,'$.id') AS id,
-          json_extract(node.value,'$.parent_id') AS parent_id,
-          json_extract(node.value,'$.responsibility') AS responsibility
-          FROM ihub_topology_versions AS snapshot, json_each(snapshot.nodes) AS node
-          WHERE snapshot.revision=? AND node.type='object' ORDER BY node.key LIMIT 65`).all(latest.revision);
-        if (rows.length > 64 || rows.some(row => typeof row.id !== 'string' || row.id.length > 64 ||
-          row.parent_id !== null && (typeof row.parent_id !== 'string' || row.parent_id.length > 64) ||
-          typeof row.responsibility !== 'string' || row.responsibility.length > 1024))
-          throw failure('OBSERVER_INCOMPATIBLE_SOURCE', 'iHub 拓扑节点无效。');
-        return { revision: latest.revision, nodes: rows.map(({id, parent_id, responsibility}) =>
-          ({ id, ...(parent_id === null ? {} : { parent_id }), responsibility })) };
-      });
-      return { ...snapshot, ...await brokerHealth(root) };
+      const projected = read(() => readProjectedBranchInstances(root));
+      const health = await brokerHealth(root);
+      const nodes = health.instances ?? projected;
+      return {
+        revision: nodes.length ? 1 : null,
+        nodes,
+        routing: health.routing,
+        upstream_enabled: health.upstream_enabled,
+      };
     },
     close() { if (!closed) { closed = true; db.close(); } },
   };

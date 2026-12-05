@@ -7,7 +7,7 @@ import {TaskStore,type Action} from '../src/store.ts';
 import {installOriginTables} from '../runtime/task-origins.ts';
 import {installAdmissions} from '../runtime/admission-store.ts';
 import {BranchController} from '../runtime/admission.ts';
-import {Router} from '../src/router.ts';
+import {WorkDispatcher} from '../runtime/work-dispatch.ts';
 const origin=JSON.stringify({role:'front',project:'synthetic',channel:'feishu:owner'});
 function store(){const root=mkdtempSync(join(tmpdir(),'admission-v1-'));const s=new TaskStore(join(root,'tasks.sqlite'),root,root);installOriginTables(s);return s;}
 function source(s:TaskStore,key:string){s.db.prepare('INSERT OR IGNORE INTO route_origins VALUES(?,?)').run(key.replace(/^route:/,''),origin);}
@@ -50,13 +50,12 @@ test('completed history is not loaded by idle scheduling and receipts/routes are
   assert.equal(prepare('SELECT total_changes() n').get()!.n,before);assert(reads.every(r=>r.rows===0));assert(!writes.some(sql=>/receipts/.test(sql)));
   const plan=prepare("EXPLAIN QUERY PLAN SELECT o.* FROM branch_admission_ops AS o JOIN branch_admission_batches AS b ON b.receipt=o.batch_receipt WHERE o.status='pending' ORDER BY b.created,b.rowid,o.seq").all();
   assert(plan.some(r=>String(r.detail).includes('SEARCH o USING INDEX admission_ops_pending')));
-  s.db.exec('CREATE TABLE routes(id TEXT PRIMARY KEY,status TEXT,result TEXT,error TEXT)');
+  const dispatcher=new WorkDispatcher(c);
   s.db.prepare('INSERT INTO routes(id,status,result) VALUES(?,?,?)').run('waiting','waiting_capacity',JSON.stringify({tasks:[],pending_branches:1,failed_operations:0,admission_errors:[]}));
   let pending=1;c.admissionStatus=()=>({pending,failed:0,errors:[],tasks:[]});writes.length=0;
-  const router=Object.assign(Object.create(Router.prototype),{controller:c});
-  for(let i=0;i<50;i++)router.refreshAdmissions();
+  for(let i=0;i<50;i++)dispatcher.refreshAdmissions();
   assert(!writes.some(sql=>/UPDATE routes/.test(sql)));pending=0;
-  router.refreshAdmissions();router.refreshAdmissions();
+  dispatcher.refreshAdmissions();dispatcher.refreshAdmissions();
   assert.equal(writes.filter(sql=>/UPDATE routes/.test(sql)).length,1);
  }finally{await c.close();}
 });

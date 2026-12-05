@@ -4,7 +4,7 @@ import {mkdtempSync} from 'node:fs';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {TaskStore} from '../src/store.ts';
-import {Router} from '../src/router.ts';
+import {WorkDispatcher} from '../runtime/work-dispatch.ts';
 import {BranchController} from '../runtime/admission.ts';
 import {TeamMessages} from '../runtime/team-messages.ts';
 import {TeamRuntime} from '../runtime/team-runtime.ts';
@@ -18,7 +18,6 @@ function fixture(){
  const factory=async(job:any)=>({sessionFile:join(root,job.id+'.jsonl'),appliedRevision:0,run:async()=> 'done',abort:async()=>{},dispose(){}});
  const controller=new BranchController(store,factory,3);
  const source=(key:string)=>store.db.prepare('INSERT OR IGNORE INTO route_origins VALUES(?,?)').run(key,JSON.stringify(origin));
- // Inject a fault at the durable-queue boundary, without any legacy data.
  const enqueue=(batch:string,actions:any[])=>{
   source(batch);store.db.prepare('INSERT INTO branch_admission_batches(receipt,created) VALUES(?,?)').run('route:'+batch,Date.now());
   actions.forEach((a,i)=>store.db.prepare('INSERT INTO branch_admission_ops(id,batch_receipt,seq,action,task_id,created) VALUES(?,?,?,?,?,?)').run(`route:${batch}:admit:${i}`,'route:'+batch,i,typeof a==='string'?a:JSON.stringify(a),a.task_id||'',Date.now()));
@@ -31,9 +30,9 @@ test('both ingress paths reject start task_id before admitting any operation',as
   f.source('bad');assert.throws(()=>f.controller.dispatch([{...start,task_id:'new'}],'route:bad'),/不能指定task_id/);
   assert.equal(f.controller.pendingOperations,0);
   const ctx=new ExecutionContexts(f.store.db).create('user',origin,'user');
-  const id=f.team.accept({producer_key:'bad-team',sender_kind:'main',execution_context_id:ctx.id,origin,kind:'message',background:'new task',message:'synthetic request'});
-  const runtime=new TeamRuntime(f.store,{} as any,f.controller,{} as any);
-  assert.throws(()=>parseWorkOrder({title:start.title,instruction:start.instruction,operation:'start',task_id:'new'}),/work_order_invalid_fields/);
+  f.team.accept({producer_key:'bad-team',sender_kind:'main',execution_context_id:ctx.id,origin,kind:'message',background:'new task',message:'synthetic request'});
+  const runtime=new TeamRuntime(f.store,f.controller,{} as any);
+  assert.throws(()=>parseWorkOrder({title:start.title,instruction:start.instruction,operation:'start',task_id:'new'}),/work_order_new_target_required/);
   assert.equal(f.store.db.prepare('SELECT count(*) n FROM team_route_plans').get()!.n,0);await runtime.close();
  }finally{await f.controller.close();}
 });
@@ -48,12 +47,9 @@ test('a bad durable operation fails only its batch, independent work runs, and r
   assert.equal(f.store.db.prepare("SELECT 1 FROM receipts WHERE id='route:mixed'").get(),undefined);
   assert.equal(f.controller.admissionStatus('route:other').failed,0);assert.equal(f.store.list().length,2);
   assert.equal(f.store.db.prepare("SELECT count(*) n FROM team_messages WHERE kind='control_fault'").get()!.n,1);
-  // Router completion and restart recovery must retain the failed batch outcome.
-  f.store.db.exec('CREATE TABLE routes(id TEXT PRIMARY KEY,request TEXT,context TEXT,status TEXT,result TEXT,error TEXT,notified INTEGER DEFAULT 0)');
+  const dispatcher=new WorkDispatcher(f.controller);
   f.store.db.prepare("INSERT INTO routes(id,status,result) VALUES('mixed','waiting_capacity','{}')").run();
-  const router=Object.assign(Object.create(Router.prototype),{controller:f.controller,closed:false,changed(){},infer(){throw Error('must not reroute accepted batch');}});
-  router.refreshAdmissions();assert.equal(router.get('mixed').status,'failed');assert.equal(JSON.parse(router.get('mixed').result).failed_operations,1);
-  f.store.db.prepare("UPDATE routes SET status='pending' WHERE id='mixed'").run();await router.pump();assert.equal(router.get('mixed').status,'failed');
+  dispatcher.refreshAdmissions();assert.equal(dispatcher.get('mixed')!.status,'failed');assert.equal(JSON.parse(dispatcher.get('mixed')!.result!).failed_operations,1);
  }finally{await f.controller.close();}
  const store=new TaskStore(f.filename,f.root,f.root),controller=new BranchController(store,f.factory,3);
  try{assert.doesNotThrow(()=>controller.kick());assert.equal(controller.admissionStatus('route:mixed').failed,1);assert.equal(store.list().length,2);
@@ -69,8 +65,8 @@ test('malformed JSON and later same-target actions terminate without running dep
   assert.equal(f.controller.admissionStatus('route:corrupt').failed,1);
   assert.equal(f.controller.admissionStatus('route:missing').failed,2);assert.equal(f.controller.admissionStatus('route:missing').tasks.length,1);
   const id=f.team.accept({producer_key:'dependent',sender_kind:'main',origin,kind:'message',background:'existing work',message:'must not arrive'});
-  const p=f.team.acceptPlan(id,{deliveries:[{target_kind:'task',target_id:'missing',target_revision:1,background:'work',message:'must not arrive',depends_on_op:'route:missing:admit:0'}],task_actions:[]},'router',{});
-  let received=0;const runtime=new TeamRuntime(f.store,{} as any,f.controller,{acceptDelivery:async()=>{received++;}} as any);
+  const p=f.team.acceptPlan(id,{deliveries:[{target_kind:'task',target_id:'missing',target_revision:1,background:'work',message:'must not arrive',depends_on_op:'route:missing:admit:0'}],task_actions:[]},'direct',{});
+  let received=0;const runtime=new TeamRuntime(f.store,f.controller,{acceptDelivery:async()=>{received++;}} as any);
   const d=()=>f.store.db.prepare('SELECT * FROM team_deliveries WHERE plan_id=?').get(p)!;
   for(let i=0;i<3;i++)await (runtime as any).deliver(d());runtime.retry(id);await (runtime as any).deliver(d());
   assert.equal(received,0);assert.equal(d().blocked_reason,'admission_failed');
@@ -101,11 +97,9 @@ test('worker startup also excludes deliveries whose admission is pending or fail
   f.store.db.prepare("UPDATE branch_admission_ops SET status='admitted' WHERE id='route:startup:admit:2'").run();
   for(const [i,body] of ['FAILED_DEPENDENCY','PENDING_DEPENDENCY','READY_DELIVERY'].entries()){
    const id=f.team.accept({producer_key:body,sender_kind:'main',origin,kind:'message',background:'existing work',message:body});
-   f.team.acceptPlan(id,{deliveries:[{target_kind:'task',target_id:job.id,target_revision:1,background:'work',message:body,depends_on_op:`route:startup:admit:${i}`}],task_actions:[]},'router',{});
+   f.team.acceptPlan(id,{deliveries:[{target_kind:'task',target_id:job.id,target_revision:1,background:'work',message:body,depends_on_op:`route:startup:admit:${i}`}],task_actions:[]},'direct',{});
   }
   const executor=new SubagentExecutor(f.store,{cwd:f.root,stateRoot:f.root} as any,{cwd:f.root} as any,{} as any);
-  // Startup now crosses a real process boundary. Verify its durable selection
-  // directly rather than installing an obsolete in-broker SDK manager double.
   const selected=await (executor as any).initialDeliveries(job);
   assert.deepEqual(selected.map((d:any)=>d.message),['READY_DELIVERY']);
  }finally{await f.controller.close();}

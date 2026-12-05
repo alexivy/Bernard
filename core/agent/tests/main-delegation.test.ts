@@ -1,3 +1,4 @@
+import {mockMainPublication} from './mock-main-publication.ts';
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtempSync} from 'node:fs';
@@ -10,9 +11,6 @@ import {BranchController} from '../runtime/admission.ts';
 import {DELEGATION_DEPTH,DELEGATION_STARTS,MainDelegations} from '../runtime/main-delegation.ts';
 import {ExecutionContexts} from '../runtime/execution-context.ts';
 import {ExecutorRegistry} from '../runtime/executors.ts';
-import {Router} from '../src/router.ts';
-import {readConfig} from '../src/config.ts';
-import {fakeResponses} from './fake-responses.ts';
 import {putWorkOrder} from '../runtime/work-orders.ts';
 import {validateAdmissionAction} from '../runtime/admission-store.ts';
 
@@ -36,20 +34,15 @@ function fixture(root=mkdtempSync(join(tmpdir(),'delegation-'))){
   freeze:(a,ids)=>options.push({a,ids}),policy:()=>registry.executionPolicy()
  });
  let serial=0,binding:any,stage:any={},fail=false,hold:Promise<void>|undefined;
- const main=new MainIngress({db:store.db,root,token:'synthetic-token-123456789012345',project:origin.project,routes:[{channel:origin.channel,origin:origin.channel}],
+ const main:MainIngress=new MainIngress({db:store.db,root,token:'synthetic-token-123456789012345',project:origin.project,routes:[{channel:origin.channel,origin:origin.channel}],
   prepare:(_r,_p,b)=>{binding=b.execution;},validatePrompt:()=>({ok:true,session_id:'synthetic-main',turn_id:'turn-'+serial}),deliver:async()=>{throw Error('no external sends in fixture');},
   runner:{async state(){return {};},async control(){return {};},async close(){},async run(){
    serial++;main.beginExecution(binding);
    const prepared={...stage,team_messages:(stage.team_messages||[]).map((message:any)=>({...message,work:message.work||{title:start().title,instruction:start().instruction,executor:start().executor}}))};
-   main.stageActions(binding,prepared);await hold;if(fail)throw Error('synthetic main failed');return 'NO_REPLY';
+   main.stageActions(binding,prepared);await hold;if(fail)throw Error('synthetic main failed');return mockMainPublication(main,binding,null);
   }}
  });
- let target='branch';
- const router={snapshot:()=>[],targets:()=>[{id:'branch',kind:'branch'},{id:'main',kind:'main'},{id:'blocked',kind:'blocked'}],infer:async(input:any,submit:any)=>{inputs.push(input);
-  const choice={target_id:target,reason:'Synthetic destination choice.'};
-  const result=await submit(choice);assert.deepEqual(await submit(choice),result);return result;
- }};
- const team=new TeamRuntime(store,router as any,controller,registry,main);
+ const team=new TeamRuntime(store,controller,registry,main);
  const user=async(message=request,actions:any={team_messages:[{background:'synthetic authorized follow-up',message:'Arrange the necessary independent review with Claude Code.'}]})=>{
   const id='synthetic-user-'+(++serial);stage=actions;
   store.db.prepare("INSERT INTO main_turns(id,route,kind,payload,status,created) VALUES(?,?,'user',?,'pending',?)").run(id,origin.channel,JSON.stringify({type:'prompt',message,reply_mode:'deferred'}),Date.now());
@@ -63,7 +56,7 @@ function fixture(root=mkdtempSync(join(tmpdir(),'delegation-'))){
   const event=main.enqueue({notification_id:'synthetic-review-'+(++serial),project:origin.project,session_key:origin.channel,kind:'completed',message:'Synthetic development result',task_id:task.id,task_revision:task.revision});
   await wait(()=>Number(store.db.prepare('SELECT approved FROM main_turns WHERE id=?').get(event.event_id)?.approved)>0);return event.event_id;
  };
- return {root,store,registry,controller,main,team,started,inputs,options,user,messages,route,review,setTarget:(value:string)=>target=value,setActions:(a:any)=>stage=a,setFail:(v:boolean)=>fail=v,setHold:(p?:Promise<void>)=>hold=p,setExecutionFails:(v:boolean)=>executionFails=v,
+ return {root,store,registry,controller,main,team,started,inputs,options,user,messages,route,review,setActions:(a:any)=>stage=a,setFail:(v:boolean)=>fail=v,setHold:(p?:Promise<void>)=>hold=p,setExecutionFails:(v:boolean)=>executionFails=v,
   async close(){await team.close();await main.close();await controller.close();}};
 }
 
@@ -127,8 +120,7 @@ test('missing and other-turn deliveries cannot fall back to an otherwise valid t
   const bound=f.main.enqueueTeam(delivery,f.team.messages.get(source));
   await wait(()=>Number(f.store.db.prepare('SELECT approved FROM main_turns WHERE id=?').get(bound.event_id)?.approved)>0);
   assert(f.main.delegations.read(f.messages(bound.event_id)[0]));
-  f.setTarget('blocked');await f.route();
-  f.setTarget('branch');
+  f.store.db.prepare("UPDATE team_messages SET route_status='no_delivery' WHERE message_id=?").run(f.messages(bound.event_id)[0]);
   // The delivery really exists and belongs to a different approved turn.
   for(const deliveryId of [Number(delivery.delivery_id)+10000,Number(delivery.delivery_id)]){
    const turn=await f.review(job);
@@ -136,7 +128,7 @@ test('missing and other-turn deliveries cannot fall back to an otherwise valid t
    assert.throws(()=>f.main.delegations.read(message),/team_delegation_delivery_unbound/);
   }
   await f.route();assert.equal(f.store.count(),1);
-  assert.equal(f.store.db.prepare("SELECT count(*) n FROM team_route_plans WHERE status='rejected' AND error LIKE '%delivery_unbound%'").get()!.n,2);
+  assert.equal(f.store.db.prepare("SELECT count(*) n FROM team_messages WHERE route_status='route_failed' AND error LIKE '%delivery_unbound%'").get()!.n,2);
   assert.equal(f.store.db.prepare('SELECT count(*) n FROM branch_admission_ops').get()!.n,1);
  }finally{await f.close();}
 });
@@ -210,13 +202,12 @@ test('approved main follow-ups create a task once across repeated submits, retri
   const id=await f.user();const [msg]=f.messages(id);
   assert.equal(f.store.count(),0);assert.equal(f.main.executionContexts.read(id).mode,'user');
   await f.route();assert.equal(f.store.count(),1);assert.equal(f.started[0].executor,'fake-cc');
-  assert.equal(f.inputs[0].source.can_dispatch,true);assert.equal(f.inputs[0].source.delegation,undefined);
   const job=f.store.list()[0];assert.equal(f.store.requirements(job.id)[0].text,start().instruction);
   assert.equal(JSON.parse(String(f.store.db.prepare('SELECT origin FROM task_origins WHERE task_id=?').get(job.id)!.origin)).confirmation,undefined);
   assert.equal(f.options.length,1);
   // Simulate process loss after durable commit but before the sender observes it.
   f.store.db.prepare("UPDATE team_messages SET route_status='routing' WHERE message_id=?").run(msg);
-  const reopened=new TeamRuntime(f.store,{snapshot:()=>[],targets:()=>[],infer:async()=>{throw Error('accepted route must not run a model again');}} as any,f.controller,f.registry,f.main);
+  const reopened=new TeamRuntime(f.store,f.controller,f.registry,f.main);
   await (reopened as any).routePending();await reopened.close();
   assert.equal(f.store.count(),1);assert.equal(f.store.db.prepare("SELECT count(*) n FROM team_route_plans WHERE status='accepted'").get()!.n,1);
   assert.equal(f.team.retry(msg).retried,false);
@@ -370,7 +361,7 @@ test('host-bound branch delivery supplies facts while only its real task roots a
   const [message]=f.messages(turn.event_id),authority=f.main.delegations.read(message);
   assert.deepEqual(authority.roots,[f.main.delegations.read(f.messages(user)[0]).roots[0]]);
   assert(!JSON.stringify(authority).includes('UNTRUSTED'));await f.route();
-  assert.equal(f.inputs.at(-1).source.can_dispatch,true);assert.equal(f.inputs.at(-1).source.delegation,undefined);assert.equal(authority.roots[0].request,request);
+  assert.equal(authority.roots[0].request,request);
   // A task revision change between approval and routing invalidates that source.
   const later=await f.review(job);f.store.db.prepare('UPDATE tasks SET revision=revision+1 WHERE id=?').run(job.id);
   await f.route();assert.match(String(f.team.messages.get(f.messages(later)[0])!.error),/stale_task/);
@@ -387,62 +378,29 @@ test('root start budget is shared across sibling messages and does not reset on 
  }finally{await f.close();}
 });
 
-test('actual Router protocol passes host roots through a review round and admits the fake CC follow-up',async()=>{
- const f=fixture();let submissions=0;
- const model=await fakeResponses(payload=>{
-  const text=(payload.input.findLast(p=>p.role==='user')!.content as any[]).map(p=>p.text||'').join('');
-  const input=JSON.parse(text);
-  assert.equal(input.source.can_dispatch,true);assert.equal(input.source.delegation,undefined);
-  submissions++;return {tool:{name:'tada_route',args:{target_id:'branch'}}};
- });
- const router=await Router.create(f.controller,{...readConfig(f.root),baseUrl:model.baseUrl,apiKey:'synthetic',workerModel:'synthetic-router',mainModel:'synthetic-router'},{} as any,()=>{});
- (f.team as any).router=router;
+test('direct team dispatch passes host roots through a review round and admits the fake CC follow-up',async()=>{
+ const f=fixture();
  try{
   const user=await f.user(request,{team_messages:[{background:'Current user development goal.',message:'Implement the synthetic development.',work:assigned({...start('fake-pi'),title:'development'})}]});await f.route();assert.equal(f.team.messages.get(f.messages(user)[0])!.route_status,'routed',String(f.team.messages.get(f.messages(user)[0])!.error));const job=f.store.list()[0];
   const review=await f.review(job);assert.equal(f.main.executionContexts.read(review).mode,'review');await f.route();
-  assert.equal(submissions,2);assert.equal(model.requests.length,2);
   assert.deepEqual(f.started.map(s=>s.executor),['fake-pi','fake-cc']);
   assert.equal(f.team.messages.get(f.messages(review)[0])!.route_status,'routed');
- }finally{await router.close();await model.close();await f.close();}
+ }finally{await f.close();}
 });
 
-test('actual Router revises a stale delegation rejected with effect=none into a main explanation without new tasks',{timeout:15000},async()=>{
- const f=fixture();let router:Router|undefined,model:Awaited<ReturnType<typeof fakeResponses>>|undefined;
- let callbackError:unknown;
+test('stale delegation fails closed deterministically and emits a bound control fault to main',async()=>{
+ const f=fixture();
  try{
-  const root=await f.user(request,{}),job=await admit(f,root,[start('fake-pi')],'router-stale-initial');
+  const root=await f.user(request,{}),job=await admit(f,root,[start('fake-pi')],'stale-initial');
   const turn=await f.review(job),message=f.messages(turn)[0];
-  model=await fakeResponses(async(payload,index)=>{
-   try{
-   if(index===0){
-    const text=(payload.input.findLast(p=>p.role==='user')!.content as any[]).map(p=>p.text||'').join('');
-    const input=JSON.parse(text);
-    assert.equal(input.source.can_dispatch,true);const step=f.main.delegations.read(message).chain[0];assert('revision' in step);assert.equal(step.revision,1);
-    // Change a genuine source after Router has read the valid broker input.
-    await admit(f,root,[{op:'update',task_id:job.id,instruction:'Synthetic source advanced before submission.'}],'router-stale-update');
-    return {tool:{name:'tada_route',args:{target_id:'branch'}}};
-   }
-   const output=payload.input.filter(p=>p.type==='function_call_output').at(-1)?.output;
-   const receipt=typeof output==='string'?JSON.parse(output):output as any;
-   if(index===1){
-    assert.equal(receipt.error.code,'ROUTE_REJECTED');assert.equal(receipt.error.effect,'none');assert.match(receipt.error.message,/team_delegation_stale_task/);
-    assert.equal(f.store.count(),1);assert.equal(f.store.db.prepare('SELECT count(*) n FROM branch_admission_ops').get()!.n,2);
-    assert.equal(f.store.db.prepare("SELECT count(*) n FROM team_route_plans WHERE message_id=? AND status='accepted'").get(message)!.n,0);
-    return {tool:{name:'tada_route',args:{target_id:'main',reason:'Source advanced after approval; main must review current facts.'}}};
-   }
-   assert.fail('accepted routing must terminate without a confirmation call');
-   }catch(error){callbackError=error;return {text:'Synthetic fixture assertion failed.'};}
-  });
-  router=await Router.create(f.controller,{...readConfig(f.root),baseUrl:model.baseUrl,apiKey:'synthetic',workerModel:'synthetic-router',mainModel:'synthetic-router'},{} as any,()=>{});
-  (f.team as any).router=router;await f.route();
-  assert.ifError(callbackError);
-  assert.equal(model.requests.length,2);assert.equal(f.store.count(),1);assert.equal(f.started.length,2);
-  const plans=f.store.db.prepare('SELECT status,error,decision FROM team_route_plans WHERE message_id=? ORDER BY plan_id').all(message);
-  assert.deepEqual(plans.map(p=>p.status),['rejected','accepted']);assert.match(String(plans[0].error),/stale_task/);
-  assert.deepEqual(JSON.parse(String(plans[1].decision)).task_actions,[]);
-  assert.equal(f.team.messages.get(message)!.route_status,'routed');
+  await admit(f,root,[{op:'update',task_id:job.id,instruction:'Synthetic source advanced before admission.'}],'stale-update');
+  await f.route();
+  assert.equal(f.team.messages.get(message)!.route_status,'route_failed');
+  assert.match(String(f.team.messages.get(message)!.error),/team_delegation_stale_task/);
+  assert.equal(f.store.count(),1);
   assert.equal(f.store.db.prepare('SELECT count(*) n FROM branch_admission_ops').get()!.n,2);
-  const deliveries=f.store.db.prepare('SELECT target_kind,target_id,status FROM team_deliveries WHERE message_id=?').all(message);
-  assert.equal(deliveries.length,1);assert.equal(deliveries[0].target_id,'main');assert.equal(deliveries[0].status,'pending');
- }finally{await router?.close();await model?.close();await f.close();}
+  const fault=f.store.db.prepare("SELECT * FROM team_messages WHERE kind='control_fault'").get()!;
+  assert.equal(fault.dispatch_class,'internal_bound');
+  assert.match(String(fault.message),/team_delegation_stale_task/);
+ }finally{await f.close();}
 });

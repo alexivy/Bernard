@@ -1,6 +1,6 @@
 # Bernard 的 Pi 插件配置
 
-Bernard 目标宿主为 Pi 1.5.2。四个第三方插件均通过固定版本安装，不在仓库中保留源码。图片上下文和完整请求预检由 Bernard 自己的 Pi Guard 扩展负责。不要把全局 Pi 的版本或配置视为本工程的已验收环境。
+Bernard 目标宿主为 Pi 1.8.0。三个第三方插件均通过固定版本安装，不在仓库中保留源码（原 `@bacnh85/pi-a2a` 已退役下线，当前版本不内置 A2A 支持）。图片上下文和完整请求预检由 Bernard 自己的 Pi Guard 扩展负责。不要把全局 Pi 的版本或配置视为本工程的已验收环境。
 
 工具参数结构显式使用 `typebox@1.3.27`，不依赖 Pi 扩展加载器对 `pi-ai` 的兼容导出，使 broker 和独立 SDK 入口使用相同的公开导入。Pi 1.5 使用 `pi-schema` 验证工具参数；普通 JSON Schema/MCP 参数也会做类型转换，原生执行权限及宿主能力仍由 Bernard 适配器在准入前严格校验。
 
@@ -14,7 +14,6 @@ Connect 已按用户 2026-10-29 最新要求改用未修改的原版。固定提
 
 | 插件 | 固定版本 | 用途 | 源码管理 |
 | --- | --- | --- | --- |
-| `@bacnh85/pi-a2a` | `0.9.0` | 与其他 Agent 双向通信 | npm 安装，移除 vendor 副本 |
 | `@tintinweb/pi-subagents` | `0.25.0` | Bernard 持久执行分支，直接调用 AgentManager | npm 安装，移除 vendor 副本 |
 | `pi-openai-toolkit` | `0.25.2` 原版 | 仅加载 Responses WebSocket 模块 | npm 安装，移除 vendor 修改版 |
 | `pi-death-loop-guard` | `0.1.2` 原版 | Pi 角色的连续重复调用保护 | npm 安装，无本地补丁 |
@@ -31,7 +30,7 @@ Connect 已按用户 2026-10-29 最新要求改用未修改的原版。固定提
 
 需要独立使用 Pi 原生包管理器时，也可使用 `pi install npm:<包名>@<版本> -l`；其安装位置为项目 `.pi/npm/node_modules`。这种方式须显式设置下面的插件根路径，不是统一启动器的默认安装方式。
 
-完整注册示例见 [pi-packages.example.json](../core/config/pi-packages.example.json)，只合并所需字段，不覆盖已有设置。Toolkit 安装后、首次启动前按示例将其 extensions 限定为 `src/responses-websocket/extension.ts`，避免默认全包加载搜索、生图、远程压缩及模型选项。示例使用仓库源码路径的部分需按实际 checkout 调整。A2A 可见性扩展仍位于 `connect/a2a/a2a-client-visibility.ts`；安装 A2A 不等于已经开启服务端或配置了身份与通信权限。
+完整注册示例见 [pi-packages.example.json](../core/config/pi-packages.example.json)，只合并所需字段，不覆盖已有设置。Toolkit 安装后、首次启动前按示例将其 extensions 限定为 `src/responses-websocket/extension.ts`，避免默认全包加载搜索、生图、远程压缩及模型选项。示例使用仓库源码路径的部分需按实际 checkout 调整。
 
 Bernard broker 的执行器默认从本仓库 `node_modules/@tintinweb/pi-subagents` 读取，并检查包名、精确版本和两个执行入口。若采用个人级安装或其他安装位置，启动 broker 前显式设置安装根：
 
@@ -51,9 +50,9 @@ Toolkit 的 broker 加载路径默认是本仓库 `node_modules/pi-openai-toolki
 
 `core/bernard-mem/` 是来自同级本地 Bernard-mem 的 Git submodule，包名为 `@bernard/mem`，要求 Node ≥22.19，TypeScript 编译至 dist JavaScript 和声明；不是另一个常驻 broker，也不修改 Pi/Codex/Claude Code 内核或新增内核 LLM。当前父仓库整合改动尚未提交，本地 source URL 不供手机直接 clone；普通父仓库 `git archive` 不含子模块源码，安装与分发必须保证源码已物化。未来远端由使用者自行配置，不自动推送。
 
-独立 CLI 为 `core/bernard-mem/bin/bernard-mem.mjs`，提供 init/call/export/save/stats/events/doctor/prompt/config/mcp/hook，不启动 broker。旧 Pi launcher 为 `core/agent/bin/bernard-mem-pi.mjs`。Pi 公共适配器走扩展接口，Bernard 宿主保留自己的角色/复盘组装；Codex/Claude 的独立接入使用 MCP 与各自 Hook。三端必须显式选相同绝对 root，可用 `BERNARD_MEM_MEMORY_ROOT`；不随 AI、HOME 或任务 cwd 自动分库，launcher 缺省才选实例 `Bernard/`。共享记忆不共享登录、权限和会话。
+独立 CLI 为 `core/bernard-mem/bin/bernard-mem.mjs`，提供 init/call/export/save/stats/events/doctor/prompt/config/mcp/hook，不启动 broker。旧 Pi launcher 为 `core/agent/bin/bernard-mem-pi.mjs`。Pi 公共适配器走扩展接口，Bernard 宿主保留自己的角色/复盘组装；Codex、Claude Code 与 Antigravity 的独立接入按 harness 垂直切分在 `core/bernard-mem/adapters/harnesses/`，共享通用 stdio MCP 与各自原生 Hook。各端必须显式选相同绝对 root，可用 `BERNARD_MEM_MEMORY_ROOT`；不随 AI、HOME 或任务 cwd 自动分库，launcher 缺省才选实例 `Bernard/`。共享记忆不共享登录、权限和会话。
 
-随包 `prompts/charter/` 的原则与 evolution-policy 完整原文和 `prompts/bindings.md` 的公共 API 映射分离，由公共装配 API 一起提供。`config --output FILE` 仅导出显式文件，不修改全局配置或登记 Hook 信任；Claude 的 MCP JSON 与 hooks settings JSON 用 `--section mcp`、`--section hooks` 分别生成，Codex 生成 TOML，命令使用 POSIX shell 引用。Hook 失败输出 `continue:false`，exit 0 仅表示原生停机信封成功交付，不表示加载成功。MCP 连通不等于 Hook 执行、上下文已注入或模型已遵守；必须分别核验原生宿主加载与观测证据。纯只读不能写观测，应展示 `recorded:false` 缺口；AI 的 `body_returned` 统计只表示正文被工具返回，不表示采纳，与元数据命中和人类读取/导出分开。完整管理与部署边界见 [部署说明](DEPLOYMENT.md#bernard-mem-公共库与独立管理)。
+随包 `prompts/charter/` 的原则与 evolution-policy 完整原文和 `prompts/bindings.md` 的公共 API 映射分离，由公共装配 API 一起提供。`config --output PATH` 仅导出显式文件或原生插件目录，不修改全局配置或登记 Hook 信任；Claude 的 MCP JSON 与 hooks settings JSON 用 `--section mcp`、`--section hooks` 分别生成，Codex 生成 TOML，Antigravity 导出原生插件目录（`plugin.json`、`mcp_config.json`、`hooks.json`，覆盖桌面版、IDE 与 CLI），命令使用 POSIX shell 引用。Hook 失败时 Codex/Claude 输出 `continue:false`、Antigravity 在 `PreInvocation` 输出 `terminationBehavior: "terminate"`，exit 0 仅表示原生停机信封成功交付，不表示加载成功。MCP 连通不等于 Hook 执行、上下文已注入或模型已遵守；必须分别核验原生宿主加载与观测证据。纯只读不能写观测，应展示 `recorded:false` 缺口；AI 的 `body_returned` 统计只表示正文被工具返回，不表示采纳，与元数据命中和人类读取/导出分开。完整管理与部署边界见 [部署说明](DEPLOYMENT.md#bernard-mem-公共库与独立管理)。
 
 ## 更新与验证
 

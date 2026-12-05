@@ -22,7 +22,7 @@ const input=(p:Payload)=>JSON.stringify(p.input);
 const review=(p:Payload)=>input(p).includes('[BERNARD_MEMORY_REVIEW]');
 const knowledge={id:'export-pagination',kind:'knowledge',title:'分页导出',introduction:'合成接口的已验证分页方法',
   topics:['work#implementation'],body:'合成测试中按next_cursor取到空值；完成后核对总数。'};
-async function open(baseUrl:string,role:'main'|'worker'|'router'|'ihub'|'a2a'='worker',extensions:ExtensionFactory[]=[],ownedTools=true){
+async function open(baseUrl:string,role:'main'|'worker'|'router'='worker',extensions:ExtensionFactory[]=[],ownedTools=true){
   const root=mkdtempSync(join(tmpdir(),'bernard-review-')),rulesRoot=join(root,'rules');
   mkdirSync(join(root,'agent'));
   if(ownedTools)mkdirSync(join(rulesRoot,'workshop','tools'),{recursive:true});
@@ -392,13 +392,13 @@ test('real Pi child returns cold-verifiable business output before its explicit 
   }finally{await child.stop();await server.close();}
 });
 
-test('main, router, iHub and A2A sessions do not acquire branch reviews',async()=>{
+test('main and router sessions do not acquire branch reviews',async()=>{
   const server=await fakeResponses(()=>({text:'ordinary reply'}));
   try{
-    for(const role of ['main','router','ihub','a2a'] as const){
+    for(const role of ['main','router'] as const){
       const parent=await open(server.baseUrl,role);
       try{await parent.session.prompt('synthetic request');}finally{await parent.close();}
     }
-    assert.equal(server.requests.length,4);assert.ok(server.requests.every(p=>!review(p)));
+    assert.equal(server.requests.length,2);assert.ok(server.requests.every(p=>!review(p)));
   }finally{await server.close();}
 });

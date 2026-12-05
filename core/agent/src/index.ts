@@ -8,7 +8,6 @@ import { TaskStore, type Action,type Job } from "./store.ts";
 import { Controller } from "./controller.ts";
 import { workerFactory } from "./worker.ts";
 import { MAIN_PROMPT, roster, resultNotice, taskSnapshot, taskResultPage } from "./prompts.ts";
-import { Router } from './router.ts';
 import { createBernardMem,BERNARD_MEM_TOOLS } from './bernard-mem/index.ts';
 import { bernardMemConfig } from './bernard-mem/config.ts';
 import {capabilityRoot,roleCapabilities} from './capabilities.ts';
@@ -16,10 +15,11 @@ import {roleMcpTools} from './capabilities-extension.ts';
 import {OriginController} from '../runtime/task-origins.ts';
 import {TASK_TOOL_DESCRIPTION,parseTaskInput,inputFailure,TaskInputError,submissionId,readRequest} from '../runtime/task-interface.ts';
 import {workOrderSchema} from '../runtime/work-orders.ts';
+import {WorkDispatcher} from '../runtime/work-dispatch.ts';
 const WORK_ORDER_SCHEMA=workOrderSchema(Type);
 
 export const BERNARD_PROMPT=`你是Bernard，代号Phantom，用户的单入口长期私人助理。理解用户的目标、约定、当前话题与未完成承诺，直接进行必要的交流和思考，自主使用Bernard-mem沉淀和召回知识。
-派单前由你把用户短话结合前情组织成明确、充分的事项，写清目标、必要背景、有效约束及交付要求。sRouter只原样选路，不替你组织工单或选择执行选项；不要编造任务ID或扩大用户目标。后续补充仍提交新事项，可说明原事项关联，由后续节点处理。独立Pi入口固定使用当前Pi执行器，不猜外部执行器。
+派单前由你把用户短话结合前情组织成明确、充分的事项，写清目标、必要背景、有效约束及交付要求；新建事项省略task_id，续办或恢复已有事项显式填写task_id（先按需query核对，不编造任务ID或扩大用户目标）。独立Pi入口固定使用当前Pi执行器，不猜外部执行器。
 查询、读取和提交明确使用op=query/read/submit，policy读取当前执行约束。工具快速返回的是已受理，不是执行完成。长任务交办后结束本轮，不等待。代码默认未提交，不删除原有文件，除非用户明确授权。`;
 
 export default function tada(pi: ExtensionAPI, options: {smart?:boolean} = {}) {
@@ -28,7 +28,7 @@ export default function tada(pi: ExtensionAPI, options: {smart?:boolean} = {}) {
   const customProvider = providerConfig(initial);
   if (customProvider) pi.registerProvider("tada", customProvider);
   let controller: Controller | undefined;
-  let router: Router | undefined;
+  let dispatcher: WorkDispatcher | undefined;
   let context: ExtensionContext | undefined;
   let timer: ReturnType<typeof setInterval> | undefined;
   let generation = 0;
@@ -82,9 +82,7 @@ export default function tada(pi: ExtensionAPI, options: {smart?:boolean} = {}) {
         if(received!==undefined)finishHandoff(key,handoff,received);
       }
     }
-    router?.deliver(row=>{const result=JSON.parse(row.result||'{}');pi.sendMessage({customType:'tada-route',content:row.error?`派单未完成：${row.error}`:String(result.question||result.summary||'派单已处理'),display:true,
-      details:{route_id:row.id,status:row.status,tasks:result.tasks||[]}}, {triggerTurn:false});});
-    if(router?.pending&&!handoffs.size)return;
+    dispatcher?.refreshAdmissions();
     controller.deliver(job=>{
       for(const [key,handoff]of handoffs){
         if(handoff.job.id!==job.id||handoff.job.revision!==job.revision)continue;
@@ -104,8 +102,8 @@ export default function tada(pi: ExtensionAPI, options: {smart?:boolean} = {}) {
     for(const [key,handoff]of handoffs)finishHandoff(key,handoff,false);
     if (timer) clearInterval(timer);
     timer = undefined;
-    const previous = controller; const previousRouter=router;router=undefined;controller = undefined; context = undefined;
-    await previousRouter?.close();
+    const previous = controller; const previousDispatcher=dispatcher;dispatcher=undefined;controller = undefined; context = undefined;
+    await previousDispatcher?.close();
     await previous?.close();
   }
   pi.on("session_start", async (_event, ctx) => {
@@ -137,7 +135,7 @@ export default function tada(pi: ExtensionAPI, options: {smart?:boolean} = {}) {
           const handoff:Handoff={job,store,signal,resolve,cancel:()=>finishHandoff(key,handoff,false)};
           handoffs.set(key,handoff);signal.addEventListener('abort',handoff.cancel,{once:true});
         }));
-        if(options.smart)router=await Router.create(controller,config,ctx,()=>{try{refresh();}catch{}});
+        if(options.smart)dispatcher=new WorkDispatcher(controller);
       } catch (error) { store.close(); throw error; }
       if (generation !== currentGeneration) { await controller.close(); controller = undefined; return; }
       // Reconcile already persisted notices if a process exited between send and ledger acknowledgement.
@@ -147,7 +145,7 @@ export default function tada(pi: ExtensionAPI, options: {smart?:boolean} = {}) {
           if (details?.task_id && details.revision) store.notified(details.task_id, details.revision);
         }
       }
-      controller.kick(); router?.kick(); refresh();
+      controller.kick(); refresh();
       timer = setInterval(() => {
         try { refresh(); } catch { /* contexts can become invalid during a session switch */ }
       }, 250);
@@ -174,11 +172,11 @@ export default function tada(pi: ExtensionAPI, options: {smart?:boolean} = {}) {
   });
 
   if(options.smart)pi.registerTool(defineTool({
-    name:'tada_tasks',label:'明确交办与选路',description:TASK_TOOL_DESCRIPTION,
+    name:'tada_tasks',label:'明确交办与管理',description:TASK_TOOL_DESCRIPTION,
     parameters:Type.Object({op:Type.Union(['query','read','submit','policy'].map(op=>Type.Literal(op))),message:Type.Optional(Type.String()),query:Type.Optional(Type.String()),read_task:Type.Optional(Type.String()),offset:Type.Optional(Type.Integer({minimum:0})),
       ...Object.fromEntries(Object.entries(WORK_ORDER_SCHEMA.properties).filter(([key])=>key!=='instruction'))},{additionalProperties:false}),
     async execute(callId,raw){
-      if(!controller||!router||!context)throw new Error(startupError||'Bernard尚未启动');
+      if(!controller||!dispatcher||!context)throw new Error(startupError||'Bernard尚未启动');
       let p;try{p=parseTaskInput(raw);}catch(error){if(error instanceof TaskInputError)return inputFailure(error);throw error;}
       if(p.op==='policy')return {content:[{type:'text',text:JSON.stringify({fixed_executor:'当前独立Pi会话，不填写executor或native_options',native_options:{}})}],details:{}};
       if(p.op==='submit'){
@@ -187,14 +185,11 @@ export default function tada(pi: ExtensionAPI, options: {smart?:boolean} = {}) {
         const message=user?.type==='message'?user.message:undefined;
         const original=message&&'content' in message?(typeof message.content==='string'?message.content:message.content.filter(block=>block.type==='text').map(block=>block.text).join('\n')):undefined;
         const origin={role:'front',project:context.cwd,channel:'standalone:'+context.sessionManager.getSessionId(),session_id:context.sessionManager.getSessionId(),turn_id:user?.id,confirmation:original};
-        const saved=controller.store.db.prepare('SELECT origin FROM route_origins WHERE route_id=?').get(id);
-        if(saved&&String(saved.origin)!==JSON.stringify(origin))throw Error('回执来源发生变化。');
-        controller.store.db.prepare('INSERT OR IGNORE INTO route_origins VALUES(?,?)').run(id,JSON.stringify(origin));
-        const accepted=router.submit(id,p.work!);refresh();return {content:[{type:'text',text:JSON.stringify({...accepted,read_task:'route:'+id})}],details:accepted};
+        const accepted=await dispatcher.submit({id,work:p.work!,origin});refresh();return {content:[{type:'text',text:JSON.stringify({...accepted,read_task:'route:'+id})}],details:accepted};
       }
       if(p.op==='read'){
         const request=readRequest(p);
-        if(request.op==='route'){const row=router.get(request.id);if(!row)throw Error('派单回执不存在。');return {content:[{type:'text',text:JSON.stringify({...row,result:row.result?JSON.parse(row.result):null})}],details:{}};}
+        if(request.op==='route'){dispatcher.refreshAdmissions();const row=dispatcher.get(request.id);if(!row)throw Error('派单回执不存在。');return {content:[{type:'text',text:JSON.stringify({...row,result:row.result?JSON.parse(row.result):null})}],details:{}};}
         const job=controller.store.get(controller.store.resolveId(request.id))!;
         return {content:[{type:'text',text:JSON.stringify({id:job.id,title:job.title,revision:job.revision,status:job.status,...taskResultPage(job,p.offset)})}],details:{}};
       }

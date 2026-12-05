@@ -154,36 +154,21 @@ export function createFlowsView({api,isActive,announce=()=>{},onNavigate=()=>{},
   function renderTopology(data){
     if(!data||!Array.isArray(data.nodes)||!['enabled','disabled','unavailable'].includes(data.routing)||
        (data.revision!==null&&(!Number.isSafeInteger(data.revision)||data.revision<0))||
-       (data.manager!==null&&typeof data.manager!=='boolean'))throw Error('拓扑数据格式不正确。');
-    const nodes=new Map(),children=new Map(),roots=[];
+       (data.upstream_enabled!==undefined&&data.upstream_enabled!==null&&typeof data.upstream_enabled!=='boolean'))throw Error('拓扑数据格式不正确。');
+    const nodes=new Map(),roots=[];
     for(const entry of data.nodes){
-      if(!entry||typeof entry.id!=='string'||!entry.id||typeof entry.responsibility!=='string'||
-         (entry.parent_id!==undefined&&typeof entry.parent_id!=='string')||nodes.has(entry.id))throw Error('拓扑节点格式不正确。');
+      if(!entry||typeof entry.id!=='string'||!entry.id||typeof entry.responsibility!=='string'||nodes.has(entry.id))throw Error('拓扑节点格式不正确。');
       nodes.set(entry.id,entry);
+      roots.push(entry);
     }
-    for(const entry of nodes.values()){
-      if(entry.parent_id===undefined){roots.push(entry);continue;}
-      const parent=nodes.get(entry.parent_id);
-      if(!parent||parent.parent_id!==undefined)throw Error('拓扑父子关系不正确。');
-      if(!children.has(parent.id))children.set(parent.id,[]);
-      children.get(parent.id).push(entry);
-    }
-    const runtime={enabled:'Broker 动态路由已启用',disabled:'Broker 动态路由已关闭',unavailable:'Broker 暂不可用，运行状态未知'}[data.routing];
-    const manager=data.manager===null?'':' · iHubRootManager '+(data.manager?'已开启':'已关闭');
-    notice('router-topology-status',runtime+manager);
-    const saved=data.revision>0;
-    if(saved)notice('router-topology-version','已保存拓扑 · 版本 '+data.revision);
-    if(!roots.length)notice('router-topology-notice',saved||data.routing==='enabled'?'当前没有 iHub 根节点。':'暂无已保存的 iHub 拓扑。');
-    else if(data.routing!=='enabled')notice('router-topology-notice','下方展示已保存的拓扑。');
-    $('router-topology-roots').replaceChildren(...roots.map(root=>{
-      const item=topologyCard(root,'iHub 根'),members=children.get(root.id);
-      if(members){
-        const branch=make('ul','topology-level');
-        branch.append(...members.map(child=>topologyCard(child,'子 iHub')));
-        item.append(branch);
-      }
-      return item;
-    }));
+    const runtime={enabled:'已接入领域 Bernard 分支实例',disabled:'未配置领域 Bernard 分支实例',unavailable:'Broker 暂不可用，运行状态未知'}[data.routing];
+    const upstream=data.upstream_enabled===null||data.upstream_enabled===undefined?'':' · 上级接入 '+(data.upstream_enabled?'已开启':'未开启');
+    notice('router-topology-status',runtime+upstream);
+    const saved=roots.length>0;
+    if(saved)notice('router-topology-version','分支实例 · 共 '+roots.length+' 个');
+    if(!roots.length)notice('router-topology-notice','当前未接入领域 Bernard 分支实例。');
+    else if(data.routing!=='enabled')notice('router-topology-notice','下方展示已投影的分支实例配置。');
+    $('router-topology-roots').replaceChildren(...roots.map(entry=>topologyCard(entry,'领域实例')));
     show('router-topology-tree',saved||data.routing==='enabled');
   }
   async function loadTopology(){

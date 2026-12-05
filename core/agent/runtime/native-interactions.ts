@@ -1,4 +1,4 @@
-import {createHash,randomBytes,randomUUID,timingSafeEqual} from 'node:crypto';
+import {randomUUID} from 'node:crypto';
 import {mkdirSync,writeFileSync} from 'node:fs';
 import {join} from 'node:path';
 import type {TaskStore,Job} from '../src/store.ts';
@@ -12,11 +12,12 @@ export type NativeInteractionRequest={executor:string;sessionRef:string;kind:'ap
  messageContext?:MessageContext};
 type Origin={role:string;project:string;channel:string};
 type Pending={taskId:string;revision:number;resolve:(response:NativeInteractionResponse)=>void;reject:(error:Error)=>void;cleanup:()=>void};
-const hash=(value:string)=>createHash('sha256').update(value).digest('hex');
 const parse=(value:unknown)=>JSON.parse(String(value));
 const error=(reason:string)=>Object.assign(Error('native_interaction_'+reason),{code:'NATIVE_INTERACTION_CANCELLED'});
 
-/** Native callbacks stay alive. Only the authenticated front ingress supplies answers. */
+/** Native callbacks stay alive. The instance's own main evaluates and resolves
+ * them directly, or escalates to its upstream (human or parent Bernard) in
+ * natural language when main cannot decide on its own. */
 export class NativeInteractions {
  private pending=new Map<string,Pending>();
  private resolver?:(job:Job)=>MessageContext|undefined;
@@ -56,6 +57,26 @@ export class NativeInteractions {
   return row?.status==='pending'&&this.current(row);
  }
  sweep(){for(const id of this.pending.keys()){const row=this.store.db.prepare('SELECT * FROM native_interactions WHERE id=?').get(id);if(!row||!this.current(row))this.invalidate(id,'task_changed');}}
+ listPending(origin:Origin){
+  this.sweep();
+  const normalized=this.normalize?.(origin);
+  if(!normalized||normalized.role!=='front'||!normalized.project||!normalized.channel)return [];
+  const rows=this.store.db.prepare("SELECT * FROM native_interactions WHERE status='pending' ORDER BY created ASC").all();
+  return rows.filter(row=>{
+   if(!this.pending.has(String(row.id))||!this.current(row))return false;
+   const expected=parse(row.origin);
+   return expected.role===normalized.role&&expected.project===normalized.project&&expected.channel===normalized.channel;
+  }).map(row=>({
+   interaction_id:String(row.id),
+   task_id:String(row.task_id),
+   revision:Number(row.revision),
+   executor:String(row.executor),
+   kind:String(row.kind),
+   choices:parse(row.choices),
+   details_path:String(row.details_path),
+   created:Number(row.created),
+  }));
+ }
  async request(job:Job,request:NativeInteractionRequest):Promise<NativeInteractionResponse>{
   if(this.closed||!this.notify||!this.normalize)throw error('host_unavailable');
   if(!request||!['approval','input','plan'].includes(request.kind)||typeof request.executor!=='string'||!request.executor||
@@ -71,53 +92,60 @@ export class NativeInteractions {
   const raw=context?.origin??(source?parse(source.origin):undefined);
   const origin=raw&&this.normalize(raw);
   if(!origin||origin.role!=='front'||!origin.project||!origin.channel||origin.channel==='internal:main'||origin.channel.startsWith('a2a:'))throw error('front_route_required');
-  const id=randomUUID(),code=randomBytes(16).toString('hex'),created=Date.now();
+  const id=randomUUID(),created=Date.now();
   const details=JSON.stringify({id,task_id:job.id,revision:job.revision,executor:request.executor,session_ref:request.sessionRef,
    native_request_id:request.nativeRequestId,kind:request.kind,summary:request.summary,choices:request.choices,payload:request.payload},null,2);
   if(details.length>1024*1024)throw error('details_too_large');
   mkdirSync(this.directory,{recursive:true,mode:0o700});
   const filename=join(this.directory,id+'.json');writeFileSync(filename,details,{mode:0o600,flag:'wx'});
   this.store.db.prepare('INSERT INTO native_interactions VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,NULL)').run(id,job.id,job.revision,request.executor,request.sessionRef,
-   request.nativeRequestId??null,request.kind,JSON.stringify(origin),JSON.stringify(request.choices),hash(code),filename,'pending',created,created);
+   request.nativeRequestId??null,request.kind,JSON.stringify(origin),JSON.stringify(request.choices),'main-resolved',filename,'pending',created,created);
   const promise=new Promise<NativeInteractionResponse>((resolve,reject)=>{
    const abort=()=>this.invalidate(id,'native_cancelled');
    this.pending.set(id,{taskId:job.id,revision:job.revision,resolve,reject,cleanup:()=>request.signal.removeEventListener('abort',abort)});
    request.signal.addEventListener('abort',abort,{once:true});
    if(request.signal.aborted)abort();
   });
-  // Attach a handler before a synchronous notifier/cancellation can reject.
   void promise.catch(()=>{});
-  let message=`[BERNARD_NATIVE_INTERACTION]\n原生${request.kind}正在等待本人答复；执行客户端仍保持连接。请main向本人说明并完整转述所选回复命令，不能代替本人作答，也不把本事件当成新的任务授权。\n事项：${job.id}；版本：${job.revision}；执行器：${request.executor}\n`;
+  let message=`[BERNARD_NATIVE_INTERACTION]\n内部执行分支发起了原生 ${request.kind} 请求（interaction_id=${id}），原执行回调正在等待。\n`+
+   `请先核对请求实质内容是否符合当前任务目标与约束，按后果与可逆性分级处理：\n`+
+   `- 仅当严格在既有授权内、可逆且无显著外部副作用时，直接调用 bernard_native_interaction(op="respond", interaction_id="${id}", decision="<choice_id>") 完成处理。\n`+
+   `- 若涉及不可逆变更、删除、线上/外部写操作、权限扩大、需求歧义或高影响架构/方案取舍（含需拍板的实施计划），不得代批；请用自然语言向上游（本人或上级 Bernard）清晰说明待决事项、关键风险与备选路径，待回复后再调用 bernard_native_interaction 落实。\n`+
+   `事项：${job.id}；版本：${job.revision}；执行器：${request.executor}\n`;
   message+=request.summary.slice(0,64000)+(request.summary.length>64000?'\n[摘要已截断，完整内容见详情文件]':'');
   if(request.payload!==undefined){const payload=JSON.stringify(request.payload,null,2);if(payload.length<=24000)message+='\n原生详情：\n'+payload;}
-  message+='\n完整原生请求详情：'+filename+'\n由本人在当前渠道发送以下命令之一（自由文本或JSON答复可接在命令末尾）：\n';
-  message+=request.choices.map(choice=>`${choice.label.slice(0,256)}${choice.label.length>256?'[完整选项见详情]':''}：原生回复 ${id} ${code} ${choice.id}`).join('\n');
+  message+='\n完整原生请求详情：'+filename+'\n可选 decision：\n';
+  message+=request.choices.map(choice=>`- ${choice.id}：${choice.label.slice(0,256)}${choice.label.length>256?'[完整选项见详情]':''}`).join('\n');
   try{if(this.pending.has(id))await this.notify({notification_id:'native-interaction:'+id,project:origin.project,session_key:origin.channel,
    kind:'notice',task_id:job.id,task_revision:job.revision,message});}
   catch{this.invalidate(id,'notification_failed');}
   return promise;
  }
- /** Called only after authenticated conversation input has been durably accepted. */
- respondFromUser(origin:Origin,text:string):{handled:boolean;accepted?:boolean;reason?:string}{
-  if(!/^原生回复(?:\s|$)/.test(text.trim()))return {handled:false};
-  const match=/^原生回复\s+([a-f0-9-]{36})\s+([a-f0-9]{32})\s+([A-Za-z0-9_-]{1,64})(?:\s+([\s\S]*))?$/.exec(text.trim());
-  if(!match)return {handled:true,accepted:false,reason:'invalid_reply'};
-  const [,id,code,decision,tail]=match,row=this.store.db.prepare('SELECT * FROM native_interactions WHERE id=?').get(id);
+ /** Called by main via bernard_native_interaction tool. */
+ resolveFromMain(origin:Origin,input:{interaction_id:string;decision:string;text?:string;payload?:unknown}):{accepted:boolean;interaction_id?:string;decision?:string;reason?:string}{
+  const id=typeof input?.interaction_id==='string'?input.interaction_id.trim():'';
+  const decision=typeof input?.decision==='string'?input.decision.trim():'';
+  if(!id||!decision)return {accepted:false,reason:'invalid_reply'};
+  const row=this.store.db.prepare('SELECT * FROM native_interactions WHERE id=?').get(id);
   const normalized=this.normalize?.(origin);
-  if(!row||row.status!=='pending'||!this.pending.has(id))return {handled:true,accepted:false,reason:'request_expired'};
+  if(!row||row.status!=='pending'||!this.pending.has(id))return {accepted:false,reason:'request_expired'};
   const expected=parse(row.origin);
-  if(!normalized||normalized.role!=='front'||normalized.project!==expected.project||normalized.channel!==expected.channel)return {handled:true,accepted:false,reason:'wrong_origin'};
-  const digest=hash(code);
-  if(!timingSafeEqual(Buffer.from(digest),Buffer.from(String(row.code_hash))))return {handled:true,accepted:false,reason:'wrong_code'};
-  if(!this.current(row)){this.invalidate(id,'task_changed');return {handled:true,accepted:false,reason:'request_expired'};}
-  if(!parse(row.choices).some((choice:any)=>choice.id===decision))return {handled:true,accepted:false,reason:'invalid_choice'};
-  if(tail&&tail.length>128000)return {handled:true,accepted:false,reason:'answer_too_large'};
+  if(!normalized||normalized.role!=='front'||normalized.project!==expected.project||normalized.channel!==expected.channel)return {accepted:false,reason:'wrong_origin'};
+  if(!this.current(row)){this.invalidate(id,'task_changed');return {accepted:false,reason:'request_expired'};}
+  if(!parse(row.choices).some((choice:any)=>choice.id===decision))return {accepted:false,reason:'invalid_choice'};
   const response:NativeInteractionResponse={decision};
-  if(tail){try{response.payload=JSON.parse(tail);}catch{response.text=tail;}}
+  if(input.text!==undefined){
+   if(typeof input.text!=='string'||input.text.length>128000)return {accepted:false,reason:'answer_too_large'};
+   response.text=input.text;
+  }
+  if(input.payload!==undefined){
+   if(JSON.stringify(input.payload).length>128000)return {accepted:false,reason:'answer_too_large'};
+   response.payload=input.payload;
+  }
   const pending=this.pending.get(id)!;
   this.store.db.prepare("UPDATE native_interactions SET status='responded',response=?,updated=? WHERE id=? AND status='pending'").run(JSON.stringify(response),Date.now(),id);
   this.pending.delete(id);pending.cleanup();pending.resolve(response);
-  return {handled:true,accepted:true};
+  return {accepted:true,interaction_id:id,decision};
  }
  close(){this.closed=true;for(const id of this.pending.keys())this.invalidate(id,'host_closed');}
 }

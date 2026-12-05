@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import vm from 'node:vm';
 
+const endpoint={version:1,generation:'0'.repeat(24),advertisedOrigin:'http://127.0.0.1:9830',apiBase:'/api/observer/'+('0'.repeat(24))+'/',instanceName:'Hybrid Super Agent'};
+
 function fixture(){
   const elements = new Map();
   class Element {
@@ -19,8 +21,8 @@ function fixture(){
   for(const match of html.matchAll(/\bid="([^"]+)"/g))elements.set(match[1],new Element());
   for(const kind of ['user','assistant','thinking','tool','system']){const input=elements.get('event-kind-'+kind);input.value=kind;input.checked=['user','assistant'].includes(kind);}
   const document={getElementById:id=>elements.get(id),createElement:()=>new Element(),createTextNode:text=>text,addEventListener(){}};
-  const app=readFileSync(new URL('../public/app.js',import.meta.url),'utf8').replace(/^import .*;\s*$/gm,'').replace(/readToken\(\);\s*if \(state\.token\)[\s\S]*$/,'');
-  const context={document,URLSearchParams,AbortController,Map,Set,Intl,Date,location:{},setInterval(){},setTimeout,clearTimeout,createMemoryView:()=>({}),createFlowsView:()=>({})};
+  const app=readFileSync(new URL('../public/app.js',import.meta.url),'utf8').replace(/^import .*;\s*$/gm,'').replace(/\nconnect\(\);\s*$/,'');
+  const context={document,URL,URLSearchParams,AbortController,Map,Set,Intl,Date,location:{origin:endpoint.advertisedOrigin},__BERNARD_OBSERVER_ENDPOINT__:endpoint,setInterval(){},setTimeout,clearTimeout,createMemoryView:()=>({}),createFlowsView:()=>({})};
   vm.runInNewContext(app+'\nglobalThis.testApp={state,renderFilteredEvents};',context);
   return {elements,...context.testApp};
 }

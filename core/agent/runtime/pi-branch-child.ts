@@ -67,7 +67,7 @@ async function handle(op:string,data:any):Promise<any>{
   const agentDir=process.env.PI_CODING_AGENT_DIR!;
   const settings=JSON.parse(readFileSync(join(agentDir,'settings.json'),'utf8'));
   const runtime=await ModelRuntime.create({allowModelNetwork:false,refreshOnCreate:false,modelsPath:join(agentDir,'models.json'),authPath:join(agentDir,'auth.json')});
-  const model=roleModel(runtime,settings,'branch');
+  const model=roleModel(runtime,settings,'branch',typeof data.model==='string'?data.model:undefined);
   const loader=new DefaultResourceLoader({cwd:data.configCwd,agentDir,noExtensions:true,
    additionalExtensionPaths:[process.env.BERNARD_GUARD_EXTENSION||join(agentDir,'extensions/pi-guard.ts'),toolkitWebSocketPath()],
    noPromptTemplates:true,noThemes:true,settingsManager:SettingsManager.inMemory({}),extensionFactories:[api=>{pi=api;api.on('session_start',(_e,ctx)=>{context=ctx;});}]});

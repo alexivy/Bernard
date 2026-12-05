@@ -44,7 +44,7 @@ with (state/'supervisor.lock').open('w') as lock:
  signal.signal(signal.SIGTERM,stop);signal.signal(signal.SIGINT,stop)
  prefix=home.parent/'usr';env=os.environ.copy();env.update({
   'LD_PRELOAD':str(prefix/'lib/libtermux-exec.so'),'PI_CODING_AGENT_DIR':str(home/'.pi/agent'),'BERNARD_RUN_ROOT':str(workspace),
-  'A2A_SERVER_ENABLED':'false','PI_OFFLINE':'1','BERNARD_ROLE':'worker','BERNARD_MAIN_ONLY':'1','BERNARD_MEM_MEMORY_ROOT':env.get('BERNARD_MEM_MEMORY_ROOT') or str(workspace/'Bernard'),
+  'PI_OFFLINE':'1','BERNARD_ROLE':'worker','BERNARD_MAIN_ONLY':'1','BERNARD_MEM_MEMORY_ROOT':env.get('BERNARD_MEM_MEMORY_ROOT') or str(workspace/'Bernard'),
   'NODE_OPTIONS':'--require='+str(source/'platform/termux/node.cjs'),
  })
  try:

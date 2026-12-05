@@ -8,6 +8,7 @@ import {ExecutionContexts} from './execution-context.ts';
 import {Artifacts,type ArtifactCandidate} from './artifacts.ts';
 import {enqueueBranchNotice} from './branch-notices.ts';
 import {NOTICE_TEXT_LIMIT,validateNoticeText,snapshotAttachments} from './notice-contract.ts';
+import {recordBranchActivity} from './display-events.ts';
 
 export type BranchReport={kind:'progress'|'question'|'complete'|'failed'|'artifact';message:string;background?:string;phase?:string;candidate?:ArtifactCandidate;attachments?:{kind:'image'|'file';path:string;name?:string}[]};
 export type MessageContext={related?:string[];origin?:any};
@@ -42,8 +43,10 @@ export class BranchReportHost {
       const current=this.store.get(job.id);
       if(current?.status!=='running'||current.revision!==job.revision)throw Error('分支要求已变化，请停止旧执行。');
       if(!sessionRef||current.session_file!==sessionRef)throw Error('branch_report_session_mismatch');
-      const saved=this.store.db.prepare('INSERT INTO branch_reports VALUES(?,?,?,?,?,?)').run(job.id,job.revision,report.kind,report.message,report.phase||'',Date.now());
+      const created=Date.now(),saved=this.store.db.prepare('INSERT INTO branch_reports VALUES(?,?,?,?,?,?)').run(job.id,job.revision,report.kind,report.message,report.phase||'',created);
       new ExecutionContexts(this.store.db).recordReport(job.id,job.revision,Number(saved.lastInsertRowid));
+      const display=report.kind==='question'?{action:'waiting_input' as const,text:'Branch 正在等待输入'}:report.kind==='artifact'?{action:'artifact' as const,text:'Branch 提交了候选产物，等待 main 审阅'}:{action:'progress' as const,text:'Branch 提交了新的进展，等待 main 审阅'};
+      recordBranchActivity(this.store.db,{eventId:'branch:report:'+key,taskId:job.id,revision:job.revision,displayText:display.text,action:display.action,createdAt:new Date(created).toISOString()});
       const artifact=report.candidate?this.artifacts.saveBranch(current,report.candidate,key):undefined;
       let notice=report;
       if(artifact){

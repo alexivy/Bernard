@@ -12,8 +12,8 @@ const transportSession = 'codex-mcp-connection:' + randomUUID();
 const str = { type: 'string' }, offset = { type: 'integer', minimum: 0 };
 const schema = (properties, required) => ({ type: 'object', properties, required, additionalProperties: false });
 export const TOOLS = [
-  { name: 'tada_tasks', description: '现有事项入口。policy读取约束；query搜索；read分页读取；submit提交完整明确事项，配置的执行器由此上级接入端指定，sRouter只原样选路。submit需要Hook返回的当前turn_ref。受理不等于完成。',
-    inputSchema: schema({ op: { enum: ['query','read','submit','policy'] }, query: str, read_task: str, message: str, title:str,executor:str,native_options:{type:'object',additionalProperties:true},cwd:str,operation:{enum:['start','update','pause','resume','cancel']},offset, turn_ref: str }, ['op']),
+  { name: 'tada_tasks', description: '现有事项入口。policy读取约束；query搜索；read分页读取；submit直接向broker提交完整明确事项并同步校验准入（续办已有事项填task_id，可选expected_revision）。submit需要Hook返回的当前turn_ref。受理不等于完成。',
+    inputSchema: schema({ op: { enum: ['query','read','submit','policy'] }, query: str, read_task: str, message: str, title:str, task_id:str, expected_revision:{type:'integer',minimum:1}, executor:str,native_options:{type:'object',additionalProperties:true},cwd:str,operation:{enum:['start','update','pause','resume','cancel']},offset, turn_ref: str }, ['op']),
     annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: false } },
   ...toolCatalog,
 ];

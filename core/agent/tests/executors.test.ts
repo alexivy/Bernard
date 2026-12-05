@@ -86,7 +86,7 @@ test('async native evidence and non-file references recover ACK before task canc
  const registry=new ExecutorRegistry(f.store,{default_executor:'synthetic',allowed_branch_executors:['synthetic']}).register('synthetic',fakeAdapter({
   beginBatch:ds=>({ids:ds.map(d=>d.delivery_id)}),inspectDelivery:async(d,batch)=>{scans++;assert(batch.ids.includes(d.delivery_id));return proof;},
   acceptDelivery:async()=>{accepts++;return 'inflight';},deliveryState:()=>1}));
- const runtime=new TeamRuntime(f.store,{} as any,{kick(){},occupiedSlots:0,maxConcurrent:3} as any,registry);
+ const runtime=new TeamRuntime(f.store,{kick(){},occupiedSlots:0,maxConcurrent:3} as any,registry);
  try{
   registry.resolveExecutor(f.job.id);f.store.setSession(f.job.id,'native:opaque');const d=f.delivery();
   f.store.db.prepare('UPDATE team_deliveries SET target_session=? WHERE delivery_id=?').run('native:opaque',d.delivery_id);
@@ -101,7 +101,7 @@ test('uncertain native evidence blocks instead of sending the message again',asy
  const f=fixture();let accepts=0;
  const registry=new ExecutorRegistry(f.store,{default_executor:'synthetic',allowed_branch_executors:['synthetic']}).register('synthetic',fakeAdapter({
   inspectDelivery:async()=>{throw Error('native_receipt_uncertain');},acceptDelivery:async()=>{accepts++;return 'inflight';}}));
- const runtime=new TeamRuntime(f.store,{} as any,{kick(){}} as any,registry);
+ const runtime=new TeamRuntime(f.store,{kick(){}} as any,registry);
  try{registry.resolveExecutor(f.job.id);const d=f.delivery();await (runtime as any).deliver({...d,target_session:'native:opaque'});
   const row=f.store.db.prepare('SELECT status,blocked_reason FROM team_deliveries').get()!;assert.equal(row.status,'blocked');assert.equal(row.blocked_reason,'session_evidence_unavailable');assert.equal(accepts,0);
  }finally{await runtime.close();f.store.close();}
@@ -126,7 +126,7 @@ for(const stage of ['missing binding','unavailable selection','session hook','ba
  if(stage==='unavailable selection')f.store.db.prepare('UPDATE team_deliveries SET executor=NULL WHERE delivery_id=?').run(broken.delivery_id);
  f.team.acceptPlan(message,{deliveries:[{target_kind:'task',target_id:healthy.id,target_revision:1,executor:'healthy',target_session:'opaque:healthy',background:'authorized work',message:'already received'}],task_actions:[]},'router',{});
  f.store.dispatch([{op:'cancel',task_id:healthy.id}]);
- const runtime=new TeamRuntime(f.store,{snapshot:()=>[]} as any,{kick(){},occupiedSlots:0,maxConcurrent:3} as any,registry);
+ const runtime=new TeamRuntime(f.store,{kick(){},occupiedSlots:0,maxConcurrent:3} as any,registry);
  try{
   assert.doesNotThrow(()=>runtime.kick());
   const deadline=Date.now()+1000;while(f.store.db.prepare('SELECT status FROM team_deliveries WHERE message_id=?').get(message)?.status!=='delivered'){
@@ -162,7 +162,7 @@ for(const executorId of ['synthetic','claude-fixture'])test(executorId+' uses op
   inspectDelivery:async d=>{checked=d.target_session;return nativeProof;},
   acceptDelivery:async()=>{sent++;return 'inflight';},
  }));
- const runtime=new TeamRuntime(f.store,{} as any,{kick(){},occupiedSlots:0,maxConcurrent:3} as any,registry);
+ const runtime=new TeamRuntime(f.store,{kick(){},occupiedSlots:0,maxConcurrent:3} as any,registry);
  try{
   registry.resolveExecutor(f.job.id);f.store.setSession(f.job.id,oldRef);const d=f.delivery();
   f.store.db.prepare('UPDATE team_deliveries SET target_session=? WHERE delivery_id=?').run(oldRef,d.delivery_id);
@@ -211,7 +211,7 @@ test('a lazy Claude fixture without a native ACK hook uses the generic receipt l
  const f=fixture('claude-fixture'),proof={executor:'claude-fixture',evidence:{anchor:'opaque-native-confirmation'}};let loads=0;
  const adapter=lazyExecutor(async()=>{loads++;return fakeAdapter({inspectDelivery:async()=>proof});});
  const registry=new ExecutorRegistry(f.store,{default_executor:'claude-fixture',allowed_branch_executors:['claude-fixture']}).register('claude-fixture',adapter);
- const runtime=new TeamRuntime(f.store,{} as any,{kick(){}} as any,registry);
+ const runtime=new TeamRuntime(f.store,{kick(){}} as any,registry);
  try{
   registry.resolveExecutor(f.job.id);const d=f.delivery();f.store.setSession(f.job.id,'opaque:claude-session');
   f.store.db.prepare('UPDATE team_deliveries SET target_session=? WHERE delivery_id=?').run('opaque:claude-session',d.delivery_id);

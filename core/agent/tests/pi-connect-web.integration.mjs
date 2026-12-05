@@ -10,17 +10,18 @@ import {mkdtempSync,writeFileSync,readFileSync,existsSync} from 'node:fs';
 import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import WebSocket from 'ws';
-import {fakeResponses} from './fake-responses.ts';
+import {fakeResponses,mainReply} from './fake-responses.ts';
 
 const repo=fileURLToPath(new URL('../../../',import.meta.url)).replace(/\/$/,''),root=mkdtempSync('/private/tmp/pcweb-');
 const delay=ms=>new Promise(r=>setTimeout(r,ms));
 async function until(fn){const deadline=Date.now()+45000;while(!await fn()){if(Date.now()>deadline)throw Error('deadline; root='+root);await delay(40);}}
 async function port(){const s=createServer();await new Promise(r=>s.listen(0,'127.0.0.1',r));const p=s.address().port;await new Promise(r=>s.close(r));return p;}
 let approvedAttachment;
-const model=await fakeResponses((_payload,index)=>{
- if(index===1)return {tool:{name:'bernard_main_actions',args:{attachment_ids:approvedAttachment?[approvedAttachment]:[]}}};
- if(index>1)return {text:'web-background-ok'};
- return {text:'web-adapter-ok'};
+const model=await fakeResponses(payload=>{
+ const userIndex=payload.input.findLastIndex(item=>item.role==='user');
+ const review=JSON.stringify(payload.input[userIndex]).includes('[BERNARD_MAIN_EVENT]');
+ if(review&&!payload.input.slice(userIndex+1).some(item=>item.name==='bernard_main_actions'))return {tool:{name:'bernard_main_actions',args:{attachment_ids:approvedAttachment?[approvedAttachment]:[]}}};
+ return mainReply(payload,review?'web-background-ok':'web-adapter-ok');
 });
 const web=await port(),bridge=await port(),webhook=await port(),token='synthetic-web-token';
 writeFileSync(join(root,'.env'),Object.entries({BERNARD_BASE_URL:model.baseUrl,BERNARD_MODEL:'test',BERNARD_API_KEY:'synthetic',BERNARD_THINKING:'off',BERNARD_WEB_TOKEN:token,BERNARD_WEB_PORT:String(web),BERNARD_BRIDGE_PORT:String(bridge),

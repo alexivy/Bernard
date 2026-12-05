@@ -4,7 +4,7 @@ import {validateNoticeText} from './notice-contract.ts';
 
 export type TeamInput={producer_key:string;source_event_key?:string;sender_kind:'main'|'branch'|'broker';source_task_id?:string;source_revision?:number;execution_context_id?:string;origin:Record<string,unknown>;kind:string;background:string;message:string;attachments?:any[];in_reply_to?:string;related_message_ids?:string[];dispatch_class?:'internal_unrouted'|'internal_bound'|'external';trusted_target?:any};
 export type TeamDelivery={target_kind:'main'|'task';target_id:string;target_revision?:number;target_session?:string;executor?:string;reply_to_message_id?:string;background:string;message:string;attachments?:any[];depends_on_op?:string};
-export type TeamPlan={deliveries:TeamDelivery[];task_actions:any[];no_delivery_reason?:string;based_on?:Record<string,number>;ihub_receipt?:string|string[];routing_reason?:string};
+export type TeamPlan={deliveries:TeamDelivery[];task_actions:any[];no_delivery_reason?:string;based_on?:Record<string,number>;routing_reason?:string};
 const json=(v:any)=>JSON.stringify(v);
 const parse=(v:any)=>JSON.parse(String(v));
 // Stable structural encoding: object property order is not part of identity.
@@ -108,7 +108,7 @@ export class TeamMessages{
     const r=this.db.prepare('INSERT INTO team_deliveries(message_id,plan_id,target_kind,target_id,target_revision,target_session,executor,reply_to_message_id,background,message,attachments,depends_on_op,receiver_key,created,updated) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)').run(id,planId,d.target_kind,d.target_id,d.target_revision||null,d.target_session||null,d.executor||null,d.reply_to_message_id||null,d.background,d.message,json(d.attachments||[]),d.depends_on_op||null,randomUUID(),now,now);
     const delivery=Number(r.lastInsertRowid);this.db.prepare('UPDATE team_deliveries SET receiver_key=? WHERE delivery_id=?').run('team-delivery:'+delivery,delivery);
    }
-   this.db.prepare('UPDATE team_messages SET route_status=?,error=NULL,updated=? WHERE message_id=?').run(plan.deliveries.length||plan.task_actions.length||plan.ihub_receipt||externalRef?'routed':'no_delivery',now,id);
+   this.db.prepare('UPDATE team_messages SET route_status=?,error=NULL,updated=? WHERE message_id=?').run(plan.deliveries.length||plan.task_actions.length||externalRef?'routed':'no_delivery',now,id);
    return planId;
   });
  }

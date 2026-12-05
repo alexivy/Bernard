@@ -1,3 +1,4 @@
+import {mockMainPublication} from '../../../core/agent/tests/mock-main-publication.ts';
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {createServer} from 'node:net';
@@ -9,6 +10,7 @@ import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {MainIngress} from '../../../core/agent/runtime/main-ingress.ts';
 import {createBranchActivity} from '../../../core/agent/runtime/branch-activity.ts';
+import {resolveRuntimeSnapshot} from '../../../core/agent/runtime/runtime-profiles.ts';
 import {Controller} from '../../../core/agent/src/controller.ts';
 import {TaskStore} from '../../../core/agent/src/store.ts';
 import {createCatalog} from '../lib/catalog.mjs';
@@ -21,19 +23,20 @@ test('real ingress survives lost Webchat HTTP response, gateway restart and offl
   const db=new DatabaseSync(join(root,'.bernard/agent/tasks.sqlite'));db.exec('PRAGMA journal_mode=WAL;');
   const token='synthetic-webchat-ingress-token-123456',path=join(root,'.bernard/agent/broker.sock');
   let calls=0,externalDeliveries=0,release;const gate=new Promise(resolve=>{release=resolve;});
+  const subject='a'.repeat(64);let binding;
   const runner={async state(){return {};},async control(){return {data:{}};},async close(){},async run(command,event){
     calls++;event({type:'agent_start'});if(calls===1)await gate;
     const text=command.message.includes('[BERNARD_MAIN_EVENT]')?'合成后台结果':'合成回复：第一次输入';
-    event({type:'agent_end',messages:[{role:'assistant',content:[{type:'text',text}],stopReason:'stop'}]});return text;
+    event({type:'agent_end',messages:[{role:'assistant',content:[{type:'text',text}],stopReason:'stop'}]});return mockMainPublication(ingress,binding,text);
   }};
-  const ingress=new MainIngress({root,db,token,project:'bernard',routes:[{channel:'webchat:bernard',origin:'webchat:bernard',delivery:'catalog'}],runner,prepare(){},deliver:async()=>{externalDeliveries++;throw Error('pcon must not receive Webchat output');}});
+  const ingress=new MainIngress({root,db,token,project:'bernard',routes:[{channel:'webchat:bernard',origin:'webchat:bernard',delivery:'catalog'}],webInput:{authority:()=>({subject})},runner,prepare(_r,_p,turn){binding=turn.execution;ingress.executionContexts.assembled(binding.id,'fixture-main',binding.id,true);},deliver:async()=>{externalDeliveries++;throw Error('pcon must not receive Webchat output');}});
   const native=createServer(socket=>{socket.on('error',()=>{});const first=createInterface({input:socket});first.once('line',line=>{first.close();ingress.attach(socket,JSON.parse(line));});});
   await new Promise(resolve=>native.listen(path,resolve));
   const loadConfig=()=>({project:'bernard',channel:'webchat:bernard',broker_socket:path,ingress_token:token});
   let app;
   async function start(){
     const sender=createBrokerClient({loadConfig,retryMs:10});
-    app=createWebchatServer({catalog:createCatalog(root),sender,instanceId:'synthetic-e2e',token:'synthetic-browser-access-token-00000000'});
+    app=createWebchatServer({catalog:createCatalog(root,{attachmentSubject:subject}),attachmentSubject:subject,sender,instanceId:'synthetic-e2e',token:'synthetic-browser-access-token-00000000'});
     await new Promise(resolve=>app.server.listen(0,'127.0.0.1',resolve));
     const url='http://127.0.0.1:'+app.server.address().port;
     const response=await fetch(url+'/api/login',{method:'POST',headers:{origin:url,'content-type':'application/json'},body:JSON.stringify({token:app.token})});
@@ -57,7 +60,8 @@ test('real ingress survives lost Webchat HTTP response, gateway restart and offl
     await app.close();release();
     await wait(()=>Number(db.prepare('SELECT approved FROM main_turns WHERE id=?').get(request)?.approved)>0);
     // No browser and no Webchat process are running when a background result is approved.
-    ingress.enqueue({notification_id:'synthetic-background',project:'bernard',session_key:'webchat:bernard',kind:'completed',message:'合成内部事实'});
+    const task=randomUUID();db.prepare('INSERT INTO execution_tasks(context_id,task_id,revision) VALUES(?,?,1)').run(request,task);
+    ingress.enqueue({task_id:task,task_revision:1,notification_id:'synthetic-background',project:'bernard',session_key:'webchat:bernard',kind:'completed',message:'合成内部事实'});
     await wait(()=>calls===2&&db.prepare("SELECT 1 FROM main_turns WHERE kind='review' AND approved>0").get());
     browser=await start();
     const recovered=await browser.get('/api/messages');
@@ -76,21 +80,37 @@ test('real ingress survives lost Webchat HTTP response, gateway restart and offl
   }finally{release();await app?.close();await ingress.close();await new Promise(resolve=>native.close(resolve));db.close();}
 });
 
+test('branch activity reports explicit unknown and not reported runtime fields when no immutable snapshot exists',()=>{
+  const root=mkdtempSync(join(tmpdir(),'bernard-webchat-runtime-missing-')),store=new TaskStore(join(root,'tasks.sqlite'),root,root),{db}=store;
+  try{
+    db.exec(`CREATE TABLE main_turns(id TEXT PRIMARY KEY,route TEXT,kind TEXT,payload TEXT,status TEXT,created INTEGER,approved INTEGER DEFAULT 0);
+      CREATE TABLE execution_contexts(id TEXT PRIMARY KEY,ended INTEGER,mode TEXT,run_status TEXT,origin TEXT);`);
+    const [task]=store.dispatch([{op:'start',title:'Missing runtime',instruction:'Synthetic requirement'}]);
+    db.prepare('INSERT INTO task_origins VALUES(?,?)').run(task.id,JSON.stringify({role:'front',project:'bernard',channel:'webchat:bernard'}));
+    assert(store.claim(task.id,task.revision));
+    const read=createBranchActivity(db,()=>[{id:task.id,revision:task.revision}],()=>false);
+    const row=read({project:'bernard',channel:'webchat:bernard',session:'synthetic-session'},true,[]).rows[0];
+    assert.deepEqual(row.runtime,{executor:'unknown',model:'not reported',reasoning:'not reported',reasoning_semantics:'not_reported'});
+  }finally{store.close();}
+});
+
 test('branch activity uses live work and separately approved same-source text, with session-bound terminal continuity',async()=>{
-  const root=mkdtempSync(join(tmpdir(),'bernard-webchat-activity-'));
+  const root=mkdtempSync('/tmp/bwa-');
   const store=new TaskStore(join(root,'.bernard/agent/tasks.sqlite'),root,root),{db}=store;
   const path=join(root,'.bernard/agent/broker.sock'),token='synthetic-branch-activity-capability';
   const owner={role:'front',project:'bernard',channel:'webchat:bernard'};
   const review=Promise.withResolvers(),worker=Promise.withResolvers(),completed=Promise.withResolvers();
   let waiting=false,reviewStarted=false;
-  const runner={async state(){return {};},async control(){return {};},async close(){},async run(){reviewStarted=true;await review.promise;return 'Approved task update';}};
-  const ingress=new MainIngress({root,db,token,project:owner.project,routes:[{channel:owner.channel,origin:owner.channel,delivery:'catalog'}],runner,prepare(){},async deliver(){throw Error('not a catalog delivery');}});
+  const subject='b'.repeat(64);let binding,turnInfo;
+  const runner={async state(){return {};},async control(){return {};},async close(){},async run(){if(turnInfo.mode==='user')return mockMainPublication(ingress,binding,'Task accepted');reviewStarted=true;await review.promise;return mockMainPublication(ingress,binding,'Approved task update');}};
+  const ingress=new MainIngress({root,db,token,project:owner.project,routes:[{channel:owner.channel,origin:owner.channel,delivery:'catalog'}],webInput:{authority:()=>({subject})},runner,prepare(_r,_p,turn){turnInfo=turn;binding=turn.execution;ingress.executionContexts.assembled(binding.id,'fixture-main',binding.id,true);},async deliver(){throw Error('not a catalog delivery');}});
   const controller=new Controller(store,()=>worker.promise,1);
   ingress.setBranchActivity(createBranchActivity(db,()=>controller.executingTasks(),()=>waiting));
   const native=createServer(socket=>{socket.on('error',()=>{});const first=createInterface({input:socket});first.once('line',line=>{first.close();ingress.attach(socket,JSON.parse(line));});});
   await new Promise(resolve=>native.listen(path,resolve));
   let config={project:owner.project,channel:owner.channel,broker_socket:path,ingress_token:token};
-  const app=createWebchatServer({catalog:createCatalog(root),sender:createBrokerClient({loadConfig:()=>config,retryMs:10}),instanceId:'synthetic-activity',token:'synthetic-browser-access-token-00000000'});
+  const sender=createBrokerClient({loadConfig:()=>config,retryMs:10});
+  const app=createWebchatServer({catalog:createCatalog(root,{attachmentSubject:subject}),attachmentSubject:subject,sender,instanceId:'synthetic-activity',token:'synthetic-browser-access-token-00000000'});
   await new Promise(resolve=>app.server.listen(0,'127.0.0.1',resolve));
   const url='http://127.0.0.1:'+app.server.address().port;
   const request=async(cookie,query='')=>fetch(url+'/api/branch-activity'+query,{headers:cookie?{cookie}:{}});
@@ -106,8 +126,15 @@ test('branch activity uses live work and separately approved same-source text, w
     const cookie=await login(),otherSession=await login();
     await wait(async()=>(await (await fetch(url+'/api/health',{headers:{cookie}})).json()).connection.connected);
     const [task,queued]=store.dispatch(['Visible title','Queued title'].map(title=>({op:'start',title,instruction:'Private instructions'})));
+    const runtime=resolveRuntimeSnapshot({version:1,defaults:{},profiles:{},catalog_digest:'synthetic-runtime'},
+      {model:'claude-opus-synthetic',reasoning_level:'high'},'claude-code',{binding_revision:task.revision,operation_revision:'synthetic-operation'});
+    db.prepare('INSERT INTO task_executors VALUES(?,?)').run(task.id,'claude-code');
+    db.prepare('INSERT INTO task_runtime_snapshots VALUES(?,?,?,?,?)').run(task.id,task.revision,'claude-code',JSON.stringify(runtime),Date.now());
     const bind=db.prepare('INSERT INTO task_origins VALUES(?,?)');
     bind.run(task.id,JSON.stringify(owner));bind.run(queued.id,JSON.stringify(owner));
+    const parent=randomUUID(),submission=await fetch(url+'/api/messages',{method:'POST',headers:{origin:url,cookie,'content-type':'application/json'},body:JSON.stringify({id:parent,text:'Synthetic parent input'})});
+    assert.equal(submission.status,200);await wait(()=>Number(ingress.status(parent)?.approved)>0);
+    db.prepare('INSERT INTO execution_tasks(context_id,task_id,revision) VALUES(?,?,?)').run(parent,task.id,task.revision);
     const claimed={id:task.id,revision:task.revision};
     // Mark the visible task as the oldest so it claims the only slot.
     db.prepare('UPDATE tasks SET created=0 WHERE id=?').run(task.id);
@@ -117,17 +144,23 @@ test('branch activity uses live work and separately approved same-source text, w
     await wait(()=>[...controller.executingTasks()].some(row=>row.id===claimed.id));
     assert.deepEqual((await get(cookie)).rows,[]);assert.equal((await get(cookie)).count,1);
     const {rows:[row]}=await get(cookie,'?panel=open');
-    assert.deepEqual(row,{key:row.key,title:'Visible title',status:'running',update:null});
+    assert.equal(row.title,'Visible title');assert.equal(row.status,'running');
+    assert.deepEqual(row.runtime,{executor:'claude-code',model:'claude-opus-synthetic',reasoning:'high',reasoning_semantics:'frozen_configured'});
+    assert.equal(row.latest.activity.category,'activity');assert.equal(row.latest.activity.visibility,'current_user');assert.equal(row.latest.activity.revision,task.revision);
+    assert.equal(row.latest.activity.branch_id,task.id);assert.equal(row.latest.activity.instance_id,'synthetic-activity');assert.equal(row.latest.activity.display_text,'Branch 正在执行任务');
+    assert.equal(row.latest.human_text,null);
     const watch='?panel=open&watch='+row.key;
     waiting=true;assert.equal((await get(cookie,watch)).count,0);assert.deepEqual((await get(cookie,watch)).rows,[]);waiting=false;
     ingress.enqueue({notification_id:'synthetic-task-update',project:owner.project,session_key:owner.channel,kind:'progress',task_id:task.id,task_revision:task.revision,message:'Raw branch report to exclude'});
     await wait(()=>reviewStarted);
-    assert.equal((await get(cookie,watch)).rows[0].update,null);
+    const pendingReview=(await get(cookie,watch)).rows[0].latest;
+    assert.equal(pendingReview.activity.display_text,'Branch 提交了新的进展，等待 main 审阅');assert.equal(pendingReview.human_text,null);
+    assert.doesNotMatch(JSON.stringify(pendingReview),/Raw branch report to exclude|Private result file body/);
     review.resolve();
     await wait(()=>db.prepare("SELECT 1 FROM execution_contexts WHERE mode='review' AND run_status='completed'").get());
-    const approved=(await get(cookie,watch)).rows[0].update;
-    assert.equal(approved.text,'Approved task update');assert.ok(Number.isFinite(Date.parse(approved.at)));
-    assert.equal((await get(otherSession,watch)).rows[0].update,null);
+    const approved=(await get(cookie,watch)).rows[0].latest.human_text;
+    assert.equal(approved.category,'human_text');assert.equal(approved.visibility,'current_user');assert.equal(approved.instance_id,'synthetic-activity');assert.equal(approved.display_text,'Approved task update');assert.equal(approved.revision,task.revision);assert.ok(Number.isFinite(Date.parse(approved.created_at)));
+    assert.equal((await get(otherSession,watch)).rows[0].latest.human_text.display_text,'Approved task update');
     // Neither an unrelated authorized review nor approved text on another
     // source may be attached just because its task title is visible here.
     for(const [index,source] of [{task_revision:task.revision+1},{project:'other-project'},{session_key:'feishu:synthetic'}].entries()){
@@ -137,7 +170,7 @@ test('branch activity uses live work and separately approved same-source text, w
       db.prepare("INSERT INTO main_turns(id,route,kind,payload,status,created,approved) VALUES(?,?,'review',?,'delivered',?,?)")
         .run(id,owner.channel,JSON.stringify({notice:{task_id:task.id,task_revision:task.revision,project:owner.project,session_key:owner.channel,kind:'progress',...source},decision:{send:true,message:'Unrelated approved update'}}),Date.now(),100+index);
     }
-    assert.deepEqual((await get(cookie,watch)).rows[0].update,approved);
+    assert.deepEqual((await get(cookie,watch)).rows[0].latest.human_text,approved);
     const changeOwner=db.prepare('UPDATE task_origins SET origin=? WHERE task_id=?');
     changeOwner.run(JSON.stringify({...owner,project:'other-project'}),task.id);
     assert.equal((await get(cookie,watch)).count,0);assert.deepEqual((await get(cookie,watch)).rows,[]);
@@ -146,8 +179,14 @@ test('branch activity uses live work and separately approved same-source text, w
     db.prepare('UPDATE tasks SET status=? WHERE id=?').run('paused',queued.id);
     completed.resolve('Private result file body');await controller.idle();
     assert.equal((await get(cookie,watch)).count,0);
-    assert.deepEqual((await get(cookie,watch)).rows,[{...row,status:'completed',update:approved}]);
+    const terminal=(await get(cookie,watch)).rows[0];assert.equal(terminal.status,'completed');
+    assert.equal(terminal.latest.activity.display_text,'Branch 已完成执行，等待 main 审阅');assert.deepEqual(terminal.latest.human_text,approved);
+    assert.doesNotMatch(JSON.stringify(terminal),/Private result file body|Raw branch report to exclude/);
     assert.deepEqual((await get(cookie,'?panel=open')).rows,[]);
+    store.dispatch([{op:'cancel',task_id:task.id}]);
+    const cancelled=(await get(cookie,watch)).rows[0];assert.equal(cancelled.status,'cancelled');assert.equal(cancelled.latest.activity.action,'cancelled');assert.equal(cancelled.latest.activity.display_text,'Branch 已停止');assert.deepEqual(cancelled.latest.human_text,approved);
+    store.dispatch([{op:'update',task_id:task.id,instruction:'Synthetic next revision'}]);
+    assert.deepEqual((await get(cookie,watch)).rows,[]);
     assert.deepEqual((await get(otherSession,watch)).rows,[]);
     db.prepare('UPDATE task_origins SET origin=? WHERE task_id=?').run(JSON.stringify({...owner,channel:'feishu:synthetic'}),task.id);
     assert.deepEqual((await get(cookie,watch)).rows,[]);

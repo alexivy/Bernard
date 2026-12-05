@@ -1,89 +1,77 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {MainStream} from '../runtime/main-stream.ts';
-import {installMainReply} from '../runtime/main-reply-extension.ts';
-import {conversationFrame} from '../runtime/conversation-protocol.ts';
+import {MainActivity} from '../runtime/main-activity.ts';
+import {MainPublication} from '../runtime/main-publication.ts';
 import {randomUUID} from 'node:crypto';
-
 const id=randomUUID();
-function stream(preview=true){const s=new MainStream(preview),events:any[]=[];s.subscribe(e=>events.push(e));s.begin(id);return {s,events,p:(action:string,extra:any={})=>s.publish(id,{action,input_version:1,...extra})};}
-test('strict mode exposes fixed activity only, never raw deltas/arguments/errors; settled is not approval',()=>{
- const {s,events}=stream(false);
- for(const type of ['thinking_delta','text_delta','toolcall_delta'])s.activity({type:'message_update',assistantMessageEvent:{type,delta:'PRIVATE'}});
- s.activity({type:'tool_execution_start',toolCallId:'a',args:{secret:'PRIVATE'}});
- s.activity({type:'tool_execution_start',toolCallId:'b',args:'PRIVATE'});
- s.activity({type:'tool_execution_end',toolCallId:'a',result:'PRIVATE'});assert.equal(s.snapshot().current.state,'tool');
- s.activity({type:'tool_execution_end',toolCallId:'b',result:'PRIVATE'});
- s.activity({type:'auto_retry_start',errorMessage:'PRIVATE'});s.activity({type:'agent_end',messages:[{text:'PRIVATE'}]});
- s.activity({type:'agent_settled'});assert.equal(s.snapshot().current.state,'settled');assert.equal(s.finalText(id,'approved'),'approved');
- assert(!JSON.stringify(events).includes('PRIVATE'));assert.throws(()=>s.publish(id,{action:'select',mode:'speak',input_version:1}));
- for(const type of ['thinking_delta','toolcall_delta'])assert.notEqual(conversationFrame({type:'message_update',assistantMessageEvent:{type,delta:'PRIVATE'}}).text,'PRIVATE');
-});
-test('explicit boundary streams before approval, corrects final content, withholds split NO_REPLY, seals once',()=>{
- const {s,events,p}=stream();assert.throws(()=>p('delta',{text:'PRIVATE'}));p('select',{mode:'speak'});p('open');p('start');
- for(const text of ['N','O_','REPLY',' '])p('delta',{text});assert(!JSON.stringify(events).includes('NO_REPLY'));
- p('replace',{text:'Hello'});assert.equal(s.snapshot().current.draft,'Hello');assert(!events.some(e=>e.event==='reply.commit'));
- p('delta',{text:' world'});assert.equal(events.at(-1).event,'reply.delta');p('end',{text:'Hello corrected'});assert.throws(()=>s.finalText(id,'Hello corrected'));p('seal',{text:'Hello corrected'});
- assert.throws(()=>s.finalText(id,'Hello world'));assert.equal(s.finalText(id,'Hello corrected'),'Hello corrected');
- s.complete(id,true);assert.equal(s.snapshot().current.draft,undefined);assert.throws(()=>p('delta',{text:'late'}));
- const silent=stream();silent.p('select',{mode:'silent'});assert.equal(silent.s.finalText(id,'private pre-tool explanation'),'NO_REPLY');
-});
-test('input changes, retries, failures, bounds and foreign execution cannot revive drafts',()=>{
- const {s,p}=stream();p('select',{mode:'speak'});p('open');p('start');p('delta',{text:'draft'});s.invalidateInput(id,2);
- assert.equal(s.snapshot().current.draft,undefined);assert.throws(()=>p('delta',{text:'late'}));assert.throws(()=>s.finalText(id,'draft'));
- const next=randomUUID();s.begin(next);s.complete(id,false);assert.equal(s.snapshot().current.execution_id,next);assert.equal(s.snapshot().current.state,'queued');
- assert.throws(()=>s.publish(id,{action:'open',input_version:1}));
- const huge=stream();huge.p('select',{mode:'speak'});huge.p('open');huge.p('start');assert.throws(()=>huge.p('delta',{text:'x'.repeat(128001)}));
+test('受众一致的审阅只发一次粗粒度状态，原生事件、旧回调和私有标识不进入快照',()=>{
+ const s=new MainActivity('epoch',()=>undefined),frames:any[]=[];s.subscribe(e=>frames.push(e));s.begin('private-review-id',true,undefined);
+ for(const frame of [{type:'tool_execution_start',toolName:'secret-name',toolCallId:'secret-id'},{type:'message_update',assistantMessageEvent:{type:'thinking_delta',delta:'secret-body'}},{type:'agent_settled'}])s.observe('private-review-id',frame);
+ s.finish('stale','failed');assert.equal(s.snapshot().current?.state,'background_processing');assert.equal(frames.length,2);
+ s.finish('private-review-id','approved');assert.equal(frames.length,3);assert.equal(frames[2].current,null);assert.doesNotMatch(JSON.stringify(frames),/private-review-id|secret-|tool_execution/);
 });
 
-test('only current verified input context can reopen a fresh body and silence cannot cross versions',()=>{
- const {s,p}=stream();p('select',{mode:'silent'});s.invalidateInput(id,2);
- assert.throws(()=>s.contextInput(id,1));assert.throws(()=>s.finalText(id,'unverified'));
- s.contextInput(id,2);
- const current=(action:string,extra:any={})=>s.publish(id,{action,input_version:2,...extra});
- assert.throws(()=>p('select',{mode:'speak'}));current('select',{mode:'speak'});current('open');current('start');current('delta',{text:'version two'});
- current('end',{text:'version two'});current('seal',{text:'version two'});assert.equal(s.finalText(id,'version two'),'version two');
- assert.equal(s.snapshot().current.input_version,2);
+test('current-user main activity exposes only allowlisted tool metadata and survives terminal settlement',()=>{
+ const s=new MainActivity('epoch',()=> 'synthetic-subject'),frames:any[]=[];s.subscribe(e=>frames.push(e));s.begin('synthetic-request',false,'synthetic-subject');
+ s.observe('synthetic-request',{type:'message_update',assistantMessageEvent:{type:'thinking_delta',delta:'PRIVATE_CHAIN_OF_THOUGHT'}});
+ assert.equal(s.snapshot().current?.activity,undefined);
+ s.observe('synthetic-request',{type:'tool_execution_start',toolName:'Read',toolCallId:'private-call',args:{token:'PRIVATE_TOKEN'}});
+ const running=s.snapshot().current!;assert.ok(running.activity);
+ const createdAt=running.activity.created_at;
+ assert.deepEqual(running.activity,{category:'activity',visibility:'current_user',event_id:'synthetic-request:1:1',order:1,revision:1,execution_id:'synthetic-request',display_text:'正在调用工具 Read',action:'tool',tool:{name:'Read',state:'running'},created_at:createdAt});
+ assert.ok(Number.isFinite(Date.parse(createdAt)));
+ assert.doesNotMatch(JSON.stringify(frames),/PRIVATE_CHAIN_OF_THOUGHT|PRIVATE_TOKEN|private-call/);
+ s.observe('synthetic-request',{type:'tool_execution_end',toolCallId:'private-call'});
+ assert.equal(s.snapshot().current?.activity?.display_text,'工具 Read 已完成');
+ s.finish('synthetic-request','failed');
+ assert.equal(s.snapshot().current?.state,'failed');
+ assert.equal(s.snapshot().current?.activity?.display_text,'本次处理未完成');
+ assert.equal(frames.at(-1).event,'reply.invalidate');
+ assert.doesNotMatch(JSON.stringify(frames),/PRIVATE_/);
 });
 
-function fakeExtension(){
- const hooks=new Map<string,Function[]>(),registered:any[]=[];let tools=['read'],branch:any[]=[];
- const pi:any={on:(name:string,fn:Function)=>hooks.set(name,[...(hooks.get(name)||[]),fn]),registerTool:(t:any)=>registered.push(t),getActiveTools:()=>tools,setActiveTools:(names:string[])=>{tools=names;}};
- const {s,events,p}=stream();const binding={id,token:'synthetic-capability'};
- const reply=installMainReply(pi,async(b,data)=>{assert.deepEqual(b,binding);return p(data.action,data);});
- const ctx:any={sessionManager:{getBranch:()=>branch,buildSessionProjection:()=>({entries:[{sourceEntry:{id:'writer'},messages:[{role:'assistant',stopReason:'stop',content:[{type:'text',text:'Two final'}]}]}]})}};
- const emit=async(name:string,data:any={})=>{let result;for(const handler of hooks.get(name)||[])result=await handler(data,ctx);return result;};
- const tool=registered[0];const choose=async(mode='speak',extra=false)=>{
-  branch=[{type:'message',message:{role:'assistant',content:[{type:'toolCall',id:'select',name:tool.name},...(extra?[{type:'toolCall',id:'other',name:'read'}]:[])]}}];
-  return tool.execute('select',{mode},undefined,undefined,ctx);
- };
- reply.reset({turn_id:id,channel:'webchat:bernard',project:'synthetic',mode:'user',execution:binding,reply_preview:{enabled:true,input_version:1}});
- return {s,events,reply,choose,emit,get tools(){return tools;}};
-}
-test('public extension APIs: sole mode call, tool-free next request, only designated assistant text, final corrections',async()=>{
- const f=fakeExtension();await f.emit('message_update',{assistantMessageEvent:{type:'text_delta',delta:'PRIVATE'}});
- await assert.rejects(()=>f.choose('speak',true));await f.choose();assert.deepEqual(f.tools,[]);
- await f.emit('context_with_system');await f.emit('message_start',{message:{role:'assistant'}});
- await f.emit('message_update',{assistantMessageEvent:{type:'thinking_delta',delta:'PRIVATE'}});
- await f.emit('message_update',{assistantMessageEvent:{type:'text_delta',contentIndex:0,delta:'One'}});
- assert.equal(f.s.snapshot().current.draft,'One');assert(!f.events.some(e=>e.event==='reply.commit'));
- await f.emit('message_update',{assistantMessageEvent:{type:'text_end',contentIndex:0,content:'Two'}});
- await f.emit('message_end',{message:{role:'assistant',stopReason:'stop',content:[{type:'text',text:'Two final'}]}});
- await f.emit('turn_end',{outcome:'completed',toolResults:[],messageEntryId:'writer'});await f.emit('agent_settled',{});
- assert.equal(f.s.finalText(id,'Two final'),'Two final');assert(!JSON.stringify(f.events).includes('PRIVATE'));
-});
-test('public stage blocks tools at program boundary, rejects nested/mixed batches and stale callbacks',async()=>{
- const f=fakeExtension();await f.choose();await f.emit('context_with_system');await f.emit('message_start',{message:{role:'assistant'}});
- const result:any=await f.emit('tool_call',{toolName:'read',toolCallId:'nested',parentToolCallId:'parent'});assert.equal(result.block,true);
- assert.equal(f.s.snapshot().current.draft,undefined);await assert.rejects(()=>f.emit('message_update',{assistantMessageEvent:{type:'text_delta',contentIndex:0,delta:'PRIVATE'}}).then(()=>f.s.finalText(id,'bad')));
+test('tool failures produce a safe failed action without result details',()=>{
+ const s=new MainActivity('epoch',()=> 'synthetic-subject'),frames:any[]=[];s.subscribe(frame=>frames.push(frame));s.begin('synthetic-request',false,'synthetic-subject');
+ s.observe('synthetic-request',{type:'tool_execution_start',toolName:'Build',toolCallId:'call-1'});
+ s.observe('synthetic-request',{type:'tool_execution_end',toolCallId:'call-1',isError:true,result:'PRIVATE_TOOL_RESULT'});
+ assert.equal(s.snapshot().current?.activity?.display_text,'工具 Build 未完成');assert.equal(s.snapshot().current?.activity?.tool?.state,'failed');
+ assert.doesNotMatch(JSON.stringify(frames),/PRIVATE_TOOL_RESULT/);
+ s.observe('synthetic-request',{type:'tool_execution_end',toolCallId:'untracked-call',toolName:'Lint\u202eCheck'});
+ assert.equal(s.snapshot().current?.activity?.display_text,'工具 Lint Check 已完成');assert.equal(s.snapshot().current?.activity?.tool?.name,'Lint Check');
 });
 
+test('a new input revision clears old activity and produces revision-bound identities',()=>{
+ const s=new MainActivity('epoch',()=> 'synthetic-subject');s.begin('synthetic-request',false,'synthetic-subject');
+ s.observe('synthetic-request',{type:'tool_execution_start',toolName:'Search',toolCallId:'call-1'});
+ assert.equal(s.snapshot().current?.activity?.revision,1);
+ s.input('synthetic-request',2);
+ assert.equal(s.snapshot().current?.input_version,2);assert.equal(s.snapshot().current?.activity,undefined);
+ s.observe('synthetic-request',{type:'auto_retry_start'});
+ assert.deepEqual(s.snapshot().current?.activity,{category:'activity',visibility:'current_user',event_id:'synthetic-request:2:2',order:2,revision:2,execution_id:'synthetic-request',display_text:'正在重试模型请求',action:'retry',created_at:s.snapshot().current?.activity?.created_at});
+});
 
-test('public writer rejects malformed indexes and bounds empty content blocks',async()=>{
- for(const overflow of [false,true]){
-  const f=fakeExtension();await f.choose();await f.emit('context_with_system');await f.emit('message_start',{message:{role:'assistant'}});
-  if(overflow){for(let index=0;index<257;index++)await f.emit('message_update',{assistantMessageEvent:{type:'text_end',contentIndex:index,content:''}});}
-  else await f.emit('message_update',{assistantMessageEvent:{type:'text_delta',contentIndex:-1,delta:'PRIVATE'}});
-  assert.equal(f.s.snapshot().current.draft,undefined);assert.throws(()=>f.s.finalText(id,'bad'));assert(!JSON.stringify(f.events).includes('PRIVATE'));
+test('one final seal binds the run, input version, native entry, text and action snapshot',()=>{
+ for(const mismatch of ['none','id','version','entry','text','actions']){
+  const p=new MainPublication(id,1);assert.throws(()=>p.settle(id,1,'actions','NO_REPLY'),/missing/);
+  p.accept({action:'seal_final',text:'NO_REPLY',entry:'final-entry'},'actions');
+  const settle=()=>p.settle(mismatch==='id'?'other':id,mismatch==='version'?2:1,mismatch==='actions'?'changed':'actions',mismatch==='text'?'other':'NO_REPLY',mismatch==='entry'?'other':'final-entry');
+  if(mismatch==='none')assert.deepEqual(settle(),{mode:'speak',text:'NO_REPLY'});else assert.throws(settle,/invalid/);
+ }
+});
+test('invalidations, retired protocol frames, incomplete and duplicate seals fail closed',()=>{
+ for(const frame of [
+  ...['progress','delta','replace','select','open','start','end','seal','notify_owner','seal_event','invalidate'].map(action=>({action,text:'private',entry:'entry'})),
+  {action:'seal_final',text:'private'}, {action:'seal_final',entry:'entry'}, {action:'seal_final',entry:'entry',text:'x'.repeat(128001)}
+ ]){
+  const p=new MainPublication(id,1);assert.throws(()=>p.accept(frame,'actions'),/invalid/);assert.throws(()=>p.settle(id,1,'actions','private'),/invalid/);
+ }
+ const p=new MainPublication(id,1),frame={action:'seal_final',entry:'final-entry',text:'body'};p.accept(frame,'actions');
+ assert.throws(()=>p.accept(frame,'actions'),/invalid/);assert.throws(()=>p.settle(id,1,'actions','body'),/invalid/);
+});
+test('empty final text settles silently but cannot attest a different native message',()=>{
+ for(const text of ['','  ']){
+  const p=new MainPublication(id,1);p.accept({action:'seal_final',entry:'final-entry',text},'actions');
+  assert.deepEqual(p.settle(id,1,'actions',text,'final-entry'),{mode:'silent'});
+  assert.throws(()=>p.settle(id,1,'actions','PRIVATE','final-entry'),/invalid/);
  }
 });

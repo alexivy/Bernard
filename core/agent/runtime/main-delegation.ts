@@ -23,7 +23,8 @@ export class MainDelegations {
   const row=this.db.prepare(`SELECT t.*,c.origin,c.mode,c.prompt_status FROM main_turns t JOIN execution_contexts c ON c.id=t.id WHERE t.id=?`).get(id);
   const payload=row&&parse(row.payload),origin=row&&parse(row.origin);
   if(!row||row.kind==='scheduled'||row.mode!=='user'||row.prompt_status!=='ready'||origin.role!=='front'||!origin.channel||!origin.project||
-   (!approving&&Number(row.approved)<=0)||typeof payload.message!=='string'||!payload.message.trim()||payload.type!=='prompt')throw Error('team_delegation_root_unavailable');
+   (!approving&&Number(row.approved)<=0)||typeof payload.message!=='string'||!payload.message.trim()||
+   !(payload.type==='prompt'||row.kind==='web_attachment'&&payload.type==='attachment_prompt'))throw Error('team_delegation_root_unavailable');
   const root:Root={turn_id:id,request:payload.message,origin};
   // A steered execution approves one ordered set of originals. Its additional
   // input rows have no independent execution context or approval; never treat
@@ -34,11 +35,14 @@ export class MainDelegations {
    if(!run.sealed||run.version!==run.covered||run.version!==run.consumed||run.version!==run.contextual||
     run.state!==(approving?'open':'completed')||
     this.db.prepare("SELECT 1 FROM main_steer_batches WHERE execution_id=? AND status!='consumed'").get(id))throw Error('team_delegation_steer_unapproved');
-   const rows=this.db.prepare(`SELECT i.*,t.route,t.payload FROM main_inputs i JOIN main_turns t ON t.id=i.input_id
+   const rows=this.db.prepare(`SELECT i.*,t.route,t.kind,t.payload FROM main_inputs i JOIN main_turns t ON t.id=i.input_id
     WHERE i.execution_id=? ORDER BY i.version`).all(id);
-   if(rows.length!==run.version||rows.some((input,index)=>input.version!==index+1||input.runtime_epoch!==run.runtime_epoch||
-    input.channel!==run.channel||input.route!==run.channel||input.status!==(index?'consumed':'root')||
-    (index===0&&input.input_id!==id)||parse(input.payload).type!=='prompt'||typeof parse(input.payload).message!=='string'))throw Error('team_delegation_steer_unapproved');
+   if(rows.length!==run.version||rows.some((input,index)=>{
+    const source=parse(input.payload),subject=typeof source.webSubject==='string'?source.webSubject:null;
+    return input.version!==index+1||input.runtime_epoch!==run.runtime_epoch||input.channel!==run.channel||input.route!==run.channel||
+     input.status!==(index?'consumed':'root')||(index===0&&input.input_id!==id)||
+     !(source.type==='prompt'||input.kind==='web_attachment'&&source.type==='attachment_prompt')||typeof source.message!=='string'||(run.scope??null)!==subject;
+   }))throw Error('team_delegation_steer_unapproved');
    root.steer={runtime_epoch:String(run.runtime_epoch),authority_version:Number(run.version),inputs:rows.map(input=>({
     id:String(input.input_id),channel:String(input.channel),accepted:Number(input.accepted),version:Number(input.version),message:parse(input.payload).message
    }))};

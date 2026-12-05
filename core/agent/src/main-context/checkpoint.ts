@@ -1,4 +1,4 @@
-import { buildSessionContext, estimateTokens, findCutPoint, generateSummaryWithUsage,
+import { buildSessionProjection, estimateTokens, findCutPoint, generateSummaryWithUsage,
   type ExtensionContext, type SessionEntry } from '@earendil-works/pi-coding-agent';
 import type { Usage } from '@earendil-works/pi-ai';
 import { createHash } from 'node:crypto';
@@ -29,6 +29,12 @@ export class Checkpoints {
   readonly config:MainContextConfig;
   readonly store:CheckpointStore;
   constructor(config:MainContextConfig,store:CheckpointStore){this.config=config;this.store=store;}
+  private matches(candidate:Candidate,entries:SessionEntry[]){
+    return candidateMatches(candidate,entries);
+  }
+  private details(candidate:Candidate){
+    return {main_context:true,prefixHash:candidate.prefixHash,sourceCut:candidate.firstKeptEntryId};
+  }
   get status(){return {preparing:!!this.preparing,ready:!!this.candidate,applying:this.applying,
     state:this.closed?'closed':this.applying?'applying':this.preparing?'preparing':this.candidate?'ready':this.lastError?'failed':this.skipReason?'skipped':'idle',
     skip_reason:this.skipReason,last_error:this.lastError};}
@@ -51,14 +57,14 @@ export class Checkpoints {
     const budget=mainContextBudget(this.config,ctx.model,ctx.getSystemPrompt().length);
     if(!force&&(tokens<budget.soft||budget.soft<=budget.keep))return skip('CHECKPOINT_BELOW_THRESHOLD');
     if(!force&&Date.now()-this.failedAt<30000)return skip('CHECKPOINT_FAILURE_COOLDOWN');
-    if(this.candidate&&candidateMatches(this.candidate,ctx.sessionManager.getBranch()))return;
+    const raw=ctx.sessionManager.getBranch();
+    if(this.candidate&&this.matches(this.candidate,raw))return;
     const cut=findCutPoint(entries,0,entries.length,budget.keep).firstKeptEntryIndex;
     if(cut<=0||cut>=entries.length)return skip('CHECKPOINT_NOT_ENOUGH_HISTORY');
     const prefix=entries.slice(0,cut);
-    const toSummarize=buildSessionContext(prefix).messages;
+    const toSummarize=buildSessionProjection(prefix).messages;
     if(!toSummarize.length)return skip('CHECKPOINT_NO_MESSAGES');
     const firstKeptEntryId=entries[cut].id;
-    const raw=ctx.sessionManager.getBranch();
     const rawCut=raw.findIndex(entry=>entry.id===firstKeptEntryId);
     if(rawCut<=0)return skip('CHECKPOINT_SOURCE_CHANGED');
     const prefixHash=sha(raw.slice(0,rawCut));const sourceEdits=editsHash(raw);
@@ -76,7 +82,7 @@ export class Checkpoints {
         this.aborter!.signal,CHECKPOINT_INSTRUCTIONS,undefined,'low',undefined,undefined,{enabled:false,maxRetries:0,baseDelayMs:0},undefined,ctx.sessionManager.getSessionId());
       if(this.closed||generation!==this.generation)return;
       if(!result.text.trim()||result.text.length>40000)throw new Error('候选检查点为空或过长');
-      const candidate={prefixHash,editsHash:sourceEdits,firstKeptEntryId,summary:result.text,usage:result.usage,created:Date.now()};
+      const candidate:Candidate={prefixHash,editsHash:sourceEdits,firstKeptEntryId,summary:result.text,usage:result.usage,created:Date.now()};
       this.store.checkpoint(ctx.sessionManager.getSessionId(),candidate);
       this.store.metric({kind:'checkpoint_prepared',tokensBefore:tokens,usage:result.usage});
       this.candidate=candidate;
@@ -87,16 +93,16 @@ export class Checkpoints {
   }
   restore(ctx:ExtensionContext) {
     const value=this.store.checkpoint(ctx.sessionManager.getSessionId());
-    if(value?.prefixHash&&value?.firstKeptEntryId&&typeof value.summary==='string'&&candidateMatches(value,ctx.sessionManager.getBranch()))this.candidate=value;
+    if(value?.prefixHash&&value?.firstKeptEntryId&&typeof value.summary==='string'&&this.matches(value,ctx.sessionManager.getBranch()))this.candidate=value;
   }
   // Native boundary drafts commit without manual compact(), which aborts runs
   // and requires Pi's own keepRecentTokens preparation before its hook fires.
   draft(ctx:ExtensionContext) {
     if(this.closed||this.applying||!this.candidate)return;
-    if(!candidateMatches(this.candidate,ctx.sessionManager.getBranch())){this.candidate=undefined;return;}
+    if(!this.matches(this.candidate,ctx.sessionManager.getBranch())){this.candidate=undefined;return;}
     this.applying=true;
     return {type:'compaction' as const,summary:this.candidate.summary,firstKeptEntryId:this.candidate.firstKeptEntryId,usage:this.candidate.usage,
-      details:{main_context:true,prefixHash:this.candidate.prefixHash,sourceCut:this.candidate.firstKeptEntryId}};
+      details:this.details(this.candidate)};
   }
   settled(ctx:ExtensionContext){
     if(this.candidate&&ctx.sessionManager.getBranch().some(entry=>entry.type==='compaction'&&(entry.details as {prefixHash?:string})?.prefixHash===this.candidate!.prefixHash)){
@@ -105,10 +111,11 @@ export class Checkpoints {
     this.applying=false;
   }
   hook(ctx:ExtensionContext) {
-    if(!this.candidate||!candidateMatches(this.candidate,ctx.sessionManager.getBranch()))return;
+    const branch=ctx.sessionManager.getBranch();
+    if(!this.candidate||!this.matches(this.candidate,branch))return;
     return {compaction:{summary:this.candidate.summary,firstKeptEntryId:this.candidate.firstKeptEntryId,
       tokensBefore:ctx.sessionManager.buildSessionProjection().messages.reduce((n,m)=>n+estimateTokens(m),0),usage:this.candidate.usage,
-      details:{main_context:true,prefixHash:this.candidate.prefixHash,sourceCut:this.candidate.firstKeptEntryId}}};
+      details:this.details(this.candidate)}};
   }
   async close(){this.closed=true;this.generation++;this.aborter?.abort();await this.preparing;}
 }

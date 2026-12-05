@@ -1,12 +1,15 @@
 import type {DatabaseSync} from 'node:sqlite';
 import type {HtmlPackage} from './artifact-html.mjs';
-export type ArtifactMetadata={id:string;workId:string;workTitle:string;title:string;revision:number;summary:string;updatedAt:string;format?:'html'};
-export type ArtifactBody={format?:undefined;content:string}|{format:'html';package:HtmlPackage};
+export type ArtifactMetadata={id:string;workId:string;workTitle:string;title:string;revision:number;summary:string;updatedAt:string;format?:'html'|'unknown'};
+export type ArtifactBody={format?:undefined|'unknown';content:string}|{format:'html';package:HtmlPackage};
 export type PublishedArtifact=ArtifactMetadata&ArtifactBody;
 export type ReadingContext={artifactId:string;revision:number;title:string;workId:string};
 export const ARTIFACT_LIMITS:Readonly<{title:number;summary:number;content:number;contentBytes:number;list:number;query:number}>;
 export const ARTIFACT_ID:RegExp;
 export function artifactHasFormat(db:DatabaseSync):boolean;
+export function publicationHasDigest(db:DatabaseSync):boolean;
+export function publicationDigest(row:any):string|null;
+export function candidateMatches(db:DatabaseSync,row:any):boolean;
 export function artifactMetadataColumns(db:DatabaseSync):string;
 export function artifactBody(row:any):ArtifactBody;
 export function artifactHref(id:string,revision:number):string;

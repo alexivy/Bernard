@@ -76,6 +76,9 @@ export class ClaudeClient{
     while(alive()&&Date.now()<deadline)await new Promise(resolve=>setTimeout(resolve,20));
     if(alive())signal('SIGKILL');
     let timer;await Promise.race([this.exited,new Promise(resolve=>timer=setTimeout(resolve,1500))]);clearTimeout(timer);
+    // A close request or a KILL signal is not an exit observation. Only the
+    // bound POSIX group and a confirmed host exit can supply positive evidence.
+    this.stopVerified=!!this.group&&this.hostExited===true&&!alive();
     // Repeated close must not signal a PID/group that could later be reused.
     this.group=undefined;
   }

@@ -26,13 +26,6 @@ test('real broker + Pi SDK process OOM leaves main/pcon and another branch live;
    const delta=(value,finish_reason=null)=>res.write('data: '+JSON.stringify({id:'synthetic',object:'chat.completion.chunk',created:1,model:'synthetic',choices:[{index:0,delta:value,finish_reason}]})+'\n\n');
    const chunk=(content,finish_reason=null)=>delta(content===null?{}:{role:'assistant',content},finish_reason);
    const tools=(calls)=>{delta({role:'assistant',tool_calls:calls.map((x,index)=>({index,id:x.id,type:'function',function:{name:x.name,arguments:JSON.stringify(x.args)}}))});delta({},'tool_calls');res.end('data: [DONE]\n\n');};
-   if(body.model==='synthetic-router'){
-    if(body.messages.some(m=>m.role==='tool')){chunk('synthetic route accepted');chunk(null,'stop');res.end('data: [DONE]\n\n');return;}
-    const message=body.messages.findLast(m=>m.role==='user').content;
-    const raw=typeof message==='string'?message:message.map(block=>block.text||'').join('');
-    const incoming=JSON.parse(raw),args=incoming.source?.sender_kind?{target_id:'main'}:{target_id:'branch'};
-    tools([{id:'synthetic-route',name:'tada_route',args}]);return;
-   }
    calls[kind]++;
    if(kind==='images'){
     const text=JSON.stringify(body),hasRead=text.includes('[BERNARD_IMAGE sha256='),sha=/\[BERNARD_IMAGE sha256=([a-f0-9]{64})\]/.exec(text)?.[1];
@@ -61,7 +54,7 @@ test('real broker + Pi SDK process OOM leaves main/pcon and another branch live;
   }catch{res.destroy();}
  });
  await new Promise(r=>model.listen(0,'127.0.0.1',r));
- const values={BERNARD_BASE_URL:'http://127.0.0.1:'+model.address().port+'/v1',BERNARD_MODEL:'synthetic',BERNARD_ROUTER_MODEL:'synthetic-router',BERNARD_API:'openai-completions',BERNARD_API_KEY:'synthetic-key',BERNARD_THINKING:'off',BERNARD_WEB_TOKEN:'synthetic-web',BERNARD_FEISHU_ENABLED:'true',BERNARD_FEISHU_APP_ID:'synthetic-app',BERNARD_FEISHU_APP_SECRET:'synthetic-secret',BERNARD_FEISHU_OWNER_OPEN_ID:'synthetic-owner',BERNARD_FEISHU_CHAT_ID:'synthetic-chat'};
+ const values={BERNARD_BASE_URL:'http://127.0.0.1:'+model.address().port+'/v1',BERNARD_MODEL:'synthetic',BERNARD_API:'openai-completions',BERNARD_API_KEY:'synthetic-key',BERNARD_THINKING:'off',BERNARD_WEB_TOKEN:'synthetic-web',BERNARD_FEISHU_ENABLED:'true',BERNARD_FEISHU_APP_ID:'synthetic-app',BERNARD_FEISHU_APP_SECRET:'synthetic-secret',BERNARD_FEISHU_OWNER_OPEN_ID:'synthetic-owner',BERNARD_FEISHU_CHAT_ID:'synthetic-chat'};
  const python=`import importlib.util,json,sys\nfrom pathlib import Path\ns=importlib.util.spec_from_file_location('launch',sys.argv[1]);m=importlib.util.module_from_spec(s);s.loader.exec_module(m)\ne,c=m.prepare(Path(sys.argv[2]).resolve(),json.loads(sys.argv[3]));print(json.dumps(e))`;
  const deliveries=[],channel=createServer(async(req,res)=>{let raw='';for await(const b of req)raw+=b;deliveries.push(JSON.parse(raw));res.end('{"status":"ok"}');});
  async function stop(p){if(!p||p.exitCode!==null||p.signalCode!==null)return;p.kill('SIGTERM');const timer=setTimeout(()=>p.kill('SIGKILL'),5000);await new Promise(r=>p.once('exit',r));clearTimeout(timer);}

@@ -1,0 +1,40 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://bernard.local/schema/model-profiles-v1.json",
+  "title": "Bernard Runtime Profile Catalog",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "defaults", "profiles"],
+  "properties": {
+    "version": {"const": 1},
+    "defaults": {
+      "type": "object",
+      "propertyNames": {"pattern": "^branch:(pi-subagents-sdk|codex-cli|claude-code|antigravity-cli)$"},
+      "additionalProperties": {"type": "string", "pattern": "^[a-z][a-z0-9_-]{0,63}$"}
+    },
+    "profiles": {
+      "type": "object",
+      "propertyNames": {"pattern": "^[a-z][a-z0-9_-]{0,63}$"},
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["executor", "connection_ref", "model"],
+        "properties": {
+          "executor": {"enum": ["pi", "pi-subagents-sdk", "codex", "codex-cli", "claude", "claude-code", "agy", "antigravity-cli"]},
+          "connection_ref": {"type": "string", "minLength": 1, "maxLength": 128},
+          "model": {"type": "string", "minLength": 1, "maxLength": 512},
+          "reasoning": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "level": {"enum": ["off", "minimal", "low", "medium", "high", "xhigh", "max"]},
+              "mode": {"enum": ["adaptive", "enabled", "disabled"]},
+              "effort": {"enum": ["low", "medium", "high", "xhigh", "max"]},
+              "budget_tokens": {"type": "integer", "minimum": 1}
+            }
+          }
+        }
+      }
+    }
+  }
+}

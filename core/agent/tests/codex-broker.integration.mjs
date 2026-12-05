@@ -1,4 +1,4 @@
-// Real broker + original Pi main/Router + original Codex App Server. Synthetic I/O only.
+// Real broker + original Pi main + original Codex App Server. Synthetic I/O only.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {spawn,execFileSync} from 'node:child_process';
@@ -8,7 +8,7 @@ import {createConnection} from 'node:net';
 import {join,relative,sep} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {DatabaseSync} from 'node:sqlite';
-import {fakeResponses,routeReply} from './fake-responses.ts';
+import {fakeResponses,mainReply} from './fake-responses.ts';
 
 const repo=fileURLToPath(new URL('../../../',import.meta.url)).replace(/\/$/,'');
 const delay=ms=>new Promise(resolve=>setTimeout(resolve,ms));
@@ -22,7 +22,7 @@ function nativeTool(payload,name,args){
 test('real broker routes Codex reports, main review and same-session question replies through the generic executor contract',
   {skip:process.env.BERNARD_TEST_CODEX_PROTOCOL!=='1',timeout:120000},async()=>{
   const root=mkdtempSync('/private/tmp/bernard-codex-broker-'),children=[],delivered=[];
-  let db,channel,broker,progressCalls=0,questionCalls=0,reviewCalls=0;
+  let db,channel,broker,progressCalls=0,questionCalls=0,reviewCalls=0,questionMessageId='';
   const until=async(fn,label)=>{const deadline=Date.now()+65000;while(!await fn()){
     if(broker?.exitCode!==null&&broker?.exitCode!==undefined)throw Error('broker exited: '+readFileSync(join(root,'broker.log'),'utf8').slice(-7000));
     if(Date.now()>deadline)throw Error('deadline '+label+' root='+root+' broker='+readFileSync(join(root,'broker.log'),'utf8').slice(-3500));
@@ -38,34 +38,28 @@ test('real broker routes Codex reports, main review and same-session question re
       if(!questionCalls){const reply=nativeTool(payload,'bernard_branch_status',{kind:'question',background:'Synthetic original task needs an existing fact',message:'CODEX_BROKER_QUESTION'});if(reply.tool)questionCalls++;return reply;}
       return {text:'This synthetic native turn awaits the question pause.'};
     }
-    if(payload.model==='gpt-router'){
-      const user=[...payload.input].reverse().find(item=>item.role==='user');
-      const raw=(user?.content||[]).map?.(block=>block.text||'').join('')||String(user?.content||'');
-      const incoming=JSON.parse(raw);
-      assert.equal(incoming.branch_executors,undefined);
-      if(incoming.source?.sender_kind){
-        const answer=incoming.source.sender_kind==='main'&&incoming.message.includes('CODEX_BROKER_ANSWER');
-        const target=answer&&incoming.catalog.find(job=>job.waiting_message_id);
-        return routeReply(payload,{target_id:target?'reply:'+target.waiting_message_id:'main'});
-      }
-      return routeReply(payload,{target_id:'branch'});
-    }
     if(payload.model==='gpt-main'){
       const last=[...payload.input].reverse().find(item=>item.role==='user'),latest=JSON.stringify(last||{}),review=latest.includes('[BERNARD_MAIN_EVENT]');
       if(!review&&latest.includes('CODEX_BROKER_USER_ANSWER')){
+        assert.ok(questionMessageId,'expected question message_id from earlier question review');
         const staged=payload.input.slice(payload.input.indexOf(last)+1).some(item=>item.type==='function_call'&&item.name==='bernard_main_actions');
-        return staged?{text:'CODEX_BROKER_COORDINATION_ACCEPTED'}:{tool:{name:'bernard_main_actions',args:{team_messages:[{background:'Continue the same authorized Codex task',message:'CODEX_BROKER_ANSWER: use the verified existing fact and finish.'}]}}};
+        return staged?{text:'CODEX_BROKER_COORDINATION_ACCEPTED'}:{tool:{name:'bernard_main_actions',args:{team_messages:[{reply_to_message_id:questionMessageId,background:'Continue the same authorized Codex task',message:'CODEX_BROKER_ANSWER: use the verified existing fact and finish.'}]}}};
       }
-      if(latest.includes('CODEX_BROKER_EXPLICIT_RESULT'))return {text:'MAIN_REVIEWED_CODEX_EXPLICIT_RESULT'};
-      if(latest.includes('CODEX_BROKER_QUESTION'))return {text:'MAIN_REVIEWED_CODEX_QUESTION'};
-      if(latest.includes('CODEX_BROKER_RESULT_ANSWERED'))return {text:'MAIN_REVIEWED_CODEX_RESULT'};
-      return {text:'MAIN_REVIEWED_CODEX_PROGRESS'};
+      if(latest.includes('CODEX_BROKER_EXPLICIT_RESULT'))return mainReply(payload,'MAIN_REVIEWED_CODEX_EXPLICIT_RESULT');
+      if(latest.includes('CODEX_BROKER_QUESTION')){
+        const rawText=typeof last?.content==='string'?last.content:(last?.content||[]).map(part=>part.text||'').join('\n');
+        const parsed=JSON.parse(rawText.slice(rawText.lastIndexOf('\n{')+1));
+        questionMessageId=String(parsed.message_id||'');
+        return mainReply(payload,'MAIN_REVIEWED_CODEX_QUESTION');
+      }
+      if(latest.includes('CODEX_BROKER_RESULT_ANSWERED'))return mainReply(payload,'MAIN_REVIEWED_CODEX_RESULT');
+      return mainReply(payload,'MAIN_REVIEWED_CODEX_PROGRESS');
     }
     throw Error('unexpected synthetic model '+payload.model);
   });
   mkdirSync(join(root,'config'),{recursive:true});
   writeFileSync(join(root,'config/pi-branch.json'),JSON.stringify({base_url:model.baseUrl,api_key:'synthetic-key',model:'gpt-5.4',thinking:'low'}),{mode:0o600});
-  const values={BERNARD_BASE_URL:model.baseUrl,BERNARD_MODEL:'gpt-main',BERNARD_ROUTER_MODEL:'gpt-router',
+  const values={BERNARD_BASE_URL:model.baseUrl,BERNARD_MODEL:'gpt-main',
     BERNARD_API_KEY:'synthetic-key',BERNARD_THINKING:'low',BERNARD_WEB_TOKEN:'synthetic-web-token',
     BERNARD_FEISHU_ENABLED:'true',BERNARD_FEISHU_APP_ID:'synthetic-app',BERNARD_FEISHU_APP_SECRET:'synthetic-secret',
     BERNARD_FEISHU_OWNER_OPEN_ID:'synthetic-owner',BERNARD_FEISHU_CHAT_ID:'synthetic-chat'};

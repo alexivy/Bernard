@@ -1,20 +1,20 @@
 import {snapshotAttachments} from './notice-contract.ts';
 import {HostActivity,activityWorker} from './host-activity.ts';
 import { createServer } from 'node:net';
-import { readFileSync,mkdirSync,existsSync,unlinkSync,chmodSync,realpathSync,statSync } from 'node:fs';
+import { readFileSync,mkdirSync,existsSync,unlinkSync,chmodSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join,relative,isAbsolute } from 'node:path';
+import { join } from 'node:path';
 import { createAgentSession,DefaultResourceLoader,ModelRuntime,SessionManager,SettingsManager,type ExtensionContext } from '@earendil-works/pi-coding-agent';
 import { readConfig } from '../src/config.ts';
-import { Router } from '../src/router.ts';
 import { TaskStore } from '../src/store.ts';
 import { taskSnapshot, taskResultPage } from '../src/prompts.ts';
+import { ToolFailure } from '../src/tool-errors.ts';
 import { installOriginTables } from './task-origins.ts';
 import { BranchController } from './admission.ts';
 import { SubagentExecutor } from './subagent-worker.ts';
 import { createHash } from 'node:crypto';
 import type {Origin} from './broker-client.ts';
-import { preparePlanAuthorization,verifiedIHubOrigin } from './authorization.ts';
+import { preparePlanAuthorization } from './authorization.ts';
 import { toolkitWebSocketPath } from '../../dependencies/toolkit-package.ts';
 import {roleModel} from './model-roles.ts';
 import {createMainService} from './main-service.ts';
@@ -24,25 +24,30 @@ import {TeamRuntime} from './team-runtime.ts';
 import {eventKey,transaction} from './team-messages.ts';
 import {ExecutorRegistry,lazyExecutor} from './executors.ts';
 import {BranchReportHost} from './branch-reports.ts';
-import {routeFeedback} from './route-feedback.ts';
 import {NativeInteractions} from './native-interactions.ts';
-import {IHubTopology} from './ihub-topology.ts';
-import {IHubRuntime} from './ihub-runtime.ts';
-import {IHubStore} from './ihub-store.ts';
+import {WebchatHandoffs} from './webchat-handoff.ts';
+import {createAttachmentSubject} from '../../../connect/webchat/lib/config.mjs';
+import {approvedHandoffDestinations} from '../../../connect/codex/plugins/bernard-codex/lib/web-handoff.mjs';
 import {ResultHandoffs} from './result-handoff.ts';
 import {parseWorkOrder} from './work-orders.ts';
+import {WorkDispatcher} from './work-dispatch.ts';
+import {BernardConfigReadOnly} from './bernard-config.ts';
+import {instanceIdForRoot,loadBranchInstancesConfig,validatePathRefs} from './branch-instance-protocol.ts';
+import {UpstreamIngress} from './upstream-ingress.ts';
+import {createBernardBranchExecutor} from './bernard-branch-executor.ts';
 
 process.umask(0o077);
 const home=homedir();const cwd=process.env.BERNARD_WORKSPACE||process.env.BERNARD_RUN_ROOT||process.cwd();
 const state=process.env.BERNARD_AGENT_STATE||join(home,'.local/share/bernard-agent');
 const agentDir=process.env.PI_CODING_AGENT_DIR||join(home,'.pi/agent');
+const memoryRoot=process.env.BERNARD_MEM_MEMORY_ROOT||join(cwd,'Bernard');
 mkdirSync(state,{recursive:true,mode:0o700});
 const activity=new HostActivity(cwd);
 const releaseStartup=await activity.acquire('startup');
 const settings=JSON.parse(readFileSync(join(agentDir,'settings.json'),'utf8'));
-const runtime=await ModelRuntime.create({allowModelNetwork:false,refreshOnCreate:false,
- modelsPath:join(agentDir,'models.json'),authPath:join(agentDir,'auth.json')});
-const model=roleModel(runtime,settings,'branch'),routingModel=roleModel(runtime,settings,'router');
+const modelProfile={allowModelNetwork:false,refreshOnCreate:false,modelsPath:join(agentDir,'models.json'),authPath:join(agentDir,'auth.json')};
+const runtime=await ModelRuntime.create(modelProfile);
+const model=roleModel(runtime,settings,'branch');
 const provider=model.provider,modelId=model.id;
 let context:ExtensionContext|undefined;let extensionApi:any;
 const loader=new DefaultResourceLoader({cwd,agentDir,noExtensions:true,additionalExtensionPaths:[process.env.BERNARD_GUARD_EXTENSION||join(agentDir,'extensions/pi-guard.ts'),toolkitWebSocketPath()],noPromptTemplates:true,noThemes:true,
@@ -56,24 +61,19 @@ const branchConfig=join(state,'branch-config.json');
 const activeLimit=existsSync(branchConfig)?JSON.parse(readFileSync(branchConfig,'utf8')).max_active_branches:3;
 if(!Number.isSafeInteger(activeLimit)||activeLimit<1)throw new Error('活跃branch上限必须是正整数');
 const config={...readConfig(cwd),maxConcurrent:activeLimit,cwd,stateRoot:join(state,'pi'),workspaceRoot:join(cwd,'branch'),
- baseUrl:undefined,apiKey:undefined,mainModel:`${routingModel.provider}/${routingModel.id}`,workerModel:`${provider}/${modelId}`,
- mainThinking:settings.bernardModelThinking?.router||settings.defaultThinkingLevel||'low',
+ baseUrl:undefined,apiKey:undefined,mainModel:`${provider}/${modelId}`,workerModel:`${provider}/${modelId}`,
+ mainThinking:settings.bernardModelThinking?.main||settings.defaultThinkingLevel||'low',
  workerThinking:settings.bernardModelThinking?.branch||settings.defaultThinkingLevel||'low',
- mainMaxTokens:routingModel.maxTokens,workerMaxTokens:model.maxTokens,contextWindow:model.contextWindow};
+ mainMaxTokens:model.maxTokens,workerMaxTokens:model.maxTokens,contextWindow:model.contextWindow};
 const store=new TaskStore(join(state,'tasks.sqlite'),cwd,config.workspaceRoot);installOriginTables(store);
+const configControl=new BernardConfigReadOnly(store,cwd);
 const executionContexts=new ExecutionContexts(store.db);
-const dynamicRouting=process.env.BERNARD_DYNAMIC_ROUTING==='1';
-const managerEnabled=process.env.BERNARD_IHUB_ROOT_MANAGER==='1';
-if(managerEnabled&&(!dynamicRouting||!process.env.BERNARD_MAIN_CONFIG))throw Error('ihub_manager_requires_dynamic_routing_and_main');
-const topology=dynamicRouting?new IHubTopology(store.db):undefined;
-if(topology&&topology.snapshot().revision===0){
- const filename=join(cwd,'config','ihub-roots.json');
- if(existsSync(filename)){
-  const resolved=realpathSync(filename),rel=relative(realpathSync(cwd),resolved),info=statSync(resolved);
-  if(rel==='..'||rel.startsWith('../')||isAbsolute(rel)||!info.isFile()||info.size>1_000_000)throw Error('invalid_ihub_bootstrap_file');
-  topology.replace(0,JSON.parse(readFileSync(resolved,'utf8')));
- }
-}
+const instanceId=instanceIdForRoot(cwd);
+const socket=join(state,'broker.sock');
+const upstreamToken=process.env.BERNARD_UPSTREAM_TOKEN||'';
+delete process.env.BERNARD_UPSTREAM_TOKEN;
+const upstream=new UpstreamIngress({store,stateDir:state,memoryRoot,token:upstreamToken,instanceId});
+
 // Repair the narrow crash window between an atomic Bernard receipt and its
 // transport mapping. Never infer a route from the first available chat.
 for(const row of store.db.prepare("SELECT id,response FROM receipts WHERE id LIKE 'route:%'").all()){
@@ -89,81 +89,128 @@ const interactions=new NativeInteractions(store,state);
 const piExecutor=new SubagentExecutor(store,config,context,extensionApi,reportHost);await piExecutor.initialize();
 const policyFile=join(state,'execution-policy.json');
 const executionPolicy=existsSync(policyFile)?JSON.parse(readFileSync(policyFile,'utf8')):{default_executor:'pi-subagents-sdk',allowed_branch_executors:['pi-subagents-sdk','codex-cli']};
+const branchInstances=loadBranchInstancesConfig(cwd,state,socket).filter(entry=>entry.enabled);
+const branchInstanceTokens:NodeJS.ProcessEnv={};
+for(const entry of branchInstances){
+ const key=entry.auth_token_env;
+ if(key&&process.env[key]){
+  branchInstanceTokens[key]=process.env[key];
+  delete process.env[key];
+ }
+}
+// Ensure enabled registered Bernard instances are included in allowed_branch_executors.
+for(const entry of branchInstances){
+ if(!executionPolicy.allowed_branch_executors.includes(entry.executor_id))executionPolicy.allowed_branch_executors.push(entry.executor_id);
+}
 const codexRoot=process.env.BERNARD_CODEX_ROOT||join(home,'connect/codex/plugins/bernard-codex');
+const webSubject=(()=>{try{if(process.env.BERNARD_MAIN_CONFIG)return createAttachmentSubject(cwd);}catch{}return ()=>undefined;})();
+const webHandoffs=new WebchatHandoffs(store.db,cwd,webSubject,Date.now,()=>approvedHandoffDestinations(process.env.BERNARD_WEBCHAT_HANDOFF_DESTINATIONS));
 const claudeRoot=join(process.env.BERNARD_SOURCE_ROOT||join(home,'Bernard'),'connect/claude-code');
+const agyRoot=process.env.BERNARD_AGY_ROOT||join(process.env.BERNARD_SOURCE_ROOT||join(home,'Bernard'),'connect/antigravity-cli');
 async function nativeMetadata(root:string){
  try{const metadata=await import(join(root,'lib/native-options.mjs'));return {taskNativeOptionsDescription:metadata.taskNativeOptionsDescription,
   validateNativeOptions:metadata.validateNativeOptions,validateTaskNativeOptions:metadata.validateTaskNativeOptions,resolveNativeOptions:metadata.resolveNativeOptions};}
- catch{return {};}// Optional adapter metadata must not require its native runtime.
+ catch{return {};}
 }
+let teamRuntime!:TeamRuntime;
 const executor=new ExecutorRegistry(store,executionPolicy)
  .register('pi-subagents-sdk',piExecutor)
  .register('codex-cli',lazyExecutor(async()=>{
   const adapter=await import(join(codexRoot,'lib/codex-executor.mjs'));
-  return adapter.createCodexExecutor({store,config,state,reportHost,interactions});
+  return adapter.createCodexExecutor({store,config,state,reportHost,interactions,webHandoffs});
  },await nativeMetadata(codexRoot)))
  .register('claude-code',lazyExecutor(async()=>{
   const adapter=await import(join(claudeRoot,'lib/claude-executor.mjs'));
   return adapter.createClaudeCodeExecutor({store,config,state,reportHost,interactions});
- },await nativeMetadata(claudeRoot)));
+ },await nativeMetadata(claudeRoot)))
+ .register('antigravity-cli',lazyExecutor(async()=>{
+  const adapter=await import(join(agyRoot,'lib/agy-executor.mjs'));
+  return adapter.createAgyExecutor({store,config,state,reportHost,interactions});
+ },await nativeMetadata(agyRoot)));
+
+for(const entry of branchInstances){
+ const peerDomains=branchInstances.filter(peer=>peer.enabled&&peer.id!==entry.id).map(peer=>({id:peer.id,responsibility:peer.responsibility}));
+ executor.register(entry.executor_id,createBernardBranchExecutor({
+  entry,store,config,reportHost,parentInstanceId:instanceId,parentSocket:socket,memoryRoot,upstream,webHandoffs,env:branchInstanceTokens,peerDomains,
+  onPeerRequest:(job,event)=>{
+   const source=store.db.prepare('SELECT origin FROM task_origins WHERE task_id=?').get(job.id);
+   if(!source)return;
+   const origin=JSON.parse(String(source.origin));
+   const pathRefs=validatePathRefs(event.payload.path_refs);
+   const targetDomain=typeof event.payload.target_domain==='string'?event.payload.target_domain.trim():'';
+   const parentWork=upstream.workForSubtask(job.id,job.revision);
+   const chain=[...(parentWork?.context_envelope.provenance.delegation_chain||[]),{instance_id:instanceId,task_id:job.id,revision:job.revision,domain:entry.id}];
+   const msgId=teamRuntime.messages.accept({
+    producer_key:eventKey('peer-request',job.id,job.revision,event.event_id),
+    source_event_key:eventKey('peer-request',job.id,job.revision,event.event_id),
+    sender_kind:'branch',source_task_id:job.id,source_revision:job.revision,origin,
+    kind:'peer_request',background:String(event.payload.background||'跨领域协作请求'),message:String(event.payload.message||''),
+    trusted_target:{target_kind:'specialist',target_domain:targetDomain},
+   });
+   store.db.prepare('INSERT OR REPLACE INTO team_message_context(message_id,path_refs,delegation_chain,created) VALUES(?,?,?,?)')
+    .run(msgId,JSON.stringify(pathRefs),JSON.stringify(chain),Date.now());
+   teamRuntime.kick();
+  },
+ }));
+}
 executor.validatePolicy();
 reportHost.setContextResolver(job=>executor.messageContext(job));
 interactions.setContextResolver(job=>executor.messageContext(job));
-// Keep the existing audit data; executor/session bindings are never reset by a policy change.
 store.db.exec('CREATE TABLE IF NOT EXISTS task_executor_transitions(task_id TEXT,from_executor TEXT,old_session_file TEXT,to_executor TEXT,created INTEGER)');
 const controller=new BranchController(store,activityWorker(activity,'branch',executor.factory),config.maxConcurrent,{
  validate:(actions,receipt)=>executor.validateActions(actions,receipt),prepare:(actions,receipt)=>executor.prepareActions(actions,receipt),
  select:(actions,receipt,preferred)=>executor.selectActions(actions,receipt,preferred),policy:()=>executor.executionPolicy(),
  freeze:(actions,ids)=>executor.freezeActions(actions,ids),
  descriptions:()=>executor.nativeOptionDescriptions(),
+ specialists:()=>executor.specialists(),
+ consumesLocalSlot:id=>executor.consumesLocalSlot(id),
+ taskConsumesLocalSlot:taskId=>executor.taskConsumesLocalSlot(taskId),
 });
 const resultHandoffs=new ResultHandoffs(store,executionContexts);
 controller.setResultHandoff((job,runId,signal)=>resultHandoffs.wait(job,runId,signal));
 await executor.recover();
-const router=await Router.create(controller,config,context,()=>{},{
- activity,
- beforeDispatch:async(row,actions)=>preparePlanAuthorization(store,row.id,actions),
- ihub:topology?{snapshot:()=>topology.snapshot(),managerEnabled,
-  isTrustedRoute:id=>!!mainIngress&&!!verifiedIHubOrigin(store,id)}:undefined,
+const dispatcher=new WorkDispatcher(controller,{
+ privateTask:id=>webHandoffs.hasTask(id),
+ beforeDispatch:async(id,actions,origin)=>preparePlanAuthorization(store,id,actions,origin),
 });
-const socket=join(state,'broker.sock');if(existsSync(socket))unlinkSync(socket);
+if(existsSync(socket))unlinkSync(socket);
 const mainIngress=createMainService(store.db,state,(notice,approved)=>{
- if(notice.ihub_route_id)return managerEnabled&&(approved===true||router.get(notice.ihub_route_id)?.status==='waiting_ihub_manager');
  if(notice.notification_id.startsWith('native-interaction:')&&!interactions.isPending(notice.notification_id.slice('native-interaction:'.length)))return false;
  if(!notice.task_id)return true;
  const job=store.get(notice.task_id);
  return !!job&&(notice.task_revision===undefined||job.revision===notice.task_revision)&&job.status!=='cancelled'&&
   (notice.kind!=='progress'||job.status==='running')&&(notice.kind!=='question'||job.status==='paused'||approved===true);
-},managerEnabled&&topology?{topology,resolve:(id,decision)=>router.resolveIHubManager(id,decision)}:undefined,activity);
+},activity,webHandoffs,{
+ onApproved:(turnId,routeChannel,finalText,isReview)=>upstream.onMainTurnApproved(turnId,routeChannel,finalText,isReview),
+ onReview:(turnId,routeChannel,taskId)=>upstream.bindReviewTurn(turnId,routeChannel,taskId),
+ onFailed:(turnId,routeChannel,error)=>upstream.onMainTurnFailed(turnId,routeChannel,error),
+});
+upstream.bind({controller,main:mainIngress,artifacts:mainIngress?.artifacts});
+teamRuntime=new TeamRuntime(store,controller,executor,mainIngress,activity,webHandoffs);
 if(mainIngress){
  mainIngress.setBranchActivity(createBranchActivity(store.db,()=>controller.executingTasks(),(id,revision)=>interactions.isWaiting(id,revision)));
+ mainIngress.setTeamMessageValidator((origin,messages)=>teamRuntime.validateMainTeamMessages(origin,messages));
  interactions.setNotifier(notice=>mainIngress.enqueue(notice),origin=>{
   const route=mainIngress.route(origin.channel);
   return origin.role==='front'&&mainIngress.accepts(origin.project,origin.channel)&&route&&route.channel!=='internal:main'?{...origin,channel:route.origin}:undefined;
  });
- mainIngress.setUserInputHandler((origin,text)=>interactions.respondFromUser(origin,text));
 }
-const teamRuntime=new TeamRuntime(store,router,controller,executor,mainIngress,topology,activity);
-router.setReplyDispatcher((envelope,target)=>teamRuntime.acceptWorkReply(envelope,target));
-let ihub:IHubRuntime|undefined;
-if(topology){
- const model=roleModel(runtime,settings,'ihub');
- const ihubConfig={...config,workerModel:`${model.provider}/${model.id}`,workerThinking:settings.bernardModelThinking?.ihub||settings.defaultThinkingLevel||'low',workerMaxTokens:model.maxTokens,contextWindow:model.contextWindow};
- ihub=await IHubRuntime.create(store,controller,ihubConfig,context,topology,router,()=>{router.refreshAdmissions();teamRuntime.kick();mainIngress?.kick();},activity);
- teamRuntime.setIHub(ihub);
+
+function linkUpstreamSubtasks(){
+ if(!store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='execution_tasks'").get())return;
+ const rows=store.db.prepare(`SELECT u.work_id,e.task_id,e.revision FROM upstream_turn_bindings u
+  JOIN execution_tasks e ON e.context_id=u.turn_id
+  WHERE NOT EXISTS(SELECT 1 FROM upstream_subtasks s WHERE s.work_id=u.work_id AND s.task_id=e.task_id AND s.revision=e.revision)`).all();
+ for(const row of rows)upstream.linkSubtask(String(row.work_id),String(row.task_id),Number(row.revision));
 }
-const ihubLedger=ihub?.store||(store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ihub_matters'").get()?new IHubStore(store):undefined);
-if(!ihub&&ihubLedger)router.setIHub(()=>{throw Error('ihub_disabled');},id=>ihubLedger.rootState(id));
+
 function routeState(id:string){
- router.refreshAdmissions();
- const row=router.get(id);if(!row)throw new Error('派单回执不存在');
- const pausedCoordination=row.status==='waiting_ihub'&&!ihub;
- const result=pausedCoordination&&ihubLedger?{...JSON.parse(row.result||'{}'),...ihubLedger.rootState(id)}:row.result?JSON.parse(row.result):{};
- const coordinationBlocked=pausedCoordination&&result.status==='waiting_ihub';
- const status=pausedCoordination&&['completed','failed'].includes(result.status)?result.status:row.status;
+ dispatcher.refreshAdmissions();
+ linkUpstreamSubtasks();
+ const row=dispatcher.get(id);if(!row)throw new Error('派单回执不存在');
+ const result=row.result?JSON.parse(row.result):{};
  const jobs=((result.tasks||[]) as {id:string}[]).map(task=>store.get(task.id)).filter(job=>job!==undefined);
- return {route_id:id,status,question:result.question,no_action:result.no_action,summary:result.summary,error:coordinationBlocked?'iHub协调当前关闭；已受理下游和回执保留，不自动重做。':row.error||result.error,
-  ...(row.status==='waiting_ihub_manager'?{ihub_manager:result.ihub_manager}:{}),
+ return {route_id:id,status:row.status,question:result.question,no_action:result.no_action,summary:result.summary,error:row.error||result.error,
   ...(result.targets?{targets:result.targets,pending_targets:result.pending_targets}:{}),
   pending_branches:result.pending_branches||0,failed_operations:result.failed_operations||0,admission_errors:result.admission_errors||[],tasks:jobs};
 }
@@ -171,7 +218,7 @@ const scheduledPrefix='scheduled-main-';
 function scheduleState(id:string){
  const turn=mainIngress?.scheduledTurn(id);
  if(!turn)throw Error('scheduled_request_not_found');
- if(!router.get(id)){
+ if(!dispatcher.get(id)){
   const state=turn.status==='pending'?'queued':turn.status==='running'?'running':
    ['decided','sending','delivered'].includes(turn.status)?'waiting':'failed';
   return {id:'B:'+id,state,stage:'main'};
@@ -183,16 +230,23 @@ function scheduleState(id:string){
  else if(route.status==='pending'||route.status==='waiting_capacity'||jobs.some(job=>job.status==='queued'))state='queued';
  else if(route.status==='running')state='running';
  else if(route.status==='failed'||jobs.some(job=>job.status==='failed'))state='failed';
- else if(route.status==='waiting_targets'||route.status==='waiting_ihub_manager'||route.question||jobs.some(job=>job.status==='paused'))state='waiting';
+ else if(route.status==='waiting_targets'||route.question||jobs.some(job=>job.status==='paused'))state='waiting';
  else if(jobs.length)state=jobs.every(job=>job.status==='cancelled')?'cancelled':'completed';
  else state=route.no_action?.kind==='not_needed'?'completed':'failed';
- return {id:'B:'+id,state,stage:jobs.length?'branch':'router'};
+ return {id:'B:'+id,state,stage:jobs.length?'branch':'admission'};
 }
 async function api(data:any){
+ if(typeof data.op==='string'&&data.op.startsWith('branch_')){
+  return await upstream.handleRpc(data);
+ }
  if(data.execution){
   const bound=executionContexts.forRequest(data.execution);
   if(bound.origin.role==='front'&&!['execution_begin','main_steer_context','main_steer_checkpoint','main_stream'].includes(data.op))mainIngress?.validateToolExecution(data.execution);
-  if(data.op==='submit'&&bound.mode==='review')throw Error('review_cannot_submit_tasks');
+  if(data.op==='submit'&&bound.mode==='review'){
+   // Allow child main on an upstream-bound review turn to submit follow-up subtasks? No, review turns use bernard_main_actions.team_messages as before.
+   throw Error('review_cannot_submit_tasks');
+  }
+  if(['submit','executor_submit'].includes(data.op)&&bound.origin.role==='front'&&store.db.prepare("SELECT 1 FROM main_turns WHERE id=? AND json_type(payload,'$.webHandoff')='array'").get(bound.id))throw Error('web_handoff_requires_main_actions');
   if(data.origin&&(data.origin.channel!==bound.origin.channel||data.origin.project!==bound.origin.project||data.origin.role!==bound.origin.role))throw Error('execution_origin_mismatch');
  }
  if(data.op==='execution_begin'){
@@ -211,26 +265,58 @@ async function api(data:any){
   if(!mainIngress||!data.execution)throw Error('main_execution_required');
   return mainIngress.artifactTool(data.execution,data.input,data.call_id);
  }
+ if(data.op==='main_document'){
+  if(!mainIngress||!data.execution)throw Error('main_execution_required');
+  return mainIngress.documentTool(data.execution,data.input);
+ }
+ if(data.op==='main_native_interaction'){
+  if(!mainIngress||!data.execution)throw Error('main_execution_required');
+  mainIngress.validateToolExecution(data.execution);
+  const ctx=executionContexts.forRequest(data.execution),input=data.input;
+  if(!input||typeof input!=='object'||Array.isArray(input))throw Error('native_interaction_invalid_input');
+  if(input.op==='list')return {pending:interactions.listPending(ctx.origin)};
+  if(input.op==='respond')return interactions.resolveFromMain(ctx.origin,input);
+  throw Error('native_interaction_invalid_op');
+ }
+ if(data.op==='main_upstream_report'){
+  if(!mainIngress||!data.execution)throw Error('main_execution_required');
+  mainIngress.validateToolExecution(data.execution);
+  const ctx=executionContexts.forRequest(data.execution);
+  return upstream.reportFromMain(ctx.id,ctx.origin.channel,String(data.call_id||''),data.input);
+ }
+ if(data.op==='main_answer_question'){
+  if(!mainIngress||!data.execution)throw Error('main_execution_required');
+  const {origin}=mainIngress.userToolSource(data.execution),input=data.input;
+  if(!input||typeof input.question_id!=='string'||!input.question_id||input.question_id.length>512||typeof input.message!=='string'||!input.message.trim()||input.message.length>16000||
+     Object.keys(input).some(key=>!['question_id','message'].includes(key)))throw Error('main_answer_invalid_input');
+  return teamRuntime.mainAnswer(input.question_id,origin,input.message,data.execution.id);
+ }
+ if(data.op==='main_branch_control'){
+  if(!mainIngress||!data.execution)throw Error('main_execution_required');
+  const origin=mainIngress.branchControlOrigin(data.execution,data.input);
+  const {task_id,expected_revision,operation='pause',status_only}=data.input;
+  return controller.control({task_id,expected_revision,operation},origin,data.execution.id,status_only);
+ }
  if(data.op==='main_actions'){
   if(!mainIngress||!data.execution)throw Error('main_execution_required');
   return mainIngress.stageActions(data.execution,data.actions);
  }
- if(data.op==='main_ihub_topology'){
-  if(!managerEnabled||!mainIngress||!data.execution)throw Error('ihub_manager_unavailable');
-  return mainIngress.ihubTopology(data.execution,data.action);
+ if(data.op==='main_config'){
+  if(!mainIngress||!data.execution)throw Error('main_execution_required');
+  mainIngress.validateToolExecution(data.execution);
+  return configControl.execute(data.input);
  }
  if(data.op==='main_tool_check'){
   if(!mainIngress||!data.execution)throw Error('main_execution_required');
   mainIngress.validateToolExecution(data.execution);
-  if(data.history!==undefined)mainIngress.validateHistoryExecution(data.execution,data.history);
   return {ready:true};
  }
  if(data.op==='execution_tool_finished'){executionContexts.toolFinished(data.execution,String(data.receipt));return {recorded:true};}
- if(data.op==='dispatch_policy')return {...controller.executionPolicy(),native_options:controller.nativeOptionDescriptions()};
- if(data.op==='health')return {ready:true,host_activity:activity.status(),pi:'1.5.2',model:`${provider}/${modelId}`,router_model:config.mainModel,tasks:store.count(),
-  executor:executionPolicy.default_executor,optional_executors:executionPolicy.allowed_branch_executors.filter((x:string)=>x!==executionPolicy.default_executor),max_active_branches:config.maxConcurrent,occupied_slots:controller.occupiedSlots,
-  waiting_new_branches:controller.waitingNewBranches,waiting_admission_operations:controller.pendingOperations,
-  ...(dynamicRouting?{dynamic_routing:true,ihub_root_manager:managerEnabled}:{})};
+ if(data.op==='dispatch_policy')return {...controller.executionPolicy(),specialists:controller.specialists(),native_options:controller.nativeOptionDescriptions()};
+ if(data.op==='health')return {ready:true,instance_id:instanceId,upstream_enabled:upstream.enabled(),host_activity:activity.status(),pi:'1.8.0',model:`${provider}/${modelId}`,tasks:store.count(),
+  executor:executionPolicy.default_executor,optional_executors:executionPolicy.allowed_branch_executors.filter((x:string)=>x!==executionPolicy.default_executor),
+  branch_instances:executor.specialists(),max_active_branches:config.maxConcurrent,occupied_slots:controller.occupiedSlots,
+  waiting_new_branches:controller.waitingNewBranches,waiting_admission_operations:controller.pendingOperations};
  if(data.op==='main_event'&&mainIngress){
   if(!mainIngress.authorized(data.token))throw Error('main_capability_required');
   const n=data.event;if(!n||typeof n.notification_id!=='string'||!n.notification_id.trim()||!['progress','completed','question','failed','cancelled','interrupted','notice'].includes(n.kind)||n.task_revision!==undefined&&(!Number.isSafeInteger(n.task_revision)||n.task_revision<1)||!mainIngress.accepts(n.project,n.session_key))throw Error('invalid_main_event');
@@ -250,7 +336,7 @@ async function api(data:any){
   if(data.executor!=='codex-cli'||!data.request_key||!data.task||!data.title)throw new Error('Explicit Codex task parameters required');
   if(!data.origin?.channel?.startsWith('feishu:')||!data.origin?.project||!data.confirmation?.trim())throw new Error('Missing explicit owner notification route');
   if(data.cwd!==undefined&&typeof data.cwd!=='string')throw new Error('Codex cwd must be a path string');
-  const cwd=data.cwd||undefined; // TaskStore owns the same default/project cwd policy for every branch.
+  const cwd=data.cwd||undefined;
   const id='codex-trial-'+createHash('sha256').update(String(data.request_key)).digest('hex');
   const origin={channel:String(data.origin.channel),project:String(data.origin.project),role:'front',
    confirmation:String(data.confirmation).slice(0,80000),notification_policy:'final_only',executor:'codex-cli'};
@@ -266,7 +352,6 @@ async function api(data:any){
   const binding=executionContexts.create('request:'+id,origin,'user');executionContexts.recordAccepted(binding.id,id);executionContexts.linkTasks(id,jobs);
   return {read_task:'route:'+id,executor:'codex-cli',pending:admission.pending,tasks:jobs.map(j=>({id:j.id,status:j.status}))};
  }
-
  if(data.op==='schedule_submit'){
   if(!mainIngress?.authorized(data.token))throw Error('main_capability_required');
   const {request_key,channel,project,task,title='定时事项'}=data;
@@ -283,6 +368,7 @@ async function api(data:any){
  if(data.op==='submit'){
   if(!data.id||!data.message||!data.origin?.channel||!data.work)throw new Error('缺少明确交办或来源');
   const work=parseWorkOrder(data.work);if(work.instruction!==data.message)throw Error('work_order_body_mismatch');
+  if(data.origin.role==='front'&&(work.operation==='pause'||work.operation==='cancel'))throw Error('branch_control_requires_exact_target');
   const attachments=snapshotAttachments(data.attachments||[],cwd,join(state,'team-attachments'));
   if(data.execution&&mainIngress?.steer.get(data.execution.id)){
    const snapshot=mainIngress.steer.snapshot(data.execution.id,data.execution.authority_version);
@@ -297,17 +383,15 @@ async function api(data:any){
    original_request:scheduled?scheduled.task:data.origin.role==='a2a'?String(data.origin.original_request||'').slice(0,80000):undefined,
    notification_policy:scheduled||data.origin.notification_policy==='final_only'?'final_only':'all',
    ...(scheduled?{scheduled:true as const}:{})};
-  const result=transaction(store.db,()=>{
-   const old=store.db.prepare('SELECT origin FROM route_origins WHERE route_id=?').get(id);
-   if(old&&String(old.origin)!==JSON.stringify(origin))throw Error('回执来源发生变化');
-   store.db.prepare('INSERT OR IGNORE INTO route_origins VALUES(?,?)').run(id,JSON.stringify(origin));
-   const accepted=router.submit(id,work,'',false,attachments);
-   const binding=data.execution||executionContexts.create('request:'+id,origin,origin.role==='a2a'?'a2a':'user');
-   executionContexts.recordAccepted(binding.id,id);
-   mainIngress?.steer.recordEffect(binding,id);
-   return accepted;
+  const binding=data.execution||executionContexts.create('request:'+id,origin,origin.role==='a2a'?'a2a':'user');
+  const result=await dispatcher.submit({
+   id,work,origin,attachments,rootContextIds:[binding.id],
+   beforeCommit:()=>{
+    executionContexts.recordAccepted(binding.id,id);
+    mainIngress?.steer.recordEffect(binding,id);
+   },
   });
-  router.kick();
+  linkUpstreamSubtasks();
   return result;
  }
  if(data.op==='result_handoff')return resultHandoffs.acknowledge(data.proofs,data.origin);
@@ -327,40 +411,36 @@ const server=createServer(client=>{
  let buffer='';let handled=false;client.setEncoding('utf8');client.setTimeout(10000,()=>client.destroy());
  client.on('data',chunk=>{
   if(handled)return;
-  buffer+=chunk;if(buffer.length>1500000){client.destroy();return;}
+  buffer+=chunk;if(buffer.length>64*1024*1024){client.destroy();return;}
   if(handled||!buffer.includes('\n'))return;handled=true;
   try{const data=JSON.parse(buffer.slice(0,buffer.indexOf('\n')));
    if(data.op==='conversation'&&mainIngress){mainIngress.attach(client,data);return;}
-   void api(data).then(value=>client.end(JSON.stringify({ok:true,data:value})+'\n')).catch(error=>client.end(JSON.stringify({ok:false,error:String(error.message).slice(0,300)})+'\n'));}
+   void api(data).then(value=>client.end(JSON.stringify({ok:true,data:value})+'\n')).catch(error=>client.end(JSON.stringify({ok:false,error:String(error.message).slice(0,300),...(error instanceof ToolFailure&&error.context.effect==='none'?{effect:'none'}:{})})+'\n'));}
   catch(error){client.end(JSON.stringify({ok:false,error:(error as Error).message.slice(0,300)})+'\n');}
  });client.on('error',()=>{});
 });
 await new Promise<void>((resolve,reject)=>{server.once('error',reject);server.listen(socket,resolve);});chmodSync(socket,0o600);
+let recoveringReports=false;
+async function recoverReports(){
+ if(recoveringReports||stopping)return;recoveringReports=true;
+ try{for(let page=0;page<8;page++){const result=await teamRuntime.recoverDeniedTerminalReports(64);teamRuntime.kick();if(!result.remaining||stopping)break;await new Promise<void>(resolve=>setImmediate(resolve));}}
+ catch{}
+ finally{recoveringReports=false;}
+}
+void recoverReports();
+let reconcilingReceipts=false;
+async function reconcileReceipts(){
+ if(reconcilingReceipts||stopping||!mainIngress)return;reconcilingReceipts=true;
+ try{for(let page=0;page<8;page++){const result=mainIngress.reconcileTeamReceipts(64);teamRuntime.kick();if(!result.remaining||stopping)break;await new Promise<void>(resolve=>setImmediate(resolve));}}
+ finally{reconcilingReceipts=false;}
+}
+void reconcileReceipts();
 let delivering=false;
 async function deliverNotices(){
  if(delivering||stopping)return;delivering=true;
  try{
-  if(managerEnabled&&mainIngress)for(const row of router.ihubManagerPending()){
-   const origin=verifiedIHubOrigin(store,row.id);
-   if(!origin||!mainIngress.accepts(origin.project,origin.channel)){
-    router.resolveIHubManager(row.id,{kind:'blocked',reason:'缺少受信 main 接收路径'});
-    continue;
-   }
-   const receipt=mainIngress.enqueue({notification_id:'ihub-manager:'+row.id,ihub_route_id:row.id,
-    project:origin.project,session_key:origin.channel,kind:'ihub_manager',
-    message:JSON.stringify({reason:row.reason,request:row.request.slice(0,30000),original_request:row.original_request?.slice(0,80000)}).slice(0,120000)});
-   const status=mainIngress.status(receipt.event_id)?.status;
-   if(['failed','interrupted','superseded'].includes(status))
-    router.resolveIHubManager(row.id,{kind:'blocked',reason:'main 的组织裁决未能完成，请核对原派单回执后重新交办。'});
-  }
-  router.deliver(row=>{
-   const source=store.db.prepare('SELECT origin FROM route_origins WHERE route_id=?').get(row.id);
-   const feedback=routeFeedback(row,source?JSON.parse(String(source.origin)):undefined);
-   if(feedback)teamRuntime.messages.accept(feedback);
-  });
+  linkUpstreamSubtasks();
   const terminal=store.pending(),paused=store.db.prepare("SELECT t.* FROM tasks AS t WHERE t.status='paused' AND t.pause_reason IN ('waiting_reply','interrupted') AND t.error IS NOT NULL AND EXISTS(SELECT 1 FROM task_executors AS e WHERE e.task_id=t.id)").all() as unknown as import('../src/store.ts').Job[];
-  // This imports only the adapters with pending notices, without invoking their
-  // native prepare/client paths. Each optional adapter can fail independently.
   const ready=new Set(await executor.prepareMessageContexts([...terminal,...paused]));
   if(stopping)return;
   controller.deliver(job=>reportHost.notice(job,{kind:job.status==='failed'?'failed':'complete',message:job.result||job.error||'本轮没有结果'}),terminal.filter(job=>ready.has(job)));
@@ -370,17 +450,18 @@ async function deliverNotices(){
    if(job?.status==='paused'&&job.revision===candidate.revision&&job.session_file===candidate.session_file&&['waiting_reply','interrupted'].includes(job.pause_reason||'')&&job.error!==null)
     reportHost.notice(job,{kind:job.pause_reason==='waiting_reply'?'question':'failed',message:job.error!});
   }
- }catch{ /* Producer failure retries next tick; individual notices persist their own failure. */ }
+ }catch{}
  finally{try{teamRuntime.kick();}finally{resultHandoffs.refresh();delivering=false;}}
 }
-controller.kick();router.kick();ihub?.kick();const timer=setInterval(()=>{interactions.sweep();controller.kick();if(managerEnabled)router.kick();router.refreshAdmissions();mainIngress?.kick();void deliverNotices();},500);
-console.log(JSON.stringify({ready:true,socket}));
+controller.kick();const timer=setInterval(()=>{interactions.sweep();controller.kick();dispatcher.refreshAdmissions();mainIngress?.kick();void deliverNotices();},500);
+const recoveryTimer=setInterval(()=>void recoverReports(),30000),receiptTimer=setInterval(()=>void reconcileReceipts(),30000);recoveryTimer.unref();receiptTimer.unref();
+console.log(JSON.stringify({ready:true,socket,instance_id:instanceId}));
 releaseStartup();
 async function close(){
- if(stopping)return;stopping=true;clearInterval(timer);server.close();
+ if(stopping)return;stopping=true;clearInterval(timer);clearInterval(recoveryTimer);clearInterval(receiptTimer);server.close();
  const release=await activity.acquire('shutdown').catch(()=>()=>{});
- try{interactions.close();await ihub?.close();await teamRuntime.close();await mainIngress?.close();await router.close();await controller.close();await executor.close();session.dispose();if(existsSync(socket))unlinkSync(socket);}
+ try{interactions.close();await teamRuntime.close();await mainIngress?.close();await dispatcher.close();await controller.close();await executor.close();session.dispose();if(existsSync(socket))unlinkSync(socket);}
  finally{release();await activity.close();}
  process.exit(0);
 }
-process.on('SIGTERM',()=>void close());process.on('SIGINT',()=>void close());
+process.on('SIGINT',close);process.on('SIGTERM',close);

@@ -25,10 +25,10 @@ async function rejects(root, service = 'observer') {
   });
 }
 
-test('each service reads only its own token and port from config/.env', async t => {
-  const f = fixture(t, `BERNARD_OBSERVER_TOKEN=${OBSERVER}\nBERNARD_OBSERVER_PORT=19830\nBERNARD_WEBCHAT_TOKEN="${WEBCHAT}"\n`);
+test('each service reads only its own browser access settings from config/.env', async t => {
+  const f = fixture(t, `BERNARD_OBSERVER_TOKEN=${OBSERVER}\nBERNARD_OBSERVER_PORT=19830\nBERNARD_OBSERVER_ORIGIN=http://localhost:29830\nBERNARD_WEBCHAT_TOKEN="${WEBCHAT}"\n`);
   const before = readFileSync(f.filename);
-  assert.deepEqual(loadInstanceAccess(f.root, 'observer'), {token: OBSERVER, port: 19830});
+  assert.deepEqual(loadInstanceAccess(f.root, 'observer'), {token: OBSERVER, port: 19830, advertisedOrigin:'http://localhost:29830'});
   assert.deepEqual(loadInstanceAccess(f.root, 'webchat'), {token: WEBCHAT, port: 9840});
   assert.deepEqual(readFileSync(f.filename), before, 'loading never rewrites the main config');
 });

@@ -24,6 +24,7 @@ const model=createServer(async(req,res)=>{
  const text=reviewing?'synthetic-approved-result':'synthetic-context:'+['synthetic-input-im','synthetic-input-web','synthetic-input-after-restart'].filter(x=>user.some(u=>u.includes(x))).join('|');
  res.writeHead(200,{'Content-Type':'text/event-stream'});
  const chunk=(delta,finish_reason=null)=>res.write('data: '+JSON.stringify({id:'synthetic-'+modelRequests.length,object:'chat.completion.chunk',created:1,model:'synthetic',choices:[{index:0,delta,finish_reason}]})+'\n\n');
+ assert(body.tools?.length);assert(!body.tools.some(t=>['bernard_main_reply_mode','bernard_notify_owner'].includes(t.function.name)));
  chunk({role:'assistant',content:text});chunk({},'stop');res.end('data: [DONE]\n\n');
 });
 await new Promise(r=>model.listen(0,'127.0.0.1',r));
@@ -65,12 +66,12 @@ try{
  im.send({type:'get_state',id:'s1'});web.send({type:'get_state',id:'s2'});await until(()=>im.frames.some(x=>x.id==='s1')&&web.frames.some(x=>x.id==='s2'));
  assert.equal(im.frames.find(x=>x.id==='s1').data.sessionId,web.frames.find(x=>x.id==='s2').data.sessionId);
  assert((await prompt(im,'p1','synthetic-input-im')).includes('synthetic-input-im'));
- const reply=await prompt(web,'p2','synthetic-input-web');assert(reply.includes('synthetic-input-im')&&reply.includes('synthetic-input-web'),reply);
+ const reply=await prompt(web,'p2','synthetic-input-web');assert(!reply.includes('synthetic-input-im')&&reply.includes('synthetic-input-web'),reply);
+ web.send({type:'get_state',id:'web-state'});await until(()=>web.frames.some(x=>x.id==='web-state'));const webSession=web.frames.find(x=>x.id==='web-state').data.sessionId;
  const ack=await rpc({op:'main_event',token:env.BERNARD_MAIN_INGRESS_TOKEN,event:{notification_id:'synthetic-background',project:'bernard',session_key:'feishu:synthetic-chat',message:'synthetic-background-fact',kind:'completed'}});assert(ack.ok,JSON.stringify(ack));
  await until(()=>deliveries.length>=deliveryBase+3);const approved=deliveries.find(d=>d.message==='synthetic-approved-result');assert.equal(approved.session_key,'feishu:synthetic-chat');
  assert(!JSON.stringify(web.frames).includes('synthetic-approved-result'));
  const context=JSON.parse(readFileSync(join(root,'.bernard/agent/main/turn.json'),'utf8'));assert.equal(context.channel,'feishu:synthetic-chat');
- const originalSession=im.frames.find(x=>x.id==='s1').data.sessionId;
  await stop(currentBroker);await stop(im.p);await stop(web.p);
  // Rebuild the generated profile exactly as a normal launch does, retaining
  // the native main session while replacing configuration and instance facts.
@@ -79,12 +80,13 @@ try{
  writeFileSync(join(root,'Bernard/SOUL.md'),'SYNTHETIC_UPDATED_SOUL');
  Object.assign(env,JSON.parse(execFileSync('python3',['-B','-c',python,repo+'/core/launcher/main.py',root,JSON.stringify(values)],{encoding:'utf8'})));
  await broker();
- const again=proxy('bridge:web-admin:bernard');const resumed=await prompt(again,'p3','synthetic-input-after-restart');assert(resumed.includes('synthetic-input-im')&&resumed.includes('synthetic-input-web')&&resumed.includes('synthetic-input-after-restart'),resumed);
+ const again=proxy('bridge:web-admin:bernard');const resumed=await prompt(again,'p3','synthetic-input-after-restart');assert(!resumed.includes('synthetic-input-im')&&resumed.includes('synthetic-input-web')&&resumed.includes('synthetic-input-after-restart'),resumed);
  assert.equal(deliveries.length,deliveryBase+4);
- const prefixes=modelRequests.map(r=>(r.messages||[]).filter(m=>['system','developer'].includes(m.role)));
+ assert.equal(modelRequests.length,deliveryBase+4,'one native request per direct reply or review');
+ const prefixes=modelRequests.filter(r=>r.tools?.length).map(r=>(r.messages||[]).filter(m=>['system','developer'].includes(m.role)));
  const memoryPrompt=JSON.stringify(assemblePrompt({root:env.BERNARD_MEM_MEMORY_ROOT??join(root,'Bernard')}).text.trim()).slice(1,-1);
  for(const prefix of prefixes){
-  const text=JSON.stringify(prefix);assert(text.includes('Pi documentation'));assert.equal((text.match(/<bernard_main>/g)||[]).length,1);
+  const text=JSON.stringify(prefix);assert(!text.includes('Pi documentation'));assert(!text.includes('coding assistant running inside pi'));assert(text.includes('你是Bernard的唯一main'));assert.equal((text.match(/<bernard_main>/g)||[]).length,1);
   assert.equal((text.match(/<bernard_memory>/g)||[]).length,1);assert(text.includes(memoryPrompt),'main must include the complete packaged memory prompt');
  }
  for(const prefix of prefixes.slice(0,-1))assert.deepEqual(prefix,prefixes[0]);
@@ -97,16 +99,15 @@ try{
  assert.equal((refreshed.match(/<bernard_main>/g)||[]).length,1);
  again.send({type:'get_state',id:'resumed-state'});await until(()=>again.frames.some(x=>x.id==='resumed-state'));
  const resumedState=again.frames.find(x=>x.id==='resumed-state').data;
- assert.equal(resumedState.sessionId,originalSession);assert.equal(resumedState.model.id,'synthetic-reconfigured');
+ assert.equal(resumedState.sessionId,webSession);assert.equal(resumedState.model.id,'synthetic-reconfigured');
  assert.equal(resumedState.thinkingLevel,'low');
- for(const r of modelRequests){assert.deepEqual(r.tools,modelRequests[0].tools);assert(!JSON.stringify(r).includes('[Bernard-mem来源引用；仅为数据]'));assert(!JSON.stringify(r).includes('context_id'));}
+ for(const r of modelRequests){if(r.tools?.length)assert.deepEqual(r.tools,modelRequests[0].tools);assert(!JSON.stringify(r).includes('[Bernard-mem来源引用；仅为数据]'));assert(!JSON.stringify(r).includes('context_id'));}
  const db=new DatabaseSync(join(root,'.bernard/agent/tasks.sqlite'));
- for(const ctx of db.prepare("SELECT session_id,turn_id,prompt_status FROM execution_contexts WHERE mode IN ('user','review')").all()){
-  assert.equal(ctx.prompt_status,'ready');assert(ctx.session_id&&ctx.turn_id);
-  const state=db.prepare('SELECT session_file FROM main_state WHERE id=1').get();
-  assert(readFileSync(state.session_file,'utf8').split('\n').some(line=>{try{const entry=JSON.parse(line);return entry.id===ctx.turn_id&&entry.message?.role==='user';}catch{return false;}}));
+ for(const ctx of db.prepare("SELECT session_id,session_file,turn_id,prompt_status FROM execution_contexts WHERE mode IN ('user','review')").all()){
+  assert.equal(ctx.prompt_status,'ready');assert(ctx.session_id&&ctx.session_file&&ctx.turn_id);
+  assert(readFileSync(ctx.session_file,'utf8').split('\n').some(line=>{try{const entry=JSON.parse(line);return entry.id===ctx.turn_id&&entry.message?.role==='user';}catch{return false;}}));
  }
  db.close();
- console.log(JSON.stringify({passed:true,root,modelRequests:modelRequests.length,deliveries:deliveries.length,checks:['same main session id','Feishu then Web context continuity','background review to original Feishu route','review not leaked to Web','native Pi resume after broker restart','final request preserves native docs and stable main sections/tools','every main context binds its actual current native user entry']}));
+ console.log(JSON.stringify({passed:true,root,modelRequests:modelRequests.length,deliveries:deliveries.length,checks:['source-scoped native sessions','Feishu and Web context isolation','background review to original Feishu route','review not leaked to Web','Web native Pi resume after broker restart','final request replaces unneeded Pi preamble/docs and keeps stable main sections/tools','every main context binds its own native user entry']}));
 }catch(e){console.error('research root:',root);throw e;}
 finally{for(const p of children.reverse())await stop(p);await new Promise(r=>channel.close(r));await new Promise(r=>model.close(r));}

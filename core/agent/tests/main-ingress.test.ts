@@ -1,3 +1,4 @@
+import {mockMainPublication} from './mock-main-publication.ts';
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {DatabaseSync} from 'node:sqlite';
@@ -8,48 +9,53 @@ import {createServer,createConnection} from 'node:net';
 import {createInterface} from 'node:readline';
 import {spawn,type ChildProcess} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
-import {MainIngress,type MainIHubManager,type MainNotice} from '../runtime/main-ingress.ts';
+import {MainIngress,type MainNotice} from '../runtime/main-ingress.ts';
 import type {MainRunner,Frame} from '../runtime/main-pi.ts';
 import {TaskStore} from '../src/store.ts';
 import {NativeInteractions} from '../runtime/native-interactions.ts';
-import {IHubTopology} from '../runtime/ihub-topology.ts';
 import {installTeamMessaging} from '../runtime/team-messages.ts';
 
 const token='synthetic-main-ingress-token-123456';
 const wait=async(fn:()=>boolean)=>{const end=Date.now()+5000;while(!fn()){if(Date.now()>end)throw Error('test deadline');await new Promise(r=>setTimeout(r,10));}};
 class Runner implements MainRunner {
- calls:Frame[]=[];commands:Frame[]=[];history:string[]=[];active=0;maximum=0;gate?:()=>Promise<void>;ui=false;userReply?:string;
- reply='approved';actions:Frame={};stage?:(actions:Frame)=>void;
+ calls:Frame[]=[];commands:Frame[]=[];history:string[]=[];active=0;maximum=0;gate?:()=>Promise<void>;ui=false;userReply?:string|null;publish?:(text:string|null)=>void;
+ reply:string|null='approved';actions:Frame={};stage?:(actions:Frame)=>void;
  async state(){return {sessionId:'synthetic-unique-main',sessionFile:'/synthetic/main.jsonl'};}
  async control(c:Frame){this.commands.push(c);return {data:{}};}
  async run(c:Frame,event:(e:Frame)=>void){
   this.calls.push(c);this.maximum=Math.max(this.maximum,++this.active);
   try{
    event({type:'agent_start'});
+   event({type:'extension_ui_request',id:'internal-status',method:'notify',message:'private-tool-result'});
    if(this.ui)event({type:'extension_ui_request',id:'synthetic-confirm',method:'confirm',title:'synthetic permission'});
    if(this.gate)await this.gate();
    this.stage?.(this.actions);
-   const text=c.message.includes('[BERNARD_MAIN_EVENT]')?this.reply:this.userReply??this.history.concat(c.message).join('|');
+   const text=c.message.includes('[BERNARD_MAIN_EVENT]')?this.reply:this.userReply!==undefined?this.userReply:this.history.concat(c.message).join('|');
    if(!c.message.includes('[BERNARD_MAIN_EVENT]'))this.history.push(c.message);
    event({type:'message_update',assistantMessageEvent:{type:'thinking_delta',delta:'private-thinking'}});
    event({type:'tool_execution_end',result:'private-tool-result'});
    event({type:'agent_end',messages:[{role:'toolResult',content:[{type:'text',text:'private-tool-result'}]},{role:'assistant',content:[{type:'thinking',thinking:'private-thinking'},{type:'text',text}],stopReason:'stop'}]});
-   event({type:'agent_settled'});return text;
+   this.publish?.(text);event({type:'agent_settled'});return text??'';
   }finally{this.active--;}
  }
  async close(){}
 }
-async function fixture(aliases=false,extra:Partial<ConstructorParameters<typeof MainIngress>[0]>={},resolveIHub?:MainIHubManager['resolve']){
+async function fixture(aliases=false,extra:Partial<ConstructorParameters<typeof MainIngress>[0]>={}){
  const root=mkdtempSync(join(tmpdir(),'bernard-main-unit-')),db=new DatabaseSync(join(root,'test.sqlite')),runner=new Runner();
- const delivered:{route:string;message:string;attachments:Frame[]}[]=[],prepared:{origin:string;prompt:string;ihubManager?:true}[]=[];
- if(resolveIHub)installTeamMessaging(db);
- const topology=resolveIHub?new IHubTopology(db):undefined;
+ const delivered:{route:string;message:string;attachments:Frame[]}[]=[],prepared:{origin:string;prompt:string}[]=[];
+ installTeamMessaging(db);
  let failDelivery=false,deliveryGate:((route:string,message:string,attachments:Frame[])=>Promise<void>)|undefined,isCurrent=(_notice:MainNotice)=>true;
  const ingress=new MainIngress({db,root,token,project:'synthetic',routes:[{channel:'feishu:owner',origin:'feishu:owner'},{channel:'bridge:web-admin:synthetic',origin:'bridge:web:synthetic'},...(aliases?[{channel:'bridge:web:synthetic',origin:'bridge:web:synthetic'}]:[])],runner,
-  current:n=>isCurrent(n),prepare:(route,prompt,binding)=>prepared.push({origin:route.origin,prompt,ihubManager:binding.ihubManager}),deliver:async(route,message,attachments)=>{if(failDelivery)throw Error('offline');await deliveryGate?.(route,message,attachments);delivered.push({route,message,attachments});},...extra,...(topology&&resolveIHub?{ihubManager:{topology,resolve:resolveIHub}}:{})});
+  current:n=>isCurrent(n),prepare:(route,prompt)=>prepared.push({origin:route.origin,prompt}),deliver:async(route,message,attachments)=>{if(failDelivery)throw Error('offline');await deliveryGate?.(route,message,attachments);delivered.push({route,message,attachments});},...extra});
+ const bindMockPublisher=(target:MainIngress)=>{runner.publish=text=>{
+  const row=db.prepare("SELECT c.id,c.token FROM execution_contexts c JOIN main_turns t ON t.id=c.id WHERE t.status='running'").get()!;
+  const binding={id:String(row.id),token:String(row.token)};target.executionContexts.assembled(binding.id,'synthetic-unique-main','native-turn',true);
+  mockMainPublication(target,binding,text);
+ };};
+ if(!extra.validatePrompt)bindMockPublisher(ingress);
  runner.stage=actions=>{
   if(!Object.keys(actions).length)return;
-  const row=db.prepare("SELECT id,token FROM execution_contexts WHERE id=(SELECT id FROM main_turns WHERE status='running')").get()!;
+  const row=db.prepare("SELECT c.id,c.token FROM execution_contexts c JOIN main_turns t ON t.id=c.id WHERE t.status='running'").get()!;
   ingress.executionContexts.assembled(String(row.id),'synthetic-unique-main','native-turn',true);
   ingress.stageActions({id:String(row.id),token:String(row.token)},actions);
  };
@@ -57,7 +63,7 @@ async function fixture(aliases=false,extra:Partial<ConstructorParameters<typeof 
  const server=createServer(s=>{const first=createInterface({input:s});first.once('line',line=>{first.close();ingress.attach(s,JSON.parse(line));});});
  await new Promise<void>(r=>server.listen(socket,r));
  const clients:{destroy:()=>unknown}[]=[],processes:ChildProcess[]=[];
- async function peer(channel:string,cap=token,generic:boolean|'pcon'=false,stream=false){
+ async function peer(channel:string,cap=token,generic:boolean|'pcon'=false,stream=false,deferred=false){
   if(generic==='pcon'){
    const adapter=fileURLToPath(new URL('../bin/pi-connect-adapter.mjs',import.meta.url));
    const child=spawn(process.execPath,[adapter],{cwd:root,env:{...process.env,BERNARD_AGENT_STATE:root,CC_PROJECT:'synthetic',CC_SESSION_KEY:channel,BERNARD_MAIN_INGRESS_TOKEN:cap},stdio:['pipe','pipe','pipe']});
@@ -78,90 +84,60 @@ async function fixture(aliases=false,extra:Partial<ConstructorParameters<typeof 
    frames.push(type==='agent_end'?{type,messages:[{role:'assistant',content:[{type:'text',text:f.text}],errorMessage:f.error,stopReason:f.failed?'error':'stop'}]}:
     type==='extension_ui_request'?{type,id:f.interaction_id,method:f.interaction,...f.detail}:{...f,type});
   });
-  await new Promise(r=>s.once('connect',r));s.write(JSON.stringify({op:'conversation',version:1,project:'synthetic',channel,token:cap,...(stream?{stream:'main.v1'}:{})})+'\n');
+  await new Promise(r=>s.once('connect',r));s.write(JSON.stringify({op:'conversation',version:1,project:'synthetic',channel,token:cap,...(stream?{stream:'main.v1'}:{}),...(deferred?{delivery:'deferred'}:{})})+'\n');
   await wait(()=>frames.length>0);
   return {frames,send:(c:Frame)=>{commands.set(c.id,c.type);return s.write(JSON.stringify(generic?c:{id:c.id,method:methods[c.type],params:{text:c.message,interaction_id:c.id,value:c.value,cancelled:c.cancelled}})+'\n');},socket:s};
  }
- return {root,db,runner,ingress,delivered,prepared,topology,peer,gateDelivery:(gate:typeof deliveryGate)=>{deliveryGate=gate;},current:(check:typeof isCurrent)=>{isCurrent=check;},fail:(value:boolean)=>{failDelivery=value;},close:async()=>{await ingress.close();clients.forEach(s=>s.destroy());await new Promise<void>(r=>server.close(()=>r()));await Promise.all(processes.map(p=>p.exitCode!==null||p.signalCode!==null?undefined:new Promise(r=>p.once('exit',r))));db.close();}};
+ return {root,db,runner,ingress,bindMockPublisher,delivered,prepared,peer,gateDelivery:(gate:typeof deliveryGate)=>{deliveryGate=gate;},current:(check:typeof isCurrent)=>{isCurrent=check;},fail:(value:boolean)=>{failDelivery=value;},close:async()=>{await ingress.close();clients.forEach(s=>s.destroy());await new Promise<void>(r=>server.close(()=>r()));await Promise.all(processes.map(p=>p.exitCode!==null||p.signalCode!==null?undefined:new Promise(r=>p.once('exit',r))));db.close();}};
 }
 const notice=(extra:Partial<MainNotice>={}):MainNotice=>({project:'synthetic',session_key:'feishu:owner',notification_id:'n1',message:'internal-facts',kind:'completed',...extra});
 
-function iHubBinding(f:Awaited<ReturnType<typeof fixture>>){
- const row=f.db.prepare("SELECT id,token FROM execution_contexts WHERE id=(SELECT id FROM main_turns WHERE status='running')").get()!;
+test('catalog ingress fingerprints real POST before ledger reuse and dispatches exact opaque selection once',async()=>{
+ const channel='webchat:bernard',f=await fixture(false,{routes:[{channel,origin:channel,delivery:'catalog'}]});
+ try{
+  const peer=await f.peer(channel,token,true);
+  peer.frames.length=0;
+  peer.send({id:'doc-import',method:'documents',params:{input:{op:'import',requestId:'323e4567-e89b-42d3-a456-426614174000',markdown:{name:'Stable.md',base64:Buffer.from('# Stable').toString('base64')},images:[],pathMappings:[]}}});
+  await wait(()=>peer.frames.some(frame=>frame.kind==='response'&&frame.id==='doc-import'));
+  const imported=peer.frames.find(frame=>frame.id==='doc-import')!;assert.equal(imported.ok,true,JSON.stringify(imported));assert.equal(imported.data.revision,1);
+  const documentId=imported.data.documentId;peer.send({id:'doc-get',method:'documents',params:{input:{op:'get',documentId,revision:1}}});await wait(()=>peer.frames.some(frame=>frame.id==='doc-get'));const selectionToken=peer.frames.find(frame=>frame.id==='doc-get')!.data.selectionToken,requestId='123e4567-e89b-42d3-a456-426614174000',post={request_id:requestId,text:'review saved',messageAttachments:[],readingSelection:{selectionToken,editorSessionId:null},draftSnapshotCandidate:null};
+  peer.send({id:'saved-selection',method:'submit',params:post});await wait(()=>peer.frames.some(frame=>frame.kind==='response'&&frame.id==='saved-selection'));assert.equal(peer.frames.find(frame=>frame.id==='saved-selection')!.ok,true);
+  const payload=JSON.parse(String(f.db.prepare('SELECT payload FROM main_turns WHERE id=?').get(requestId)!.payload));assert.deepEqual(payload.readingContext,{kind:'document',documentId,revision:1,title:'Stable',viewMode:'reading'});await wait(()=>f.db.prepare('SELECT settlement_status FROM reading_context_calls WHERE request_id=?').get(requestId)?.settlement_status==='committed');const calls=f.runner.calls.length;
+  peer.send({id:'changed-duplicate',method:'submit',params:{...post,text:'changed'}});await wait(()=>peer.frames.some(frame=>frame.id==='changed-duplicate'));assert.deepEqual(peer.frames.find(frame=>frame.id==='changed-duplicate'),{kind:'response',id:'changed-duplicate',ok:false,error:'MESSAGE_REQUEST_PAYLOAD_MISMATCH'});assert.equal(f.runner.calls.length,calls);
+  peer.send({id:'message-query',method:'message_request',params:{action:'query',request_id:requestId}});await wait(()=>peer.frames.some(frame=>frame.id==='message-query'));assert.equal(peer.frames.find(frame=>frame.id==='message-query')!.data.receiptStatus,'committed');
+  peer.send({id:'canonical-rejected',method:'submit',params:{request_id:'223e4567-e89b-42d3-a456-426614174000',text:'draft',messageAttachments:[],readingSelection:{selectionToken,kind:'document'},draftSnapshotCandidate:null}});await wait(()=>peer.frames.some(frame=>frame.id==='canonical-rejected'));assert.equal(peer.frames.find(frame=>frame.id==='canonical-rejected')!.error,'READING_CONTEXT_EXACT_REVISION_REQUIRED');
+ }finally{await f.close();}
+});
+
+function activeBinding(f:Awaited<ReturnType<typeof fixture>>){
+ const row=f.db.prepare("SELECT c.id,c.token FROM execution_contexts c JOIN main_turns t ON t.id=c.id WHERE t.status='running'").get()!;
  f.ingress.executionContexts.assembled(String(row.id),'synthetic-unique-main','native-turn',true);
  return {id:String(row.id),token:String(row.token)};
 }
-const managerNotice=()=>notice({kind:'ihub_manager',ihub_route_id:'route-a',notification_id:'ihub-manager:route-a'});
-const newRoot={id:'delivery',responsibility:'Synthetic delivery',prompt:'Coordinate the synthetic deliverable'};
-
-test('iHub manager commits a trusted review’s topology and advice together',async()=>{
- const resolved:unknown[]=[];
- const f=await fixture(false,{},(route,decision)=>resolved.push({route,decision}));
+test('exact Branch control requires the live authenticated user turn and matching confirmation',async()=>{
+ const f=await fixture();let checked=0;
+ const task_id='01234567-89ab-cdef-0123-456789abcdef',expected_revision=7;
+ const request={task_id,expected_revision};
  try{
-  f.runner.reply='NO_REPLY';
+  f.runner.reply=null;
   f.runner.stage=()=>{
-   const binding=iHubBinding(f);
-   assert.deepEqual(f.ingress.ihubTopology(binding,{op:'list'}),{revision:0,nodes:[]});
-   assert.throws(()=>f.ingress.ihubTopology(binding,{op:'advise',target:'root',root_id:newRoot.id}),/ihub_manager_root_unavailable/);
-   f.ingress.ihubTopology(binding,{op:'replace',expected_revision:0,nodes:[newRoot]});
-   f.ingress.ihubTopology(binding,{op:'advise',target:'root',root_id:newRoot.id});
-   assert.equal(f.topology!.snapshot().revision,0);
-   assert.deepEqual(resolved,[]);
+   const binding=activeBinding(f),row=f.db.prepare('SELECT kind,payload FROM main_turns WHERE id=?').get(binding.id)!;
+   if(row.kind==='review')assert.throws(()=>f.ingress.branchControlOrigin(binding,{...request,status_only:true}),/main_user_turn_required/);
+   else if(JSON.parse(String(row.payload)).message.startsWith('暂停 ')){
+    assert.equal(f.ingress.branchControlOrigin(binding,request).channel,'feishu:owner');
+    assert.throws(()=>f.ingress.branchControlOrigin(binding,{...request,expected_revision:8}),/confirmation_required/);
+    assert.throws(()=>f.ingress.branchControlOrigin(binding,{...request,operation:'cancel'}),/confirmation_required/);
+   }else{
+    assert.throws(()=>f.ingress.branchControlOrigin(binding,request),/confirmation_required/);
+    assert.throws(()=>f.ingress.stageActions(binding,{team_messages:[{background:'Synthetic request',message:'Pause a branch',work:{operation:'pause',instruction:'Pause a branch'}}]}),/requires_exact_target/);
+    assert.equal(f.ingress.branchControlOrigin(binding,{...request,status_only:true}).channel,'feishu:owner');
+   }
+   checked++;
   };
-  const ack=f.ingress.enqueue(managerNotice());
-  await wait(()=>f.ingress.status(ack.event_id)?.status==='completed');
-  assert.equal(f.prepared[0].ihubManager,true);
-  assert.match(f.prepared[0].prompt,/BERNARD_IHUB_MANAGER_REVIEW/);
-  assert.deepEqual(f.topology!.snapshot(),{revision:1,nodes:[newRoot]});
-  assert.deepEqual(resolved,[{route:'route-a',decision:{kind:'root',root_id:newRoot.id}}]);
- }finally{await f.close();}
-});
-
-test('iHub manager ignores placeholder values in fields the selected op does not use',async()=>{
- const resolved:unknown[]=[];
- const f=await fixture(false,{},(route,decision)=>resolved.push({route,decision}));
- try{
-  f.runner.reply='NO_REPLY';
-  f.runner.stage=()=>{
-   const binding=iHubBinding(f);
-   const filler={expected_revision:0,nodes:[],target:'branch',root_id:'',reason:''};
-   assert.deepEqual(f.ingress.ihubTopology(binding,{op:'list',...filler}),{revision:0,nodes:[]});
-   assert.deepEqual(f.ingress.ihubTopology(binding,{op:'list',...filler,target:'root',reason:'checking current roots'}),{revision:0,nodes:[]});
-   assert.throws(()=>f.ingress.ihubTopology(binding,{op:'list',root_id:'delivery'}),/invalid_ihub_manager_action/);
-   assert.throws(()=>f.ingress.ihubTopology(binding,{op:'list',nodes:[newRoot]}),/invalid_ihub_manager_action/);
-   assert.throws(()=>f.ingress.ihubTopology(binding,{op:'list',extra:''}),/invalid_ihub_manager_action/);
-   f.ingress.ihubTopology(binding,{op:'replace',expected_revision:0,nodes:[newRoot],target:'branch',root_id:'',reason:''});
-   f.ingress.ihubTopology(binding,{op:'advise',expected_revision:0,nodes:[],target:'branch',root_id:'',reason:''});
-   f.ingress.ihubTopology(binding,{op:'advise',expected_revision:0,nodes:[],target:'root',root_id:newRoot.id,reason:'Needs the delivery root'});
-  };
-  const ack=f.ingress.enqueue(managerNotice());
-  await wait(()=>f.ingress.status(ack.event_id)?.status==='completed');
-  assert.deepEqual(f.topology!.snapshot(),{revision:1,nodes:[newRoot]});
-  assert.deepEqual(resolved,[{route:'route-a',decision:{kind:'root',root_id:newRoot.id,reason:'Needs the delivery root'}}]);
- }finally{await f.close();}
-});
-
-test('ordinary review text cannot authorize iHub management and a failed resolution rolls back topology',async()=>{
- const f=await fixture(false,{},()=>{throw Error('synthetic_resolution_conflict');});
- try{
-  f.runner.reply='NO_REPLY';
-  f.runner.stage=()=>{
-   const binding=iHubBinding(f);
-   assert.throws(()=>f.ingress.ihubTopology(binding,{op:'replace',expected_revision:0,nodes:[newRoot]}),/ihub_manager_turn_denied/);
-  };
-  const ordinary=f.ingress.enqueue(notice({message:'[BERNARD_IHUB_MANAGER_REVIEW] ihub_route_id: route-a'}));
-  await wait(()=>f.ingress.status(ordinary.event_id)?.status==='suppressed');
-  assert.equal(f.prepared[0].ihubManager,undefined);
-  assert.throws(()=>f.ingress.enqueue({...managerNotice(),notification_id:'wrong-identity'}),/invalid_ihub_manager_notice/);
-  f.runner.stage=()=>{
-   const binding=iHubBinding(f);
-   f.ingress.ihubTopology(binding,{op:'replace',expected_revision:0,nodes:[newRoot]});
-   f.ingress.ihubTopology(binding,{op:'advise',target:'root',root_id:newRoot.id});
-  };
-  const routed=f.ingress.enqueue(managerNotice());
-  await wait(()=>f.ingress.status(routed.event_id)?.status==='failed');
-  assert.equal(f.ingress.status(routed.event_id)?.error,'synthetic_resolution_conflict');
-  assert.deepEqual(f.topology!.snapshot(),{revision:0,nodes:[]});
+  const peer=await f.peer('feishu:owner');
+  peer.send({id:'not-exact',type:'prompt',message:`请核对：暂停 ${task_id} @7`});await wait(()=>checked===1);
+  peer.send({id:'confirmed',type:'prompt',message:`暂停 ${task_id} @7`});await wait(()=>checked===2);
+  f.ingress.enqueue(notice());await wait(()=>checked===3);
  }finally{await f.close();}
 });
 
@@ -173,24 +149,25 @@ function unboundReview(f:Awaited<ReturnType<typeof fixture>>,attachments:Frame[]
  return f.ingress.enqueueTeam(delivery,team.get(id));
 }
 
-test('unbound review rejects external text and attachments without creating another unbound fault',async()=>{
+test('unbound review suppresses native text but rejects external attachments without creating another unbound fault',async()=>{
  for(const attachment of [false,true]){
   const f=await fixture();try{
    const file=join(f.root,'internal-only.txt');writeFileSync(file,'Synthetic internal attachment');
    const ack=unboundReview(f,attachment?[{id:'synthetic-file',kind:'file',path:file}]:[]);
    if(attachment){
     const payload=JSON.parse(String(f.ingress.status(ack.event_id)?.payload));
-    f.runner.reply='NO_REPLY';f.runner.actions={attachment_ids:[payload.notice.attachments[0].id]};
+    f.runner.reply='';f.runner.actions={attachment_ids:[payload.notice.attachments[0].id]};
    }
-   await wait(()=>f.ingress.status(ack.event_id)?.status==='failed');
-   assert.equal(f.ingress.status(ack.event_id)?.route,'internal:main');
-   assert.equal(f.ingress.status(ack.event_id)?.error,'main_external_route_unbound');
+   await wait(()=>f.ingress.status(ack.event_id)?.status===(attachment?'failed':'suppressed'));
+   const row=f.ingress.status(ack.event_id)!;assert.equal(row.route,'internal:main');
+   if(attachment)assert.equal(row.error,'main_external_route_unbound');
+   else {assert(row.approved);assert.equal(row.result,null);assert.equal(JSON.parse(row.payload).decision.send,false);}
    assert.equal(f.delivered.length,0);assert.equal(f.runner.calls.length,1);
    assert.equal(f.db.prepare('SELECT count(*) n FROM main_turns').get()?.n,1);
    assert.equal(f.db.prepare("SELECT count(*) n FROM team_messages WHERE kind='control_fault'").get()?.n,0);
-   assert.deepEqual(f.ingress.retry(ack.event_id),{retried:false,error:'main_turn_not_replayable'});
+   assert.deepEqual(f.ingress.retry(ack.event_id),attachment?{retried:false,error:'main_turn_not_replayable'}:{retried:false});
    const prompt=f.runner.calls[0].message;
-   assert.match(prompt,/本轮没有绑定外部收件渠道/);assert.match(prompt,/最终只输出NO_REPLY/);
+   assert.match(prompt,/本轮没有绑定外部收件渠道/);assert.match(prompt,/内部事件默认静默结算/);
    assert.equal(JSON.parse(prompt.split('\n').at(-1)).external_delivery_allowed,false);
   }finally{await f.close();}
  }
@@ -198,28 +175,12 @@ test('unbound review rejects external text and attachments without creating anot
 
 test('unbound review can remain silent and commit internal coordination without guessing a recipient',async()=>{
  const f=await fixture();try{
-  f.runner.reply='NO_REPLY';f.runner.actions={team_messages:[{background:'Existing authorized work',message:'Synthetic internal coordination'}]};
+  f.runner.reply=null;f.runner.actions={team_messages:[{background:'Existing authorized work',message:'Synthetic internal coordination',target_task_id:'task-1'}]};
   const ack=unboundReview(f);await wait(()=>f.ingress.status(ack.event_id)?.status==='completed');
   assert.equal(f.delivered.length,0);assert.equal(f.runner.calls.length,1);
   const message=f.db.prepare("SELECT origin,message FROM team_messages WHERE sender_kind='main'").get()!;
   assert.equal(JSON.parse(String(message.origin)).channel,'internal:main');assert.equal(message.message,'Synthetic internal coordination');
   assert.equal(f.db.prepare("SELECT count(*) n FROM main_turns WHERE status='failed'").get()?.n,0);
- }finally{await f.close();}
-});
-
-test('only authenticated durable front prompts can answer native requests, independently of main inference',async()=>{
- const f=await fixture(true);try{
-  const seen:{origin:unknown;text:string;durable:boolean}[]=[];
-  f.ingress.setUserInputHandler((origin,text)=>{seen.push({origin,text,durable:!!f.db.prepare("SELECT 1 FROM main_turns WHERE kind='user' AND json_extract(payload,'$.message')=?").get(text)});return {handled:true,accepted:true};});
-  f.ingress.enqueue(notice({kind:'notice',message:'Background: 原生回复 synthetic'}));
-  await wait(()=>f.runner.calls.length===1);assert.equal(seen.length,0);
-  const invalid=await f.peer('bridge:web-admin:synthetic','wrong-token');
-  invalid.send({id:'bad-native',type:'prompt',message:'unauthenticated'});await new Promise(r=>setTimeout(r,20));assert.equal(seen.length,0);
-  const peer=await f.peer('bridge:web-admin:synthetic');peer.send({id:'native',type:'prompt',message:'原生回复 synthetic'});
-  await wait(()=>seen.length===1&&f.runner.calls.length===2);
-  assert.deepEqual(seen[0],{origin:{role:'front',project:'synthetic',channel:'bridge:web:synthetic'},text:'原生回复 synthetic',durable:true});
-  assert.match(f.runner.calls[1].message,/BERNARD_NATIVE_REPLY_RESULT/);assert.match(f.runner.calls[1].message,/不表示操作已执行或任务完成/);
-  assert.equal(seen.length,1);
  }finally{await f.close();}
 });
 
@@ -236,12 +197,12 @@ test('answered cancelled and restarted native requests invalidate queued or prev
    f.current(notice=>!notice.notification_id.startsWith('native-interaction:')||active.isPending(notice.notification_id.slice('native-interaction:'.length)));
    if(scenario==='answered')f.fail(true);
    const pending=service.request(job,{executor:'native',sessionRef:'native:synthetic',kind:'approval',summary:'Synthetic approval',choices:[{id:'allow',label:'Allow'}],signal:signal.signal});
-   const notice=notices[0];assert(service.isPending(notice.notification_id.slice('native-interaction:'.length)));
+   const notice=notices[0];const interactionId=notice.notification_id.slice('native-interaction:'.length);
+   assert(service.isPending(interactionId));
    const row=()=>f.db.prepare("SELECT * FROM main_turns WHERE json_extract(payload,'$.notice.notification_id')=?").get(notice.notification_id)!;
    if(scenario==='answered'){
     await wait(()=>Number(row().attempts)===1);
-    const command=notice.message.match(/原生回复 [a-f0-9-]{36} [a-f0-9]{32} allow/)![0];
-    assert.equal(service.respondFromUser(origin,command).accepted,true);await pending;
+    assert.equal(service.resolveFromMain(origin,{interaction_id:interactionId,decision:'allow'}).accepted,true);await pending;
     f.fail(false);f.db.prepare('UPDATE main_turns SET due=0 WHERE id=?').run(row().id);f.ingress.kick();
    }else{
     const rejected=assert.rejects(pending,/native_interaction_/);
@@ -249,7 +210,7 @@ test('answered cancelled and restarted native requests invalidate queued or prev
     signal.abort();await rejected;
    }
    await wait(()=>row().status==='superseded');
-   assert.equal(f.delivered.length,0);assert.equal(active.isPending(notice.notification_id.slice('native-interaction:'.length)),false);
+   assert.equal(f.delivered.length,0);assert.equal(active.isPending(interactionId),false);
    assert.equal(f.runner.calls.length,scenario==='answered'?1:0);
   }finally{service.close();if(active!==service)active.close();await f.close();store.db.close();}
  }
@@ -289,6 +250,21 @@ test('pcon model errors are durable asynchronous deliveries and retries never re
  }finally{await f.close();}
 });
 
+test('pcon parent text is a single live attempt on its bound lane, separate from final approval and restart',async()=>{
+ const f=await fixture();let release!:()=>void;const gate=new Promise<void>(r=>release=r);f.runner.gate=()=>gate;f.runner.userReply='final';
+ try{
+  const peer=await f.peer('feishu:owner',token,'pcon');peer.send({id:1,type:'prompt',message:'owner input'});await wait(()=>f.runner.active===1);
+  const binding=activeBinding(f),data={action:'parent_text',entry:'synthetic-native-id',text:'working',input_version:1};
+  assert.deepEqual(await f.ingress.publishPreview(binding,data),{accepted:true});assert.deepEqual(await f.ingress.publishPreview(binding,data),{accepted:true,duplicate:true});
+  assert.deepEqual(f.delivered,[{route:'feishu:owner',message:'working',attachments:[]}]);assert.equal(f.ingress.status(binding.id)?.approved,0);
+  f.fail(true);assert.deepEqual(await f.ingress.publishPreview(binding,{...data,entry:'uncertain'}),{accepted:true,delivery:'unconfirmed'});f.fail(false);
+  release();await wait(()=>f.delivered.length===2);assert.equal(f.delivered[1].message,'final');
+  assert.throws(()=>f.ingress.publishPreview(binding,data),/execution_turn_not_ready/);
+  await f.ingress.close();const after=new MainIngress({db:f.db,root:f.root,token,project:'synthetic',routes:[{channel:'feishu:owner',origin:'feishu:owner'}],runner:f.runner,prepare:()=>{},deliver:async()=>assert.fail('must never replay parent text')});
+  after.kick();await new Promise(r=>setImmediate(r));assert.equal(f.runner.calls.length,1);assert.equal(f.db.prepare("SELECT count(*) AS n FROM main_turns WHERE kind='parent_text' AND approved=0 AND status='published'").get()?.n,2);await after.close();
+ }finally{release();await f.close();}
+});
+
 test('restart resumes unstarted pcon input but only notifies interruption for a previously running turn',async()=>{
  const f=await fixture();try{
   await f.ingress.close();
@@ -296,7 +272,7 @@ test('restart resumes unstarted pcon input but only notifies interruption for a 
   insert.run('in-flight',JSON.stringify({reply_mode:'deferred',message:'never-replay'}),'running',1);
   insert.run('accepted',JSON.stringify({reply_mode:'deferred',message:'run-once'}),'pending',2);
   const after=new MainIngress({db:f.db,root:f.root,token,project:'synthetic',routes:[{channel:'feishu:owner',origin:'feishu:owner'}],runner:f.runner,prepare:()=>{},deliver:async(route,message)=>{f.delivered.push({route,message,attachments:[]});}});
-  after.kick();await wait(()=>f.delivered.length===2);
+  f.bindMockPublisher(after);after.kick();await wait(()=>f.delivered.length===2);
   assert.equal(f.runner.calls.length,1);assert.equal(f.runner.calls[0].message,'run-once');
   assert.match(f.delivered[0].message,/服务中断/);assert.equal(f.delivered[1].message,'run-once');
   await after.close();
@@ -337,7 +313,16 @@ test('generic conversation endpoint exposes durable receipt and neutral events w
   assert.equal(peer.frames[0].kind,'ready');
   peer.send({id:'state',method:'state'});await wait(()=>peer.frames.some(x=>x.id==='state'));
   assert.equal(peer.frames.find(x=>x.id==='state')?.data.conversation_id,'synthetic-unique-main');
+  const sibling=await f.peer('feishu:owner',token,true);let release!:()=>void;const gate=new Promise<void>(r=>release=r);f.runner.gate=()=>gate;
   peer.send({id:'input',method:'submit',params:{text:'generic-user-message'}});
+  try{
+   await wait(()=>f.runner.active===1);const binding=activeBinding(f);
+   const data={action:'parent_text',entry:'first',text:'still working',input_version:1};
+   await f.ingress.publishPreview(binding,data);await f.ingress.publishPreview(binding,data);
+   await wait(()=>peer.frames.some(x=>x.event==='assistant.commentary'));
+   assert.deepEqual(peer.frames.filter(x=>x.event==='assistant.commentary').map(x=>[x.request_id,x.text]),[[binding.id,'still working']]);
+   assert(!sibling.frames.some(x=>x.event==='assistant.commentary'));assert.equal(f.delivered.length,0);
+  }finally{release();}
   await wait(()=>peer.frames.some(x=>x.event==='turn.settled'));
   const receipt=peer.frames.find(x=>x.id==='input');
   assert.equal(receipt?.ok,true);assert(f.db.prepare('SELECT id FROM main_turns WHERE id=?').get(receipt?.data.request_id));
@@ -420,7 +405,7 @@ test('final_only suppression and attachment snapshots require explicit main appr
   const ack=f.ingress.enqueue(notice({notification_id:'file',attachments:[{kind:'file',path:file,name:'result.txt'}]}));
   const row=f.db.prepare('SELECT payload FROM main_turns WHERE id=?').get(ack.event_id)!;
   const attachment=JSON.parse(String(row.payload)).notice.attachments[0];
-  f.runner.reply='NO_REPLY';f.runner.actions={attachment_ids:[attachment.id]};writeFileSync(file,'changed-original');release();
+  f.runner.reply='';f.runner.actions={attachment_ids:[attachment.id]};writeFileSync(file,'changed-original');release();
   await wait(()=>f.delivered.length===1);
   assert.equal(readFileSync(f.delivered[0].attachments[0].path,'utf8'),'original-artifact');
   const outside=mkdtempSync(join(tmpdir(),'outside-main-'));writeFileSync(join(outside,'secret'),'synthetic');symlinkSync(join(outside,'secret'),join(f.root,'escape'));
@@ -434,7 +419,7 @@ test('restart does not replay uncertain user execution and resumes persisted del
   f.fail(true);f.ingress.enqueue(notice());await wait(()=>!!f.db.prepare("SELECT error FROM main_turns WHERE kind='review'").get()?.error);
   await f.ingress.close();f.db.prepare('UPDATE main_turns SET due=0').run();
   const after=new MainIngress({db:f.db,root:f.root,token,project:'synthetic',routes:[{channel:'feishu:owner',origin:'feishu:owner'}],runner:f.runner,prepare:()=>{},deliver:async(route,message)=>{f.delivered.push({route,message,attachments:[]});}});
-  after.kick();await wait(()=>f.delivered.length===1);
+  f.bindMockPublisher(after);after.kick();await wait(()=>f.delivered.length===1);
   assert.equal(f.db.prepare("SELECT status FROM main_turns WHERE id='uncertain'").get()?.status,'interrupted');assert.equal(f.runner.calls.length,1);
   await after.close();
  }finally{await f.close();}
@@ -536,7 +521,7 @@ test('partial attachment delivery survives restart, preserves approved order and
   // Simulate a crash after claiming the unfinished part, before its ACK.
   f.db.prepare("UPDATE main_turns SET status='sending' WHERE id=?").run(ack.event_id);
   const after=new MainIngress({db:f.db,root:f.root,token,project:'synthetic',routes:[{channel:'feishu:owner',origin:'feishu:owner'}],runner:f.runner,prepare:()=>{},deliver:async(route,message,attachments)=>{f.delivered.push({route,message,attachments});}});
-  after.kick();await wait(()=>after.status(ack.event_id)?.status==='delivered');
+  f.bindMockPublisher(after);after.kick();await wait(()=>after.status(ack.event_id)?.status==='delivered');
   await wait(()=>after.status(later.event_id)?.status==='delivered');
   assert.equal(f.delivered.length,4);assert.equal(f.delivered[2].attachments[0].name,'second.txt');assert.equal(f.delivered[3].message,'later-approved');assert.equal(f.runner.calls.length,2);
   await after.close();
@@ -616,9 +601,9 @@ test('a failed notice summary cannot create another failure summary across the q
  }finally{await f.close();}
 });
 
-test('ordinary explicit silence creates no delivery or Router work; plain text is delivered without JSON parsing',async()=>{
+test('an empty ordinary final creates no delivery or Router work; plain text is delivered without JSON parsing',async()=>{
  const f=await fixture();try{
-  f.runner.userReply='NO_REPLY';const peer=await f.peer('feishu:owner');peer.send({id:1,type:'prompt',message:'quiet'});
+  f.runner.userReply=null;const peer=await f.peer('feishu:owner');peer.send({id:1,type:'prompt',message:'quiet'});
   await wait(()=>peer.frames.some(x=>x.type==='agent_settled'));
   assert.equal(f.delivered.length,0);assert.equal(f.db.prepare("SELECT status FROM main_turns WHERE kind='user'").get()?.status,'suppressed');
   assert.equal(f.runner.calls.length,1);assert.equal(f.runner.commands.length,0);
@@ -632,7 +617,7 @@ test('ordinary explicit silence creates no delivery or Router work; plain text i
 test('all user/team message combinations persist one decision and independent routing work',async()=>{
  for(const send of [true,false])for(const team of [true,false]){
   const f=await fixture();try{
-   f.runner.reply=send?'user-body':'NO_REPLY';f.runner.actions=team?{team_messages:[{background:'authorized work',message:'private-team-body'}]}:{};
+   f.runner.reply=send?'user-body':null;f.runner.actions=team?{team_messages:[{background:'authorized work',message:'private-team-body',target_task_id:'task-1'}]}:{};
    const ack=f.ingress.enqueue(notice({kind:'question'}));await wait(()=>Number(f.ingress.status(ack.event_id)?.approved)>0);
    await wait(()=>f.delivered.length===(send?1:0));
    assert.equal(f.db.prepare('SELECT count(*) n FROM team_messages').get()?.n,team?1:0);
@@ -644,7 +629,7 @@ test('all user/team message combinations persist one decision and independent ro
 
 test('pending internal routing does not block or resend the successful external message',async()=>{
  const f=await fixture();try{
-  f.runner.reply='user-body';f.runner.actions={team_messages:[{background:'original work',message:'team-body'}]};
+  f.runner.reply='user-body';f.runner.actions={team_messages:[{background:'original work',message:'team-body',target_task_id:'task-1'}]};
   const ack=f.ingress.enqueue(notice({kind:'question'}));await wait(()=>f.delivered.length===1);
   const row=f.db.prepare('SELECT * FROM team_messages').get()!;f.db.prepare("UPDATE team_messages SET route_status='route_failed',error='temporary' WHERE message_id=?").run(row.message_id);
   for(let i=0;i<3;i++)f.ingress.kick();await new Promise(r=>setTimeout(r,20));
@@ -654,13 +639,38 @@ test('pending internal routing does not block or resend the successful external 
 
 test('broker rejects a successful-looking final decision when the program assembly acknowledgement failed',async()=>{
  const f=await fixture(false,{validatePrompt:()=>({ok:false,session_id:'native',turn_id:'native-turn'})});try{
-  f.runner.userReply='NO_REPLY';const p=await f.peer('feishu:owner');p.send({id:1,type:'prompt',message:'missing instance'});
+  f.runner.userReply=null;const p=await f.peer('feishu:owner');p.send({id:1,type:'prompt',message:'missing instance'});
   await wait(()=>p.frames.some(x=>x.type==='agent_settled'));
   assert.equal(f.db.prepare("SELECT status FROM main_turns WHERE kind='user'").get()?.status,'failed');
   assert.equal(f.delivered.length,0);assert.equal(f.db.prepare('SELECT prompt_status FROM execution_contexts').get()?.prompt_status,'failed');
  }finally{await f.close();}
 });
 
+test('a review or direct reply without a final seal cannot approve a body or staged action',async()=>{
+ for(const review of [true,false]){
+  const f=await fixture();try{
+   const raw='NO_REPLY\n\nPRIVATE_ONLY_TEST';f.runner.publish=undefined;f.runner.reply=raw;f.runner.userReply=raw;
+   f.runner.actions={team_messages:[{background:'synthetic',message:'PRIVATE_STAGED',target_task_id:'task-1'}]};
+   if(review)f.ingress.enqueue(notice());else {const peer=await f.peer('feishu:owner',token,true,false,true);peer.send({id:'submit',method:'submit',params:{text:'hello'}});}
+   await wait(()=>!!f.db.prepare("SELECT 1 FROM main_turns WHERE status='failed'").get());
+   const failed=f.db.prepare("SELECT * FROM main_turns WHERE status='failed'").get()!;
+   assert.equal(failed.error,'main_publication_missing');assert.equal(failed.approved,0);assert.equal(failed.result,null);
+   const saved=JSON.parse(String(failed.payload));assert.equal(saved.publicReplyVersion,undefined);assert.equal(saved.decision,undefined);
+   assert.equal(f.db.prepare('SELECT COUNT(*) n FROM team_messages').get()!.n,0);
+   assert.equal(f.db.prepare("SELECT COUNT(*) n FROM main_turns WHERE kind='review'").get()!.n,review?1:0);
+   assert(!JSON.stringify(f.delivered).includes('PRIVATE'));assert.equal(f.runner.calls.length,1);
+  }finally{await f.close();}
+ }
+});
+test('same-version action replacement after sealing cannot enter the approval transaction',async()=>{
+ const f=await fixture();try{
+  f.runner.publish=()=>{const binding=activeBinding(f);mockMainPublication(f.ingress,binding,'approved');
+   f.ingress.stageActions(binding,{team_messages:[{background:'changed after seal',message:'not approved',target_task_id:'task-1'}]});};
+  const ack=f.ingress.enqueue(notice());await wait(()=>f.ingress.status(ack.event_id)?.status==='failed');
+  assert.equal(f.ingress.status(ack.event_id)?.error,'main_publication_invalid');assert.equal(f.delivered.length,0);
+  assert.equal(f.db.prepare('SELECT COUNT(*) n FROM team_messages').get()!.n,0);
+ }finally{await f.close();}
+});
 test('staged actions replace selections, require the active binding and never commit on a failed run',async()=>{
  const f=await fixture();let release!:()=>void;
  try{
@@ -673,8 +683,8 @@ test('staged actions replace selections, require the active binding and never co
   f.ingress.executionContexts.assembled(binding.id,'synthetic-unique-main','native-turn',true);
   assert.throws(()=>f.ingress.stageActions({...binding,token:'forged'},{}),/invalid_execution_binding/);
   assert.throws(()=>f.ingress.stageActions(binding,{attachment_ids:['foreign']}),/invalid_main_decision/);
-  f.ingress.stageActions(binding,{team_messages:[{background:'work',message:'first'}]});
-  f.ingress.stageActions(binding,{team_messages:[{background:'work',message:'replacement'}]});
+  f.ingress.stageActions(binding,{team_messages:[{background:'work',message:'first',target_task_id:'task-1'}]});
+  f.ingress.stageActions(binding,{team_messages:[{background:'work',message:'replacement',target_task_id:'task-1'}]});
   assert.equal(f.db.prepare("SELECT count(*) n FROM team_messages WHERE sender_kind='main'").get()?.n,0);
   f.runner.userReply='x'.repeat(128001);release();
   await wait(()=>p.frames.some(x=>x.type==='agent_settled'));
@@ -686,58 +696,77 @@ test('staged actions replace selections, require the active binding and never co
 });
 
 
-test('opted-in catalog stream is source-bound, incremental before approve and recovered by snapshot',async()=>{
- const f=await fixture(false,{preview:true,routes:[{channel:'webchat:bernard',origin:'webchat:bernard',delivery:'catalog'},{channel:'feishu:owner',origin:'feishu:owner'}],validatePrompt:()=>({ok:true,session_id:'synthetic',turn_id:'synthetic'})});
- let release!:()=>void;const gate=new Promise<void>(r=>release=r);let binding: any;
+const webRoutes=[{channel:'webchat:bernard',origin:'webchat:bernard',delivery:'catalog' as const},{channel:'feishu:owner',origin:'feishu:owner'}];
+test('用户等待模型期间已有状态；已封口未批准的稿件不能从流或恢复快照读取',async()=>{
+ const f=await fixture(false,{routes:webRoutes});let release!:()=>void;const gate=new Promise<void>(r=>release=r);
  try{
-  const a=await f.peer('webchat:bernard',token,true,true),b=await f.peer('webchat:bernard',token,true,true);
-  const denied=await f.peer('feishu:owner',token,true,true);assert.equal(denied.frames[0].kind,'rejected');
-  f.runner.userReply='Hello final';
-  f.runner.gate=async()=>{
-   const row=f.db.prepare("SELECT id,token FROM execution_contexts WHERE id=(SELECT id FROM main_turns WHERE status='running')").get()!;
-   binding={id:String(row.id),token:String(row.token)};f.ingress.beginExecution(binding);
-   for(const data of [{action:'select',mode:'speak'},{action:'open'},{action:'start'},{action:'delta',text:'Hello'}])f.ingress.publishPreview(binding,{...data,input_version:1});
-   await gate;f.ingress.publishPreview(binding,{action:'end',text:'Hello final',input_version:1});f.ingress.publishPreview(binding,{action:'seal',text:'Hello final',input_version:1});
-  };
-  const request='10000000-0000-4000-8000-000000000001';a.send({id:'submit',method:'submit',params:{text:'synthetic',request_id:request}});
-  await wait(()=>a.frames.some(e=>e.kind==='main.stream'&&e.data.text==='Hello')&&b.frames.some(e=>e.kind==='main.stream'&&e.data.text==='Hello'));
-  assert.equal(Number(f.db.prepare('SELECT approved FROM main_turns WHERE id=?').get(request)?.approved),0);
-  const reconnect=await f.peer('webchat:bernard',token,true,true);await wait(()=>reconnect.frames.some(e=>e.data?.event==='stream.snapshot'));
-  assert.equal(reconnect.frames.find(e=>e.data?.event==='stream.snapshot')!.data.current.draft,'Hello');
-  assert.throws(()=>f.ingress.publishPreview({...binding,token:'wrong'},{action:'delta',text:'PRIVATE',input_version:1}));
-  assert.throws(()=>f.ingress.publishPreview(binding,{action:'delta',text:'PRIVATE',input_version:2}));
+  const a=await f.peer('webchat:bernard',token,true,true),denied=await f.peer('feishu:owner',token,true,true);assert.equal(denied.frames[0].kind,'rejected');
+  const id='10000000-0000-4000-8000-000000000001';f.runner.userReply='only-after-approval';
+  f.runner.gate=()=>gate;a.send({id:'submit',method:'submit',params:{text:'synthetic',request_id:id}});
+  await wait(()=>a.frames.some(e=>e.data?.state==='model_wait'));
+  assert.equal(f.db.prepare('SELECT approved FROM main_turns WHERE id=?').get(id)?.approved,0);
+  const reconnect=await f.peer('webchat:bernard',token,true,true);await wait(()=>reconnect.frames.some(e=>e.data?.current?.state==='model_wait'));
   release();await wait(()=>a.frames.some(e=>e.data?.event==='reply.commit'));
-  const row=f.db.prepare('SELECT payload,approved FROM main_turns WHERE id=?').get(request)!;assert(Number(row.approved)>0);assert.equal(JSON.parse(String(row.payload)).decision.message,'Hello final');
-  assert(!JSON.stringify(a.frames).includes('private-thinking'));assert(!JSON.stringify(a.frames).includes('private-tool-result'));
-  assert.throws(()=>f.ingress.publishPreview(binding,{action:'delta',text:'PRIVATE',input_version:1}));
+  assert.equal(JSON.parse(String(f.db.prepare('SELECT payload FROM main_turns WHERE id=?').get(id)?.payload)).decision.message,'only-after-approval');
+  assert.doesNotMatch(JSON.stringify(a.frames.concat(reconnect.frames)),/only-after-approval|private-thinking|private-tool-result|reply\.delta/);
  }finally{release();await f.close();}
 });
 
-test('approval failure withdraws public draft; strict default never releases body deltas',async()=>{
- for(const preview of [false,true]){
-  let checks=0;
-  const f=await fixture(false,{preview,routes:[{channel:'webchat:bernard',origin:'webchat:bernard',delivery:'catalog'}],validatePrompt:()=>({ok:++checks===1||!preview,session_id:'s',turn_id:'t'})});
-  try{
-   const a=await f.peer('webchat:bernard',token,true,true);f.runner.userReply='final';
-   f.runner.gate=async()=>{const row=f.db.prepare("SELECT id,token FROM execution_contexts WHERE id=(SELECT id FROM main_turns WHERE status='running')").get()!;const binding={id:String(row.id),token:String(row.token)};f.ingress.beginExecution(binding);if(preview){for(const data of [{action:'select',mode:'speak'},{action:'open'},{action:'start'},{action:'delta',text:'draft'}])f.ingress.publishPreview(binding,{...data,input_version:1});}};
-   a.send({id:'submit',method:'submit',params:{text:'synthetic'}});
-   await wait(()=>a.frames.some(e=>e.data?.event===(preview?'reply.invalidate':'reply.commit')));
-   if(!preview)assert(!a.frames.some(e=>e.data?.event==='reply.delta'||e.data?.event==='reply.replace'));
-   if(preview)assert(!a.frames.some(e=>e.data?.event==='reply.commit'));
-  }finally{await f.close();}
- }
+test('同来源后台只发布领取和释放；另一来源不占用当前工作栏，静默不写聊天',async()=>{
+ const f=await fixture(false,{routes:webRoutes});let release!:()=>void;const gate=new Promise<void>(r=>release=r);
+ try{
+  const a=await f.peer('webchat:bernard',token,true,true);await wait(()=>a.frames.some(e=>e.data?.event==='stream.snapshot'));a.frames.length=0;
+  f.runner.reply=null;const hidden=f.ingress.enqueue(notice());f.ingress.kick();await wait(()=>f.ingress.status(hidden.event_id)?.status==='suppressed');
+  f.runner.gate=()=>gate;
+  const own=f.ingress.enqueue(notice({session_key:'webchat:bernard',notification_id:'private-branch-id'}));f.ingress.kick();
+  await wait(()=>a.frames.some(e=>e.data?.state==='background_processing'));
+  const reconnect=await f.peer('webchat:bernard',token,true,true);await wait(()=>reconnect.frames.some(e=>e.data?.current?.state==='background_processing'));
+  release();await wait(()=>a.frames.some(e=>e.data?.event==='stream.snapshot'&&e.data.current===null));
+  assert.deepEqual(a.frames.map(e=>e.data?.event),['run.state','stream.snapshot']);assert.equal(f.ingress.status(own.event_id)?.status,'suppressed');
+  assert.doesNotMatch(JSON.stringify(a.frames.concat(reconnect.frames)),/private-|internal-facts|tool\.start|tool\.end|progress\.update|reply\.delta/);
+ }finally{release();await f.close();}
 });
 
-
-test('a real approval transaction failure invalidates the draft and never commits its text',async()=>{
- const f=await fixture(false,{preview:true,routes:[{channel:'webchat:bernard',origin:'webchat:bernard',delivery:'catalog'}],validatePrompt:()=>({ok:true,session_id:'s',turn_id:'t'})});
+test('后台分支回报入队不抢占当前用户；领取后粗粒度展示，私有动作不写聊天',async()=>{
+ const subject='a'.repeat(64),channel='webchat:bernard',parent='11000000-0000-4000-8000-000000000001';
+ const f=await fixture(false,{routes:webRoutes,webInput:{authority:()=>({subject})}});let freeUser!:()=>void,freeReview!:()=>void;
+ const userGate=new Promise<void>(r=>freeUser=r),reviewGate=new Promise<void>(r=>freeReview=r);
  try{
-  const a=await f.peer('webchat:bernard',token,true,true);f.runner.userReply='public';
+  const web=await f.peer(channel,token,true,true);f.runner.userReply='user result';f.runner.reply=null;let first=true;
+  f.runner.gate=()=>{if(first){first=false;return userGate;}return reviewGate;};
+  web.send({id:'parent',method:'submit',params:{text:'synthetic',request_id:parent,subject}});
+  await wait(()=>web.frames.some(e=>e.data?.state==='model_wait'));
+  const body='PRIVATE_BRANCH_REPORT',message=f.ingress.team.accept({producer_key:'synthetic-review',sender_kind:'broker',execution_context_id:parent,origin:{role:'front',project:'synthetic',channel},kind:'completed',background:body,message:body,dispatch_class:'internal_bound',trusted_target:{target_kind:'main',target_id:'main'}});
+  const plan=f.ingress.team.acceptPlan(message,{deliveries:[{target_kind:'main',target_id:'main',message:body,background:body}],task_actions:[]},'bound',{});
+  const review=f.ingress.enqueueTeam(f.db.prepare('SELECT * FROM team_deliveries WHERE plan_id=?').get(plan),f.ingress.team.get(message));
+  assert.equal(f.ingress.activity.snapshot().current?.request_id,parent);freeUser();await wait(()=>web.frames.some(e=>e.data?.state==='background_processing'));
+  assert.notEqual(f.ingress.activity.snapshot().current?.request_id,review.event_id);freeReview();await wait(()=>f.ingress.status(review.event_id)?.status==='suppressed');
+  await wait(()=>web.frames.at(-1)?.data?.current===null);const phase=web.frames.findIndex(e=>e.data?.state==='background_processing');
+  assert.deepEqual(web.frames.slice(phase).map(e=>e.data.event),['run.state','stream.snapshot']);assert.doesNotMatch(JSON.stringify(web.frames),/PRIVATE_BRANCH_REPORT|private-tool-result|private-thinking/);
+ }finally{freeUser();freeReview();await f.close();}
+});
+
+test('审批事务回滚时只发布失败状态，不发布正文或 commit',async()=>{
+ const f=await fixture(false,{routes:webRoutes});try{
+  const a=await f.peer('webchat:bernard',token,true,true);f.runner.userReply='never publish this';
   f.db.exec("CREATE TRIGGER fail_public_approval BEFORE UPDATE OF approved ON main_turns WHEN NEW.approved>0 BEGIN SELECT RAISE(ABORT,'synthetic approval fault'); END");
-  f.runner.gate=async()=>{const row=f.db.prepare("SELECT id,token FROM execution_contexts WHERE id=(SELECT id FROM main_turns WHERE status='running')").get()!;const binding={id:String(row.id),token:String(row.token)};f.ingress.beginExecution(binding);for(const data of [{action:'select',mode:'speak'},{action:'open'},{action:'start'},{action:'delta',text:'public'},{action:'end',text:'public'},{action:'seal',text:'public'}])f.ingress.publishPreview(binding,{...data,input_version:1});};
-  a.send({id:'submit',method:'submit',params:{text:'synthetic'}});
-  await wait(()=>a.frames.some(e=>e.data?.event==='reply.invalidate'));
-  assert(!a.frames.some(e=>e.data?.event==='reply.commit'));assert.equal(f.db.prepare("SELECT count(*) AS n FROM main_turns WHERE json_extract(payload,'$.decision.message')='public' AND approved>0").get()!.n,0);
-  assert.equal(f.ingress.stream.snapshot().current.draft,undefined);
+  a.send({id:'submit',method:'submit',params:{text:'synthetic'}});await wait(()=>a.frames.some(e=>e.data?.event==='reply.invalidate'));
+  assert.doesNotMatch(JSON.stringify(a.frames),/never publish this|reply\.commit/);
+  assert.equal(f.db.prepare("SELECT count(*) AS n FROM main_turns WHERE approved>0 AND json_extract(payload,'$.decision.message')='never publish this'").get()?.n,0);
+ }finally{await f.close();}
+});
+
+test('Router 退回 main 自身发出的消息时，facts 必须透传 returned_unrouted 与 routing_reason',async()=>{
+ const f=await fixture(false,{routes:webRoutes});
+ try{
+  const channel='webchat:bernard',reason='原任务目录固定冲突，需要前台改用新分支或调整参数。';
+  const message=f.ingress.team.accept({producer_key:'bounced-main-work',sender_kind:'main',origin:{role:'front',project:'synthetic',channel},kind:'message',background:'主线续办背景',message:'请继续修改',dispatch_class:'internal_unrouted'});
+  const plan=f.ingress.team.acceptPlan(message,{deliveries:[{target_kind:'main',target_id:'main',message:'请继续修改',background:'主线续办背景'}],task_actions:[],routing_reason:reason},'router',{target_id:'main'});
+  f.runner.reply=null;
+  const review=f.ingress.enqueueTeam(f.db.prepare('SELECT * FROM team_deliveries WHERE plan_id=?').get(plan),f.ingress.team.get(message));
+  await wait(()=>f.ingress.status(review.event_id)?.status==='suppressed');
+  const seen=f.runner.calls.at(-1)?.message||'';
+  assert(seen.includes('"returned_unrouted":true'));
+  assert(seen.includes(reason));
  }finally{await f.close();}
 });

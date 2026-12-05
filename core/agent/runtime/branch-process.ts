@@ -87,4 +87,10 @@ export class BranchProcess {
   const timer=setTimeout(()=>{try{if(process.platform!=='win32'&&this.child.pid)process.kill(-this.child.pid,'SIGKILL');else this.child.kill('SIGKILL');}catch{}},3000);
   try{await this.exited;}finally{clearTimeout(timer);}
  }
+ async verifyStopped(){
+  await this.exited;
+  const pid=this.child.pid;if(!pid)return true;
+  if(process.platform==='win32')return false;
+  try{process.kill(-pid,0);return false;}catch(error){return (error as NodeJS.ErrnoException).code==='ESRCH';}
+ }
 }

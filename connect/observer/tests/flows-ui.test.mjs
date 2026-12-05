@@ -4,7 +4,8 @@ import {readFileSync} from 'node:fs';
 import vm from 'node:vm';
 
 const publicRoot=new URL('../public/',import.meta.url);
-function fixture(handler){
+const endpoint={version:1,generation:'0'.repeat(24),advertisedOrigin:'http://127.0.0.1:9830',apiBase:'/api/observer/'+('0'.repeat(24))+'/',instanceName:'Hybrid Super Agent'};
+function fixture(handler,{hash='',autoStart=false,origin=endpoint.advertisedOrigin,bootstrap=endpoint}={}){
   const elements=new Map(),intervals=[],calls=[],documentListeners=new Map();
   class Element {
     constructor(tag='div'){this.tagName=tag.toUpperCase();this.children=[];this.listeners=new Map();this.dataset={};this.attributes={};this.className='';this.hidden=false;this.disabled=false;this.value='';this.checked=false;this.open=false;this._text='';this.style={};this.parentElement=null;this.scrollTop=200;this.scrollHeight=1000;this.clientHeight=300;this.classList={toggle:(name,on)=>{const values=new Set(this.className.split(/\s+/).filter(Boolean));if(on)values.add(name);else values.delete(name);this.className=[...values].join(' ');}};}
@@ -25,20 +26,92 @@ function fixture(handler){
     querySelector(selector){return this.querySelectorAll(selector)[0]||null;}
   }
   for(const match of readFileSync(new URL('index.html',publicRoot),'utf8').matchAll(/\bid="([^"]+)"/g))elements.set(match[1],new Element());
+  elements.get('brand-name').textContent='Bernard';elements.get('instance-name').textContent='Hybrid Super Agent';
   for(const kind of ['user','assistant','thinking','tool','system']){const input=elements.get('event-kind-'+kind);input.value=kind;input.checked=['user','assistant'].includes(kind);}
   const document={hidden:false,activeElement:null,getElementById:id=>{if(!elements.has(id))throw Error('Missing DOM ID '+id);return elements.get(id);},createElement:tag=>new Element(tag),createTextNode:text=>String(text),addEventListener(name,callback){documentListeners.set(name,callback);},removeEventListener(name){documentListeners.delete(name);}};
-  const context={document,URLSearchParams,AbortController,TextDecoder,Intl,Date,Map,Set,console,location:{hash:'',pathname:'/',search:''},history:{replaceState(){}},sessionStorage:{getItem(){return null;},setItem(){},removeItem(){}},setTimeout,clearTimeout,setInterval:fn=>{intervals.push(fn);return intervals.length;},fetch:async(path,options)=>{calls.push(path);const result=await handler(path,options);return new Response(JSON.stringify(result?.data??result),{status:result?.status??200,headers:{'content-type':'application/json'}});}};
+  const location={hash,origin};
+  const context={document,URL,URLSearchParams,AbortController,TextDecoder,Intl,Date,Map,Set,console,location,__BERNARD_OBSERVER_ENDPOINT__:bootstrap,setTimeout,clearTimeout,setInterval:fn=>{intervals.push(fn);return intervals.length;},fetch:async(url,options)=>{const path=url.replace(endpoint.apiBase,'/api/');calls.push(path);const result=await handler(path,options);return new Response(JSON.stringify(result?.data??result),{status:result?.status??200,headers:{'content-type':'application/json'}});}};
   const timeline=readFileSync(new URL('timeline.js',publicRoot),'utf8').replace('export function createTimeline','function createTimeline');
   const memory=readFileSync(new URL('memory.js',publicRoot),'utf8').replace(/^import .*;\s*$/gm,'').replace('export function createMemoryView','function createMemoryView');
   const flows=readFileSync(new URL('flows.js',publicRoot),'utf8').replace(/^import .*;\s*$/gm,'').replace('export function createFlowsView','function createFlowsView');
   const app=readFileSync(new URL('app.js',publicRoot),'utf8').replace(/^import .*;\s*$/gm,'');
-  vm.runInNewContext(`const createTimeline=(()=>{${timeline};return createTimeline;})();\nconst createMemoryView=(()=>{${memory};return createMemoryView;})();\nconst createFlowsView=(()=>{${flows};return createFlowsView;})();\n${app}\nglobalThis.testApp={state,connect,activateView,disconnect,navigateFlow};`,context);
-  return {elements,intervals,calls,document,documentListeners,app:context.testApp};
+  vm.runInNewContext(`const createTimeline=(()=>{${timeline};return createTimeline;})();\nconst createMemoryView=(()=>{${memory};return createMemoryView;})();\nconst createFlowsView=(()=>{${flows};return createFlowsView;})();\n${autoStart?app:app.replace(/\nconnect\(\);\s*$/,'')}\nglobalThis.testApp={state,connect,activateView,disconnect,navigateFlow};`,context);
+  return {elements,intervals,calls,document,documentListeners,location,app:context.testApp};
 }
 const records=Array.from({length:24},(_,i)=>({id:'synthetic-route:'+i,kind:'route',title:'Synthetic route '+i,status:'pending',preview:'summary'}));
 const wait=async predicate=>{for(let i=0;i<50;i++){if(predicate())return;await new Promise(resolve=>setImmediate(resolve));}assert.fail('UI state did not settle');};
-async function connect(f){f.app.state.token='synthetic-token';await f.app.connect();await wait(()=>!f.app.state.taskController);}
+async function connect(f){await f.app.connect();await wait(()=>!f.app.state.taskController);}
 function base(path){if(path==='/api/status')return {connected:true};if(path.startsWith('/api/tasks'))return {tasks:[],next_cursor:null};}
+
+test('the Observer brand stays Bernard while the bootstrap name sets only the instance label and title',()=>{
+  const html=readFileSync(new URL('index.html',publicRoot),'utf8');
+  assert.match(html,/<strong id="brand-name">Bernard<\/strong><small>Observer<\/small>/);
+  for(const instanceName of ['Hybrid Super Agent','hermia','上海 </script> "quoted" 🚀']){
+    const f=fixture(base,{bootstrap:{...endpoint,instanceName}});
+    assert.equal(f.document.title,'Bernard Observer — '+instanceName);
+    assert.equal(f.elements.get('instance-name').textContent,instanceName);
+    assert.equal(f.elements.get('brand-name').textContent,'Bernard');
+  }
+});
+
+test('startup prefers a cookie, retains the fragment, and tries a stale session fallback once',async()=>{
+  const token='synthetic-observer-roundtrip+code';
+  let cookie=false;
+  const handler=(path,options)=>{
+    assert(!path.includes(token)&&!path.includes('#'));
+    if(path==='/api/login'){
+      assert.equal(options.method,'POST');assert.equal(options.mode,'same-origin');assert.equal(options.referrerPolicy,'no-referrer');
+      cookie=options.headers.Authorization==='Bearer '+token;
+      return cookie?{authenticated:true}:{status:401,data:{error:{message:'访问码无效，请手动连接。'}}};
+    }
+    assert.equal(options.headers.Authorization,undefined);
+    if(path==='/api/status'&&!cookie)return {status:401,data:{}};
+    return base(path)??{available:true,records:[]};
+  };
+  const start=async hash=>{
+    const f=fixture(handler,{hash,autoStart:true});
+    await wait(()=>!f.elements.get('connect-button').disabled);
+    assert.equal(f.location.hash,hash);
+    return f;
+  };
+  const fragment='#token='+encodeURIComponent(token);
+  const first=await start(fragment);
+  assert(first.app.state.connected);assert.deepEqual(first.calls.slice(0,3),['/api/status','/api/login','/api/status']);
+  const refreshed=await start(fragment);
+  assert(refreshed.app.state.connected);assert(!refreshed.calls.includes('/api/login'));
+  cookie=false;
+  const expired=await start(fragment);
+  assert(expired.app.state.connected);assert.equal(expired.calls.filter(path=>path==='/api/login').length,1);
+  cookie=false;
+  const invalid=await start('#token=synthetic-rotated-observer-code');
+  assert.equal(invalid.elements.get('auth-panel').hidden,false);assert.match(invalid.elements.get('auth-error').textContent,/手动连接/);
+  for(const tick of invalid.intervals)tick();
+  assert.deepEqual(invalid.calls,['/api/status','/api/login']);
+  invalid.elements.get('access-token').value=token;invalid.elements.get('auth-form').emit('submit');
+  await wait(()=>invalid.app.state.connected);
+  assert.equal(invalid.elements.get('access-token').value,'');
+});
+test('a source denial explains the failed check without retrying the token',async()=>{
+  const message='浏览器来源标记冲突，请从本机观察台页面重试。';
+  const denied={status:403,data:{error:{code:'OBSERVER_FETCH_SITE_DENIED',message}}};
+  for(const stage of ['status','login','logout']){
+    const f=fixture(path=>path==='/api/'+stage?denied:path==='/api/status'&&stage==='login'?{status:401}:base(path)??{records:[]},{hash:'#token=synthetic-observer-roundtrip-code',autoStart:true});
+    await wait(()=>!f.elements.get('connect-button').disabled);
+    if(stage==='logout')f.elements.get('disconnect').emit('click');
+    await wait(()=>f.elements.get('auth-error').textContent.includes(message));
+    assert.equal(f.calls.filter(path=>path==='/api/login').length,stage==='login'?1:0);
+  }
+});
+test('the page uses the generation API without requiring location origin to equal the advertised origin',async()=>{
+  let authenticated=false;
+  const f=fixture((path,options)=>{
+    if(path==='/api/login'){assert.equal(options.headers.Authorization,'Bearer synthetic-observer-roundtrip-code');authenticated=true;return {authenticated:true};}
+    if(path==='/api/status')return authenticated?{connected:true}:{status:401,data:{}};
+    return base(path)??{available:true,records:[]};
+  },{origin:'http://localhost:19830',hash:'#token=synthetic-observer-roundtrip-code',autoStart:true});
+  await wait(()=>f.app.state.connected);
+  assert.deepEqual(f.calls.slice(0,3),['/api/status','/api/login','/api/status']);assert.equal(f.elements.get('auth-error').textContent,'');
+});
 function buttons(f,id,selector='.expand-button'){return f.elements.get(id).querySelectorAll(selector);}
 const rows=(prefix,count=24)=>Array.from({length:count},(_,i)=>({id:prefix+i,title:prefix+i,preview:'P'.repeat(900),ref:'opaque:'+prefix+'/'+i}));
 const detail=(record,items=rows('first-'))=>({record,section:'overview',sections:[{id:'overview',label:'概览'},{id:'deliveries',label:'交付'}],items,next_cursor:'second-items'});
@@ -285,14 +358,13 @@ test('graph fullscreen preserves selection and nodes, restores scroll and exits 
   toggle.emit('click');f.app.activateView('branches');assert(!panel.className.includes('is-fullscreen'));assert.equal(f.elements.get('view-navigation').inert,false);assert.equal(toggle.attributes['aria-pressed'],'false');
 });
 
-test('Router opens the latest iHub hierarchy and refreshes the live routing status',async()=>{
+test('Router opens connected domain Bernard branch instances and refreshes live status',async()=>{
   const longResponsibility='协调交付与验收。'.repeat(90)+'<示例>';
   const nodes=[
-    {id:'interface',parent_id:'delivery',responsibility:longResponsibility},
-    {id:'delivery',responsibility:'统筹软件交付'},
-    {id:'research',responsibility:'核对研究证据'},
+    {id:'delivery',executor_id:'bernard:delivery',responsibility:longResponsibility},
+    {id:'research',executor_id:'bernard:research',responsibility:'核对研究证据'},
   ];
-  let topology={revision:7,nodes,routing:'enabled',manager:true};
+  let topology={revision:1,nodes,routing:'enabled',upstream_enabled:true};
   const f=fixture(path=>{
     const fallback=base(path);if(fallback)return fallback;
     if(path==='/api/router-topology')return topology;
@@ -307,23 +379,18 @@ test('Router opens the latest iHub hierarchy and refreshes the live routing stat
   const box=f.elements.get('router-topology-roots');
   await wait(()=>box.textContent.includes(longResponsibility));
   assert.equal(f.elements.get('flow-topology').hidden,false);
-  assert.match(f.elements.get('router-topology-version').textContent,/7/);
-  assert.match(f.elements.get('router-topology-status').textContent,/已启用/);
+  assert.match(f.elements.get('router-topology-version').textContent,/2/);
+  assert.match(f.elements.get('router-topology-status').textContent,/已接入/);
   assert.equal(box.children.length,2);
-  const delivery=box.children[0],interfaces=delivery.children[1];
-  assert.match(delivery.children[0].textContent,/delivery.*统筹软件交付/s);
-  assert.equal(interfaces.tagName,'UL');
-  assert.equal(interfaces.children.length,1);
-  assert.match(interfaces.children[0].textContent,/interface/);
-  assert.equal(interfaces.children[0].querySelector('.topology-responsibility').textContent,longResponsibility);
+  assert.match(box.children[0].textContent,/delivery/);
+  assert.equal(box.children[0].querySelector('.topology-responsibility').textContent,longResponsibility);
   assert.match(box.children[1].textContent,/research.*核对研究证据/s);
 
-  topology={revision:8,nodes:[nodes[1]],routing:'disabled',manager:null};
+  topology={revision:1,nodes:[nodes[1]],routing:'unavailable',upstream_enabled:null};
   f.elements.get('refresh-router-topology').emit('click');
-  await wait(()=>f.elements.get('router-topology-version').textContent.includes('8'));
-  assert.match(f.elements.get('router-topology-notice').textContent,/已保存/);
-  assert(!box.textContent.includes('research'));
-  assert(!box.textContent.includes('interface'));
+  await wait(()=>f.elements.get('router-topology-version').textContent.includes('1'));
+  assert.match(f.elements.get('router-topology-notice').textContent,/已投影/);
+  assert(!box.textContent.includes('delivery'));
   f.elements.get('close-router-topology').emit('click');
   assert.equal(f.elements.get('flow-topology').hidden,true);
   assert.equal(box.textContent,'');
@@ -345,7 +412,7 @@ test('leaving Router cancels a topology read and clears its content',async()=>{
   await wait(()=>Boolean(finishTopology));
   f.app.activateView('main');
   assert.equal(signal.aborted,true);
-  finishTopology({revision:2,nodes:[{id:'late',responsibility:'过时的职责'}],routing:'enabled',manager:false});
+  finishTopology({revision:1,nodes:[{id:'late',responsibility:'过时的职责'}],routing:'enabled',upstream_enabled:false});
   await new Promise(resolve=>setImmediate(resolve));
   assert.equal(f.elements.get('flow-topology').hidden,true);
   assert.equal(f.elements.get('router-topology-roots').textContent,'');

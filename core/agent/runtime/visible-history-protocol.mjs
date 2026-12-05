@@ -26,7 +26,15 @@ function selection(value,allowed){
  if(!Array.isArray(value)||!value.length||value.length>allowed.length||value.some(x=>!allowed.includes(x)))fail('invalid_filter');
  return [...new Set(value)].sort();
 }
-export function queryInput(input,now=Date.now(),allowedChannels=['webchat:bernard']){
+export function publicHistoryChannel(value){
+ return typeof value==='string'&&value.length>0&&!/[\x00\r\n]/.test(value)&&!/^(?:internal|a2a|upstream):/.test(value);
+}
+function channelSelection(value){
+ if(value===undefined)return;
+ if(!Array.isArray(value)||!value.length||value.length>16||value.some(x=>typeof x!=='string'||x.length>200||!publicHistoryChannel(x)))fail('invalid_filter');
+ return [...new Set(value)].sort();
+}
+export function queryInput(input,now=Date.now()){
  if(!input||typeof input!=='object'||Array.isArray(input)||bytes(input)>LIMITS.request)fail('invalid_query');
  if(Object.keys(input).some(k=>!['op','pattern','flags','from','until','roles','sources','channels','limit','cursor'].includes(k)))fail('invalid_query');
  if(input.op==='next'||input.op==='close'){
@@ -46,7 +54,7 @@ export function queryInput(input,now=Date.now(),allowedChannels=['webchat:bernar
  const flags=[...new Set((input.flags||'')+'u')].sort().join('');
  const limit=input.limit??10;if(!Number.isInteger(limit)||limit<1||limit>10)fail('invalid_page_size');
  return {op:'search',pattern,flags,from,until,anchor:now,roles:selection(input.roles,['user','main']),sources:selection(input.sources,SOURCES),
-  channels:selection(input.channels,allowedChannels),limit,engine:ENGINE,order:'rowid_desc_user_then_main'};
+  channels:channelSelection(input.channels),limit,engine:ENGINE,order:'rowid_desc_user_then_main'};
 }
 export function boundedEnvelope(value){
  if(bytes(value)>LIMITS.response)fail('response_budget_exceeded');

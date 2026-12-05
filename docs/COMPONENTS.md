@@ -10,9 +10,9 @@
 
 当前准入使用自有 `runtime/admission.ts` / `admission-store.ts` 的操作明细，旧批次 JSON 表仅保留核对。循环保护依赖固定原版 `pi-death-loop-guard@0.1.2`，自有 `core/extensions/loop-guard.ts` 仅负责配置及公开加载；原两批失败保护已替换。下方历史分类不代表这些旧实现仍启用。
 
-broker 当前通过通用 `ExecutorRegistry` 接入 Pi、按需加载的原生 Codex 和 Claude Code。任务生命周期、团队消息、阶段报告、来源和接收 ACK 归 broker；原生会话引用与 receipt 对公共核心是不透明值。已有执行器／会话绑定不随默认配置改变，无确定接收证据时保留待核对，不能自动重投。
+broker 当前通过通用 `ExecutorRegistry` 接入 Pi、按需加载的原生 Codex、Claude Code，以及作为普通执行器接入的领域 Bernard 实例（`bernard:<id>`，`consumesLocalSlot=false` 不占上级本地并发名额）。任务生命周期、团队消息、阶段报告、来源和接收 ACK 归 broker；原生会话引用与 receipt 对公共核心是不透明值。已有执行器／会话绑定不随默认配置改变，无确定接收证据时保留待核对，不能自动重投。
 
-`connect/observer/` 是可选侧载观察台，独立读取任务账本元数据、Pi 原生会话及 Codex/Claude 官方历史接口。`flow-catalog.mjs` 提供 Broker / Router / Main 记录与按精确 ID 连接的详情分区，列表只筛选 ID、类型和状态等轻量元数据，不检索正文。Main 原生过程限定在对应单个处理轮次，不以最新 Router 会话补历史；模型处理完成与实际外部交付分别记录。`memory-catalog.mjs` 将 Observer 响应适配到独立 `@bernard/mem/catalog` 只读 API，由公共包统一维护分页、正文分段和布尔 Topic 查询；缺省读实例 `Bernard/memory.sqlite`，可显式选同一共享根，不再由 Observer 自行维护记忆 SQL。
+`connect/observer/` 是可选侧载观察台，独立读取任务账本元数据、Pi 原生会话及 Codex/Claude 官方历史接口。监听成功后由单一不可变 endpoint policy 统一启动 URL、bootstrap、generation API/Cookie 路径和严格 Host 校验；Origin 仅形成脱敏诊断分类，不以 advertised authority 精确相等作为准入条件。可选 advertised mapping 仅限显式回环 HTTP authority，不信任转发头，也不增加 WebSocket 或控制入口。浏览器侧安全边界另含回环监听、非简单自定义头、明确 cross-site Fetch Metadata 拒绝、无 CORS 放行、独立 token、SameSite Cookie、generation 路径和只读 API。`flow-catalog.mjs` 提供 Broker / Router / Main 记录与按精确 ID 连接的详情分区，列表只筛选 ID、类型和状态等轻量元数据，不检索正文。Main 原生过程限定在对应单个处理轮次，不以最新 Router 会话补历史；模型处理完成与实际外部交付分别记录。`memory-catalog.mjs` 将 Observer 响应适配到独立 `@bernard/mem/catalog` 只读 API，由公共包统一维护分页、正文分段和布尔 Topic 查询；缺省读实例 `Bernard/memory.sqlite`，可显式选同一共享根，不再由 Observer 自行维护记忆 SQL。
 
 `connect/webchat/` 是独立 assistant-ui 聊天入口。Node 本机服务负责独立登录、现有 conversation 提交和重连；`catalog.mjs` 只读 Web 来源的用户输入和 main 已批准正文，双水位游标恢复晚到回复。输入沿用发送方 UUID，broker 仅增加编号幂等及会话读流断开容错，不改变唯一 main、Router 或任务调度。前端固定依赖由根 npm workspace 安装，构建到源码 `.build/webchat/`；启动与 Observer 分开，不修改原版 Connect，也不改变其外部交付状态。
 
@@ -27,17 +27,19 @@ broker 当前通过通用 `ExecutorRegistry` 接入 Pi、按需加载的原生 C
 | 文件或范围 | 当前职责 | 边界 |
 | --- | --- | --- |
 | `core/bernard-mem/` | Git submodule；独立 `@bernard/mem` 的 SQLite、事项记忆、资产文件及索引、Topic 查询、公共工具和观测 | Node ≥22.19，TS 编译 dist JS + 声明；不启动 broker、不调度任务、不内置 LLM |
-| `core/bernard-mem/bin/bernard-mem.mjs`、`adapters/` | 独立 CLI、Pi 扩展、MCP、原生 Hook 与配置导出 | 显式绝对 root；不写全局配置或 Hook 信任，不将 MCP 连通视为注入证明 |
+| `core/bernard-mem/bin/bernard-mem.mjs`、`adapters/`（含 `adapters/harnesses/`） | 独立 CLI、Pi 扩展、通用 MCP，以及按 harness 垂直切分的 Codex / Claude Code / Antigravity 原生 Hook 与配置/插件导出 | 显式绝对 root；各 harness 适配彼此隔离；不写全局配置或 Hook 信任，不将 MCP 连通视为注入证明 |
 | `core/agent/src/bernard-mem/`、`core/extensions/bernard-mem.ts` | Bernard 宿主的公共记忆工具、规则装配、来源引用与分支复盘适配 | 不再自维护第二套 MemoryStore 或自动 Markdown 投影；上下文管理仍归宿主 |
 | `core/agent/bin/bernard-mem-pi.mjs` | 原 Pi launcher 改名后的包装入口 | 会启动 Pi；不同于独立记忆 CLI |
-| `core/agent/runtime/executors.ts` | 执行器注册、延迟加载、任务绑定、原生选项授权解析及 receipt 分发 | 通用 resolver 接收宿主/任务选择与历史字段上下文；公共核心不解释原生权限语义 |
-| `core/agent/runtime/team-runtime.ts`、`core/agent/runtime/branch-delivery.ts` | 共享投递队列、首次输入绑定、等待答复与同会话恢复策略 | 已收先补 ACK；不确定、人工暂停和中断不盲重放 |
+| `core/agent/runtime/executors.ts` | 执行器注册、延迟加载、任务绑定、原生选项授权解析、领域 Bernard 实例发现及 receipt 分发 | 通用 resolver 接收宿主/任务选择与历史字段上下文；公共核心不解释原生权限语义 |
+| `core/agent/runtime/branch-instance-protocol.ts`、`upstream-ingress.ts`、`bernard-branch-executor.ts` | 领域 Bernard 实例作为普通 `branch` 执行器（`bernard:<id>`）的协议校验、同机 Unix socket 接入、跨实例非 LLM 上下文传播（`context_envelope` + `parent_fetch`）、2B 持久领域 main 会话复用及经上级 sRouter 的无限制跨领域协作 | `consumesLocalSlot=false` 不占上级并发名额；绝不直读另一实例 `.bernard/` 私有状态；下级间不直连 |
+| `core/agent/runtime/team-runtime.ts`、`core/agent/runtime/branch-delivery.ts` | 共享投递队列、首次输入绑定、等待答复与同会话恢复策略，以及跨领域协作结果回传 | 已收先补 ACK；不确定、人工暂停和中断不盲重放 |
 | `core/agent/runtime/branch-reports.ts`、`core/agent/runtime/execution-context.ts` | 共用报告校验、来源和问题关联、内部消息及执行关联 | Web/IM 交唯一 main 决定，模型不指定任务身份或收件人 |
 | `core/agent/runtime/subagent-worker.ts` | Pi 的公开 SDK／原版 Subagents 适配及原生证据核对 | Pi 专属格式与会话操作留在适配层 |
 | `lib/codex-executor.mjs`、`lib/native-model.mjs` | broker 的 Codex branch；App Server 运行、续接、steer、中止、来源与隔离复盘 | 业务能力、模型与认证由实例原生配置管理；追加 Bernard 扩展，不覆盖原生模板 |
 | `connect/claude-code/lib/claude-executor.mjs`、`sdk-host.mjs`、`claude-client.mjs` | Claude Code branch 的 broker 适配、官方 SDK 子进程及协议传输 | 独立实例配置；持久输入经公开 SDK 查询确认；业务与复盘各有原生会话 |
-| `core/agent/runtime/native-environment.mjs` | 原生执行器的实例路径检查、环境清理与显式凭据变量装配 | 不回退到日常用户配置；不是文件系统沙箱 |
-| `core/agent/runtime/native-execution-options.mjs`、`native-interactions.ts` | 原生运行选择的准入/版本绑定、历史显式字段，以及原生请求到真实用户的等待回调 | 历史键不携带授权值；字段语义由适配器校验，main 无代批准接口 |
+| `connect/antigravity-cli/lib/agy-executor.mjs`、`acp-host.mjs`、`agy-client.mjs`、`hooks/pre-tool-guard.mjs` | Antigravity CLI (`agy`) branch 的 broker 适配、官方 `agy acp` 宿主进程、PreToolUse/权限护栏及转录回执核验 | 独立 `.bernard/home/.gemini` 隔离根；支持自定义 Gemini 网关与 OAuth；不依赖 `session/fork`，复盘使用独立只读 ACP 会话 |
+| `core/agent/runtime/native-environment.mjs` | 原生执行器的实例路径检查、环境清理（含 `BERNARD_UPSTREAM_TOKEN` 与分支实例 token）与显式凭据变量装配 | 不回退到日常用户配置；不是文件系统沙箱 |
+| `core/agent/runtime/native-execution-options.mjs`、`native-interactions.ts` | 原生运行选择的准入/版本绑定、历史显式字段，以及统一交给各级 `main` 处理的原生交互回调（`bernard_native_interaction`） | 历史键不携带授权值；字段语义由适配器校验；各实例 `main` 先行判断，无法处理时用自然语言向上级或人类说明 |
 | `connect/native-form.mjs` | 原生 MCP 表单的共享 JSON Schema 校验 | 严格验证递归类型，不支持或异步 schema 不批准 |
 | `lib/app-server.mjs`、`lib/codex-session.mjs` | 原版 JSONL RPC、轮次分发、公开分页 receipt、ephemeral fork 与原生压缩 | 对外使用 `codex-native://` 引用；client ID 不当作原生幂等键 |
 | `lib/tool-bridge.mjs`、`lib/tool-bridge-stdio.mjs` | 自有 MCP 前端连接宿主工具 backend，兼容新线程及已有 CLI 线程 | 私有 socket／能力令牌；真实线程和阶段由宿主绑定，不整服务器预批准 |

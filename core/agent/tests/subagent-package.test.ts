@@ -1,9 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtempSync,mkdirSync,writeFileSync,rmSync} from 'node:fs';
+import {mkdtempSync,mkdirSync,writeFileSync,rmSync,readFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {resolveSubagentsRoot} from '../runtime/subagent-package.ts';
+
+test('Pi branch registration explicitly disallows the main chat history tool',()=>{
+ const source=readFileSync(new URL('../runtime/pi-branch-child.ts',import.meta.url),'utf8');
+ assert.match(source,/disallowedTools:\['tada_tasks','bernard_chat_history'\]/);
+});
 
 test('external subagents package must match the exact package and version',()=>{
   const root=mkdtempSync(join(tmpdir(),'bernard-plugin-'));

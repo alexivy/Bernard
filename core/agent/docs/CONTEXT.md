@@ -2,13 +2,15 @@
 
 broker 唯一 main 的 Bernard 系统提示由 `src/main-prompt.ts` 统一装配：`main/role.md`、`main/tasks.md`、`common/delivery.md`、`main/reply.md` 按固定顺序放入 `bernard_main`，运行环境、SOUL、USER 的每轮快照放入 `bernard_instance`。这些宿主提示位于 Agent 包内 `prompts/`；固定文件在启动时读取，实例内容在每轮开始读取，工具循环沿用同一快照，下一轮刷新。`main/review.md` 与业务事实只进入当轮审阅消息。记忆方法论不再复用宿主 `common/memory.md`：独立 `@bernard/mem` 的 `assemblePrompt({root})` 将随包 charter 原则、evolution-policy 完整原文及独立公共 API bindings 放入 `bernard_memory`，每轮按实际记忆根装配。
 
-正常启动先按运行根 `config/.env` 重新生成模型配置；main 启动命令显式指定模型和推理级别，恢复原会话时不沿用历史推理设置。`bernard_runtime` 每轮从实际 Pi 会话提取 provider/model、API、推理级别、上下文窗口和最大输出，不注入密钥或原始配置。旧对话和摘要继续保留，但其中的模型自述与旧回复协议不能覆盖当前运行事实。命名段替换而不追加历史消息，内容不变时保持稳定。
+正常启动先按运行根 `config/.env` 重新生成 Pi 四角色模型配置；main 启动命令显式指定模型和推理级别，恢复原会话时不沿用历史推理设置。`bernard_runtime` 每轮从实际 Pi 会话提取 provider/model、API、推理级别、上下文窗口和最大输出，不注入密钥或原始配置。旧对话和摘要继续保留，但其中的模型自述与旧回复协议不能覆盖当前运行事实。命名段替换而不追加历史消息，内容不变时保持稳定。
 
-使用 Pi 1.5.2 公开 `systemPromptOptions.sections` 和 `skills`，保留原生基础、docs、安装路径和资源发现；不再用正则裁剪原生段或整段覆盖 main 系统提示。角色 Skill 目录按配置选择，正文按需读取；Router 配置了 Skill 时提供原生 read，避免 Pi 因缺少读取工具而省略目录。VISION 保留为设计文档，main 不再加载 voice 或运行副本 BERNARD_ENTRY，风格由 SOUL 承载。记忆规则由公共包提供完整 charter 原则、evolution-policy 原文和独立 bindings 映射，不再加载或校验实例的旧 AGENTS/charter/WORKSHOP/BERNARD_ENTRY；旧文件保留但不作为本轮规则下发证据。Codex 和 Claude Code 通过适配器附加同一公共规则，不因 MCP 连通就推定 Hook 已注入或模型已遵守。
+`--prepare` 还会把源码 `docs/BERNARD.md`、版本化兼容清单和规范化实例显示名原子投影到实例 `.bernard/`。`bernard_instance` 每轮注入清晰的实例显示名事实，并明确它不等同于 SOUL 身份或内部稳定 ID；同时只注入固定路径、版本、digest、schema 版本、只读控制面状态和兼容门禁，不注入完整手册正文。main 在用户询问安装、配置、维护、模型选择或排障时再按需读取匹配版本的手册。投影不匹配仍允许只读诊断，但 `mutation_allowed` 固定为 false；本版 `bernard_config` 仅向唯一 main 暴露 describe/get/list_profiles/explain/validate/plan，不提供配置写入、绑定、回滚、热切或重启。Runtime Profile 只决定模型与推理，始终与权限承载的 `native_options` 分离。
+
+使用 Pi 1.8.0 公开 `systemPromptOptions.customPrompt`、`sections` 和 `skills`，以简洁的 Bernard main 开场白替换 Pi 原生 coding assistant preamble 并省略原生 `<tools>`/`<rules>`/`<docs>` 段，同时保留结构化命名段、`<cwd>` 和角色技能目录；不再用正则裁剪原生段或 `forceSystemPrompt` 整段覆盖 main 系统提示。角色 Skill 目录按配置选择，正文按需读取；Router 配置了 Skill 时提供原生 read，避免 Pi 因缺少读取工具而省略目录。VISION 保留为设计文档，main 不再加载 voice 或运行副本 BERNARD_ENTRY，风格由 SOUL 承载。记忆规则由公共包提供完整 charter 原则、evolution-policy 原文和独立 bindings 映射，不再加载或校验实例的旧 AGENTS/charter/WORKSHOP/BERNARD_ENTRY；旧文件保留但不作为本轮规则下发证据。Codex 和 Claude Code 通过适配器附加同一公共规则，不因 MCP 连通就推定 Hook 已注入或模型已遵守。
 
 装配失败会阻止工具。broker 另核对本轮来源与装配回执，成功写入原生会话/轮次关联后才允许受信工具操作；无工具调用的回合也必须通过同样校验才能保存最终决定。实例文件恢复后下一轮可恢复。空 SOUL/USER 合法，现有路径、32KiB 和环境非空约束保持。
 
-main 普通轮与审阅轮最终回复普通文本；空白或完整 `NO_REPLY` 静默，Markdown 和 JSON 示例均按普通正文保留。附件及内部协作由 `bernard_main_actions` 暂存，每轮最后一次完整选择生效；正常结算及装配校验后，与正文同事务批准，失败或中断不执行暂存选择。工具结果和中间文字不直接展示。内部协作仍由 Router 选路，原生接收和业务完成分开记录。A2A 沿原协议返回。完整字段及恢复规则见根目录 `docs/DEPLOYMENT.md`。
+main 普通轮与审阅轮使用同一个原生最终文本边界；有绑定上级时，最后成功停止的助手正文直接作为答复，空白不发送文字。`NO_REPLY`、Markdown 和 JSON 示例均按普通正文处理，不是控制指令。附件及内部协作由 `bernard_main_actions` 暂存，每轮最后一次完整选择生效；正常结算及装配校验后，与正文同事务批准，失败或中断不执行暂存选择。main 的中途普通正文按消息发给绑定的调用方；它不是最终批准，取消也不撤回已交付的文字。工具结果和思考不展示。普通 branch 不接入该中间正文通道，仍沿用最终正文和原有显式工具。内部协作仍由 Router 选路，原生接收和业务完成分开记录。A2A 沿原协议返回。完整字段及恢复规则见根目录 `docs/DEPLOYMENT.md`。
 
 程序侧 ExecutionContext 保存来源、模式、原生会话/轮次、受理回执、任务/操作关联和真实报告关联，存在 broker 数据库，控制字段不进入模型输入。工具通过内部绑定读取并记录程序已核实的事实，不注册通用 ctx 工具，也不接受模型传入控制字段。近期 Router 对话仍存 routes.context，不与此对象混用。
 

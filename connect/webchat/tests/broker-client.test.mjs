@@ -11,17 +11,19 @@ import {createConfigLoader} from '../lib/config.mjs';
 
 const delay=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 async function until(check){const deadline=Date.now()+4000;while(!check()){if(Date.now()>deadline)throw Error('synthetic broker deadline');await delay(10);}}
-async function fixture(t,{onSubmit,handshake}={}){
+async function fixture(t,{onSubmit,onCancel,onDocuments,handshake,clientTimeout=1000,loadDelayCall=0}={}){
   const root=realpathSync(mkdtempSync('/private/tmp/webchat-broker-'));
   mkdirSync(join(root,'.bernard/agent'),{recursive:true});mkdirSync(join(root,'.bernard/config'));
   const database=new DatabaseSync(join(root,'.bernard/agent/tasks.sqlite'));
   database.exec('CREATE TABLE accepted(request_id TEXT PRIMARY KEY,text TEXT NOT NULL)');
   let token='synthetic-broker-ingress-token-000000',server,connections=0;
   const sockets=new Set(),frames=[];
-  const config={version:1,root,project:'bernard',channel:'webchat:bernard',broker_socket:join(root,'.bernard/agent/broker.sock')};
+  const config={version:1,root,project:'bernard',channel:'webchat:bernard',instance_name:'Hybrid Super Agent',broker_socket:join(root,'.bernard/agent/broker.sock')};
   const writeConfig=()=>{const file=join(root,'.bernard/config/webchat.json');writeFileSync(file,JSON.stringify({...config,ingress_token:token}));chmodSync(file,0o600);};
   writeConfig();const loader=createConfigLoader(root);
   const accepted=(socket,frame)=>{
+    const existing=database.prepare('SELECT text FROM accepted WHERE request_id=?').get(frame.params.request_id);
+    if(existing&&existing.text!==frame.params.text){socket.write(JSON.stringify({kind:'response',id:frame.id,ok:false,error:'main_request_payload_changed'})+'\n');return;}
     database.prepare('INSERT OR IGNORE INTO accepted VALUES(?,?)').run(frame.params.request_id,frame.params.text);
     socket.write(JSON.stringify({kind:'response',id:frame.id,ok:true,data:{request_id:frame.params.request_id}})+'\n');
   };
@@ -36,13 +38,17 @@ async function fixture(t,{onSubmit,handshake}={}){
           authenticated=true;if(handshake)handshake(socket,frame);else socket.write('{"kind":"ready","version":1}\n');return;
         }
         if(frame.method==='submit'){if(onSubmit)onSubmit(socket,frame,{database,accepted});else accepted(socket,frame);}
+        if(frame.method==='documents')onDocuments?.(socket,frame);
+        if(frame.method==='cancel')onCancel?.(socket,frame);
       });
     });
     await new Promise((resolve,reject)=>{server.once('error',reject);server.listen(config.broker_socket,resolve);});
   };
   const stop=async()=>{if(!server?.listening)return;for(const socket of sockets)socket.destroy();await new Promise(resolve=>server.close(resolve));};
   await start();
-  const client=createBrokerClient({loadConfig:loader.load,timeout:1000,retryMs:15,maxRetryMs:50});
+  let loads=0;
+  const loadConfig=()=>{if(++loads===loadDelayCall){const until=Date.now()+clientTimeout+20;while(Date.now()<until){}}return loader.load();};
+  const client=createBrokerClient({loadConfig,timeout:clientTimeout,retryMs:15,maxRetryMs:50});
   t.after(async()=>{await client.close();await stop();database.close();rmSync(root,{recursive:true,force:true});});
   return {client,database,frames,sockets,loader,start,stop,get connections(){return connections;},rotate(next){token=next;writeConfig();},get listening(){return server?.listening;}};
 }
@@ -58,7 +64,16 @@ test('one upstream serves concurrent submissions and correlates out-of-order res
   assert(!JSON.stringify(f.client.status()).includes('synthetic-broker-ingress'));
 });
 
-test('a lost receipt rejects as unconfirmed and retrying the same UUID after reconnect creates exactly one durable input',async t=>{
+test('document commands and exact reading selections cross the broker boundary unchanged',async t=>{
+ const seen=[];const f=await fixture(t,{onSubmit(socket,frame,{accepted}){seen.push(frame);accepted(socket,frame);},onDocuments(socket,frame){seen.push(frame);socket.write(JSON.stringify({kind:'response',id:frame.id,ok:true,data:{documents:[],nextCursor:null}})+'\n');}});
+ const selection={kind:'document',documentId:randomUUID(),revision:3,viewMode:'reading'};
+ await f.client.submit(randomUUID(),'saved exact',undefined,undefined,undefined,{readingSelection:selection});
+ assert.deepEqual(seen[0].params.readingSelection,selection);
+ assert.deepEqual(await f.client.documents({op:'catalog',q:'alpha',limit:10,cursor:null}),{documents:[],nextCursor:null});
+ assert.deepEqual(seen[1].params.input,{op:'catalog',q:'alpha',limit:10,cursor:null});
+});
+
+test('a lost receipt reconciles once and changed content for the same UUID conflicts like MainIngress',async t=>{
   let drop=true;
   const f=await fixture(t,{onSubmit(socket,frame,{database,accepted}){
     if(drop){drop=false;database.prepare('INSERT OR IGNORE INTO accepted VALUES(?,?)').run(frame.params.request_id,frame.params.text);socket.destroy();}
@@ -66,20 +81,43 @@ test('a lost receipt rejects as unconfirmed and retrying the same UUID after rec
   }});
   const id=randomUUID();await assert.rejects(f.client.submit(id,'original user text'),{code:'WEBCHAT_SUBMIT_UNCONFIRMED'});
   await until(()=>f.client.status().connected);
-  assert.equal((await f.client.submit(id,'changed duplicate text')).request_id,id);
+  await assert.rejects(f.client.submit(id,'changed duplicate text'),{code:'WEBCHAT_REQUEST_CONFLICT',status:409});
+  assert.equal((await f.client.submit(id,'original user text')).request_id,id);
   assert.equal(f.database.prepare('SELECT count(*) AS count FROM accepted').get().count,1);
   assert.equal(f.database.prepare('SELECT text FROM accepted WHERE request_id=?').get(id).text,'original user text');
-  assert.equal(f.frames.filter(frame=>frame.method==='submit').length,2);
+  assert.equal(f.frames.filter(frame=>frame.method==='submit').length,3);
+});
+
+test('ready wait and submit response share one absolute deadline',async t=>{
+  const f=await fixture(t,{clientTimeout:120,handshake(socket){setTimeout(()=>socket.write('{"kind":"ready","version":1}\n'),75);},onSubmit(){}});
+  const started=Date.now();await assert.rejects(f.client.submit(randomUUID(),'no response'),{code:'WEBCHAT_SUBMIT_UNCONFIRMED'});
+  const elapsed=Date.now()-started;assert(elapsed>=95&&elapsed<175,`submit elapsed ${elapsed}ms`);
+});
+
+test('ready wait consumes cancel budget and unconfirmed cancel keeps the shared connection usable',async t=>{
+  const f=await fixture(t,{clientTimeout:120,handshake(socket){setTimeout(()=>socket.write('{"kind":"ready","version":1}\n'),75);}});
+  const started=Date.now();await assert.rejects(f.client.cancel(randomUUID()),{code:'WEBCHAT_CANCEL_UNCONFIRMED'});
+  const elapsed=Date.now()-started;assert(elapsed>=95&&elapsed<175,`cancel elapsed ${elapsed}ms`);
+  assert.equal(f.connections,1);assert.equal((await f.client.submit(randomUUID(),'after cancel')).request_id.length,36);assert.equal(f.connections,1);
+});
+
+test('an exhausted public deadline sends neither submit nor cancel bytes',async t=>{
+  const submit=await fixture(t,{clientTimeout:30,loadDelayCall:2});await until(()=>submit.client.status().connected);
+  await assert.rejects(submit.client.submit(randomUUID(),'expired'),{code:'WEBCHAT_SUBMIT_UNCONFIRMED'});
+  assert.equal(submit.frames.filter(frame=>frame.method==='submit').length,0);
+  const cancel=await fixture(t,{clientTimeout:30,loadDelayCall:2});await until(()=>cancel.client.status().connected);
+  await assert.rejects(cancel.client.cancel(randomUUID()),{code:'WEBCHAT_CANCEL_UNCONFIRMED'});
+  assert.equal(cancel.frames.filter(frame=>frame.method==='cancel').length,0);
 });
 
 test('broker restart reloads the rotated private token and preserves the existing request identity',async t=>{
-  const f=await fixture(t),id=randomUUID();await f.client.submit(id,'before restart');
+  const f=await fixture(t),id=randomUUID(),text='same request across restart';await f.client.submit(id,text);
   const connections=f.connections;f.rotate('synthetic-live-rotated-ingress-token-000000');
-  await f.client.submit(id,'duplicate during token rotation');assert(f.connections>connections);
+  await f.client.submit(id,text);assert(f.connections>connections);
   assert.equal(f.frames.filter(frame=>frame.op==='conversation').at(-1).token,'synthetic-live-rotated-ingress-token-000000');
   await f.stop();f.rotate('synthetic-restarted-broker-token-0000000');await f.start();
   await until(()=>f.client.status().connected&&f.frames.filter(frame=>frame.op==='conversation').length>=3);
-  assert.equal((await f.client.submit(id,'duplicate after restart')).request_id,id);
+  assert.equal((await f.client.submit(id,text)).request_id,id);
   assert.equal(f.frames.filter(frame=>frame.op==='conversation').at(-1).token,'synthetic-restarted-broker-token-0000000');
   assert.equal(f.database.prepare('SELECT count(*) AS count FROM accepted').get().count,1);
 });

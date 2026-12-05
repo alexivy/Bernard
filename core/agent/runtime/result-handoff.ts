@@ -32,11 +32,6 @@ export class ResultHandoffs {
   const plan=this.store.db.prepare("SELECT plan_id,decision FROM team_route_plans WHERE message_id=? AND status='accepted'").get(message.message_id);
   if(plan){
    const decision=JSON.parse(String(plan.decision));
-   if(typeof decision.ihub_receipt==='string'&&this.hasTable('ihub_mailbox')){
-    const mail=this.store.db.prepare('SELECT envelope FROM ihub_mailbox WHERE id=?').get(decision.ihub_receipt);
-    const envelope=mail&&JSON.parse(String(mail.envelope));
-    if(envelope?.source_message_id===message.message_id&&envelope.source_task_id===entry.job.id&&envelope.source_revision===entry.job.revision)return true;
-   }
    if(this.hasTable('main_turns')){
     const turns=this.store.db.prepare("SELECT m.payload FROM team_deliveries d JOIN main_turns m ON m.id=d.receiver_key WHERE d.message_id=? AND d.plan_id=? AND d.target_kind='main' AND m.kind='review'")
      .all(message.message_id,plan.plan_id);
@@ -45,7 +40,12 @@ export class ResultHandoffs {
      if(payload.fingerprint===message.payload_digest&&notice?.notification_id===message.message_id&&notice.task_id===entry.job.id&&notice.task_revision===entry.job.revision)return true;
     }
    }
-   if(!decision.ihub_receipt&&!decision.deliveries?.some((delivery:{target_kind?:string})=>delivery.target_kind==='main'))return false;
+   if(decision.deliveries?.some((delivery:{target_kind?:string})=>delivery.target_kind==='task')){
+    const acked=this.store.db.prepare("SELECT 1 FROM team_deliveries WHERE message_id=? AND plan_id=? AND target_kind='task' AND status='delivered' LIMIT 1").get(message.message_id,plan.plan_id);
+    if(acked)return true;
+    return;
+   }
+   if(!decision.deliveries?.some((delivery:{target_kind?:string})=>delivery.target_kind==='main'))return false;
   }
   if(['no_delivery','route_failed'].includes(String(message.route_status)))return false;
  }

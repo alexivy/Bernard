@@ -3,28 +3,9 @@ import type { ChatClient, HtmlArtifact, PreviewLaunch } from './client.mjs';
 
 type Mode = 'embed' | 'page';
 
-function LocalHtmlPreview({ artifact }: { artifact: HtmlArtifact }) {
-  const [allowed, setAllowed] = useState(false);
-  const [opened, setOpened] = useState(false);
-  const { id, revision, title } = artifact;
-
-  return <>
-    <section className="html-launch" aria-label="本机交互预览">
-      <p>适用于自包含的单页 HTML。预览限制外部资源和请求，但不是断网环境。</p>
-      <label className="html-consent"><input type="checkbox" checked={allowed} onChange={event => {
-        setAllowed(event.target.checked);
-        if (!event.target.checked) setOpened(false);
-      }} /><span>我确认此版本不含私有数据或凭据。</span></label>
-      <div className="html-launch-actions">
-        <button className="reader-button" disabled={!allowed} onClick={() => setOpened(!opened)}>
-          {opened ? '关闭本机预览' : '在阅读区本机运行'}
-        </button>
-      </div>
-      {opened && <p>若页面未加载，请确认仍已登录且浏览器支持隔离预览，或下载同一版本检查。</p>}
-    </section>
-    {opened && <iframe className="html-preview-frame" title={`${title} v${revision} 的本机预览`} sandbox="allow-scripts"
-      src={`/api/artifact-preview?${new URLSearchParams({ id, revision: String(revision) })}`} />}
-  </>;
+export function LocalHtmlPreview({ artifact: { id, revision, title } }: { artifact: HtmlArtifact }) {
+  return <iframe className="html-preview-frame" title={`${title} v${revision} 的本机预览`} sandbox="allow-scripts"
+    src={`/api/artifact-preview?${new URLSearchParams({ id, revision: String(revision) })}`} />;
 }
 
 /** The reader observes only the trusted server receipt, never messages from the frame. */
@@ -95,9 +76,7 @@ export function HtmlArtifactPreview({ artifact, client }: { artifact: HtmlArtifa
     <p className="html-summary">{artifact.summary || '此版本未提供摘要。'}</p>
     <p className="html-file-meta">{artifact.fileCount} 个文件 <span aria-hidden="true">/</span> 入口 <code>{artifact.entry}</code></p>
     <p className="html-safety">下载的 HTML 或 ZIP 可能包含脚本；先检查内容，只打开可信文件。</p>
-    {artifact.localPreview && <LocalHtmlPreview artifact={artifact} />}
-    {artifact.preview === 'disabled' ? !artifact.localPreview && <p role="status">此版本没有可用的交互预览。你仍可查看摘要或下载此版本。</p> :
-      <section className="html-launch" aria-label="独立 HTTPS 预览">
+    <section className="html-launch" aria-label="独立 HTTPS 预览">
         <label className="html-consent"><input type="checkbox" checked={allowed}
           onChange={event => { consent.current = event.target.checked; setAllowed(consent.current); if (!consent.current) setLaunch(null); }} />
           <span>我确认此版本可以联网运行，且不含私有数据或凭据。</span></label>
@@ -118,7 +97,7 @@ export function HtmlArtifactPreview({ artifact, client }: { artifact: HtmlArtifa
             {launch.mode === 'page' && <button className="reader-button" type="submit" disabled={submitted}>在新标签运行 v{revision}</button>}
           </form>
         </>}
-      </section>}
+    </section>
     {launch?.mode === 'embed' && <iframe key={launch.id} className="html-preview-frame" name={`preview-${launch.id}`}
       title={`${artifact.title} v${revision} 的隔离预览`}
       sandbox="allow-same-origin allow-scripts allow-forms allow-downloads allow-modals allow-popups" />}

@@ -3,7 +3,7 @@ import {basename,isAbsolute,join,resolve} from 'node:path';
 import {loadSkills,type Skill,type McpExtensionOptions} from '@earendil-works/pi-coding-agent';
 type McpServerConfig=ReturnType<NonNullable<McpExtensionOptions['loadConfig']>>['servers'][number]['config'];
 
-export const CAPABILITY_ROLES=['main','router','ihub','branch','a2a'] as const;
+export const CAPABILITY_ROLES=['main','branch'] as const;
 export type CapabilityRole=typeof CAPABILITY_ROLES[number];
 export type CapabilityRefs={skills:string[];mcp:string[]};
 export type RoleCapabilities={root:string;role:CapabilityRole;skills:Skill[];autoEnableCodemode:boolean;servers:{name:string;config:McpServerConfig;source:string;scope:'global'}[]};
@@ -31,7 +31,7 @@ function configJson(root:string,name:string,fallback:unknown):unknown{
 }
 export function capabilityRoot(cwd=process.cwd()):string{return resolve(process.env.BERNARD_RUN_ROOT||process.env.BERNARD_WORKSPACE||cwd);}
 export function capabilityRole():CapabilityRole{
-  const role=process.env.BERNARD_ROLE||(process.env.CC_SESSION_KEY?'front':'a2a');
+  const role=process.env.BERNARD_ROLE||'front';
   if(role==='front')return 'main';
   if(role==='worker')return 'branch';
   if(CAPABILITY_ROLES.includes(role as CapabilityRole))return role as CapabilityRole;
@@ -40,7 +40,7 @@ export function capabilityRole():CapabilityRole{
 export function capabilityRefs(root:string):Record<CapabilityRole,CapabilityRefs>{
   const filename=join(root,'config/agents.json'),input=configJson(root,'agents',{});
   if(!record(input))return fail(filename+'：需要角色对象');
-  if(Object.keys(input).some(key=>!CAPABILITY_ROLES.includes(key as CapabilityRole)))return fail(filename+'：仅支持 main、router、ihub、branch、a2a');
+  if(Object.keys(input).some(key=>!CAPABILITY_ROLES.includes(key as CapabilityRole)))return fail(filename+'：仅支持 main、branch');
   return Object.fromEntries(CAPABILITY_ROLES.map(role=>{
     const entry=input[role]??{};
     if(!record(entry)||Object.keys(entry).some(key=>!['skills','mcp'].includes(key)))return fail(`${filename} ${role}：仅支持 skills、mcp`);

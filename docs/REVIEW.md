@@ -1,5 +1,85 @@
 # 本地源码复审
 
+## broker main 单用户跨渠道聊天历史（2026-11-29）
+
+本分支保留既有有界 `main_turns` 查询引擎，但撤销 route-bound subject/channel 授权、`same_source`、`config/main-history.json`、schema/template/validator、launcher check/prepare policy、manifest feature version以及 prompt/tool capability gate。唯一 broker main 现在无独立配置默认注册 `bernard_chat_history`；`main_tool_check` 只复核活动 execution。省略 `channels` 查询当前实例全部 external route，显式 `channels` 是普通结果过滤；`internal:`、`a2a:`、`upstream:` 始终排除。
+
+数据边界仍是当前实例 `.bernard/agent/tasks.sqlite` 的 `main_turns`，只投影已入账用户文本和 main 已批准正文；不读取 Pi JSONL、内部 session、附件字节、Bernard-mem、上级/下级或其他实例。工具只安装到 broker main，Pi/Codex/Claude 普通 Branch和 `--branch-only` 领域 Bernard 继续隔离。产品前提是单用户实例；现有账本不新增逐行 subject、不迁移或回填，若入口把其他主体混入 external route，查询层无法再按身份拆分。
+
+专项验证覆盖无配置默认启用、Webchat 回合命中飞书/Connect、可选 `channels` 过滤、roles/sources、`i/m/s/u`、search/next/close、片段与预算、execution 变化/取消/超时/源替换，以及 Branch/实例隔离。最终结果：visible-history 39/39、launcher 105/105、main-service 61/61、agent-interaction/Bernard-as-a-Branch 9/9、Pi guard 6/6、Codex/Claude shared Branch catalog 9/9；`npm run check` 完成 memory build 与 agent TypeScript 检查，`git diff --check` 通过。`GOPROXY=off ./install.sh` 完成 npm、memory、Webchat、原版 pi-connect Web/Go 生产构建；保留既有 npm audit 3 项依赖告警和 Vite 大 chunk/Browserslist 提示。首轮独立审查发现并修复 branch-only main 仍可能注册工具、route 语法与 launcher 接受域不一致两项 Important；按明确产品语义复核后的独立只读审查未发现剩余 change-introduced Critical/Important。部署激活不再写候选历史配置，只需普通合并、check、按需 prepare/build 和正常重启。本轮未 merge、push、prepare、restart 或 deploy 当前实例。
+
+## Observer endpoint authority 与 Safari Origin 兼容（2026-11-25，Asia/Shanghai）
+
+Observer 在监听成功并取得实际端口后生成深度冻结的 endpoint policy，统一监听 authority、advertised origin、generation API base、Cookie Path 和非秘密 bootstrap。CLI 不再独立拼启动 URL，前端不再使用 `location.port`，也不再比较 `location.origin` 与 advertised origin；服务端 Origin 的精确 scheme／hostname／port、缺失、`null` 或 foreign 值只形成脱敏诊断分类，不作为准入条件。Host 仍严格匹配实际监听或显式映射的 authority，静态根及 bootstrap 也先拒绝非法 Host。默认仍只监听并发布 `127.0.0.1`；可选 `BERNARD_OBSERVER_ORIGIN` 只接受显式回环 HTTP authority，端口映射可严格接受保留或改写后的已知 Host，不读取 `Forwarded` / `X-Forwarded-*`，IPv6 仅在实际监听 `::1` 时可发布。
+
+每次启动的新 generation 同时隔离 API 与 SameSite Cookie 路径；旧标签页返回稳定的 `OBSERVER_ENDPOINT_STALE`，不同实例的 Cookie 不互用。浏览器 API 必须带 `X-Bernard-Observer` 非简单请求头，明确的 `Sec-Fetch-Site: cross-site` 被拒绝，服务不返回任何 CORS allow header；独立访问 token、只读路由及回环监听不变。拒绝诊断仅记录随机 request id、endpoint generation、受控 method/stage/reason、Host/Origin 分类、scheme/hostname/port mismatch 位图和受控 Fetch-Site 分类，不记录 URL、Host/Origin 原文、query/fragment、Authorization、Cookie、token、消息、附件或业务正文。Observer 仍无 WebSocket、写接口和任务控制面。
+
+最终非浏览器回归为 `npm run test:observer` 129 项：128 通过，真实 Chromium 项因未显式提供项目隔离浏览器而明确跳过；覆盖精确、不同回环 scheme／hostname／port、missing、`null` 和 foreign Origin 不参与准入，Safari 风格登录可建立 SameSite 会话，同时覆盖 foreign Host/DNS rebinding、明确 cross-site、缺少自定义头、错误 token、无 CORS allow header、旧 generation／错误浏览器 API 路径、多实例 Cookie 隔离、首次登录/刷新/退出、重启、访问码轮换、动态/固定/占用端口、query/fragment、非根配置路径与显式端口映射。Origin 聚焦 Node/HTTP/DOM 回归 36/36 通过；`npm run check`、修改文件语法检查、`git diff --check` 和 launcher 的 Observer origin 聚焦配置测试通过。
+
+在最终浏览器隔离加固前，曾用真实 Google Chrome 157、一次性 `user-data-dir` 和 PTY CLI 实际消费启动输出 URL，完成登录、status、刷新 Cookie 恢复与退出闭环。用户报告 macOS Keychain 提示后，核对确认测试自动选择了系统 Chrome 且缺少 mock keychain 参数；已停止并清理全部当时任务的浏览器/Observer/PTY 进程和两个遗留合成 profile。最终测试不再自动选择系统 Chrome，仅接受显式 `BERNARD_TEST_CHROME` 或源码 `.build/test-browsers/chromium/` 项目浏览器，并增加 basic password store、mock keychain、全新 profile、禁用代理/后台联网、进程组退出后清理。本次 Safari follow-up 明确未启动 Chrome、Chromium、Safari、Playwright 或任何真实浏览器，也未触碰 Keychain；Safari 现场事实由用户提供，源码验证仅使用 Node/HTTP/DOM 合成测试。
+
+原 endpoint 轮次的独立审查处理了无效 origin 在打开数据源后才失败、旧 endpoint 状态码、浏览器清理顺序、系统 Chrome 自动发现及 Webchat 合成 CLI fixture 依赖漂移。本次 follow-up 的独立 diff 审查发现并修正一项仍期待 foreign Origin 返回 403 的旧 HTTP 回归，随后逐项核对监听、Host、Fetch Metadata、自定义头、CORS、token、Cookie、generation、只读路由、转发头和诊断字段，未发现剩余边界退化。本轮仅修改源码、测试与文档，未部署、重启实例、合并或写入远端。
+
+## 仅 main 向调用方交付中间普通正文
+
+`main-parent-commentary.integration.mjs` 使用真实 Pi、broker、WebChat HTTP/ACP 及实际执行的本地 stdio MCP 工具，模型响应由本机脚本控制。工具接到调用后等待门闩：放行前即核对第一段普通文本在原 ACP 连接和 WebChat 全量、增量历史可见，最终段尚不存在；放行后最终段只出现一次。最终批准失败不产生假最终答复，也不撤回已经交付的进展。`8788fbc` 基线在门闩处未交付第一段。此通道不安装到 branch 或 iHub，不更改它们原有的最终文本及显式报告规则。
+
+## 普通最终文本直接返回绑定上级（2026-11-25）
+
+`main-parent-final.integration.mjs` 按真实出现过的动作顺序回放：main 保存并读取合成产物，暂存 `artifact_publications` 和对应真实终态任务的 `result_for`，最后写普通文本。模型端由本地脚本控制，但不调用发布模式或通知工具，若宿主再请求改写则返回可辨别的不同正文。此用例在改造前的主线因 `main_publication_silent_delivery` 失败；新路径中原文（包括首尾空白）经审批后在 WebChat 与 ACP 各出现一次，产物在同一事务中公开。故障注入验证已暂存动作的回合回滚不漏出正文或产物。未运行真实模型、未部署、不补发历史任务。
+
+`ihub-branch-consult.integration.mjs` 和 `ihub-team.test.ts` 另行核对 iHub：已派发下游后的非空正文作为进展返回绑定的上级，事项仍等待；只有实际验收才关闭。咨询意见回到发问节点；同一回合已向该上级报告的同文不再重复，另写的正文不因先前用过报告工具被吞掉。`--stale-branch` 核实 main 推理过程中原任务换版时不交付旧正文。
+
+以下为对应提交当时的历史验收；其中旧 writer、通知工具和等待摘要的规则不代表当前行为。
+
+## Branch 完成消息转为独立 iHub 咨询（2026-11-25，本地修复）
+
+`npm run test:consult-report-origin` 重放另一条路径：WebChat 直接交办 Branch，sRouter 将完成消息转为 iHub 咨询，iHub 向 main 回报。相同的合成用例在修复前缺少 WebChat 来源；修复后通过原消息及任务版本恢复唯一受众，批准前不可见，批准后原 WebChat 收到一条通知。第二个场景在暂存后、批准前让临时任务版本过期，验证旧通知没有获批或送达。只还原收件人，不给 main 新的派发或任务操作权限；不重跑已结束的事项，也不自动补发历史消息。
+
+## Webchat 普通答复与后台主动通知（2026-11-25，本地实现）
+
+`npm run test:agent-interaction` 在隔离实例验证真实 broker、Pi、Webchat HTTP/ACP 和 SQLite；模型由本机脚本提供。普通输入直接答复、先调用只读工具再答复都不需要模式工具。来源版本不匹配的回报不能通知当前受众；仅内部处理的回合不写聊天。主动通知在批准前不可见，批准失败不发布，重投同一事件不产生第二条消息。
+
+组合场景从 Webchat 发起工单。Branch 提问后，其所属根通过 sRouter 咨询另一根，取得普通文本答复，再按原问题回到同一 Branch 会话和版本。SQLite 验证只有一个任务和一条交付回执，没有移交负责人。根显式验收后才上报，唯一 main 在回报触发的回合通知原 Webchat。另用 `ihub-branch-consult.integration.mjs --standalone` 验证 Branch 完成后，协调根仅写普通文本仍处于等待状态，不自动验收或上报。上述结果不代表真实模型决策质量或已部署验收。
+
+## Webchat 固定方案阅读体验（2026-11-22，本地实现）
+
+阅读区沿用既有组件和视觉结构：`ArtifactReader` 常驻 React 树，通过 `hidden` 控制可见性。关闭时客户端使当前正式正文和阅读引用失效；再次打开会按原 `artifact id + revision` 重新请求并核验。页面内滚动位置保存在组件 `Map`，按固定版本隔离，不写 LocalStorage、服务端或额外全局状态。当前正文只有一个滚动面，因此没有虚构独立“章节”身份；实际验证覆盖同版恢复以及方案和版本之间不串位。
+
+焦点修复在 reader/library、方案身份、加载、错误、撤回和认证变化后的 layout 阶段执行；当前焦点被移除、断开或隐藏时回到稳定的「返回对话」按钮。目录打开聚焦搜索、Escape 回到目录按钮、返回对话聚焦顶部方案按钮的原行为保留。下载仍是原生 `<a download>`：点击前用同版 `/access` 提供清晰的 401 登录反馈，实际 `/download` 仍由服务端重新鉴权，预检不是安全边界，也没有改用 Blob。
+
+新增 `connect/webchat/fixtures/artifacts-browser.mjs`，只能经隔离包装器运行，使用合成 Markdown、HTML、ZIP 和固定 UUID；支持发布 v1/v2、撤回当前版、延迟/释放详情、会话过期/恢复以及确定性下载，不读取真实实例或调用真实模型。专项自动回归覆盖迟到响应、明确刷新到 v2、阅读引用启停、下载预检 401，以及 Markdown/HTML/ZIP 的 MIME、文件名和字节。
+
+实际浏览器以真实点击验证桌面、390px、375px 和 375×420 短视口：同版关闭再开恢复 `scrollTop=1800`，第二方案和 v2 均从 0 开始；关闭后释放迟到详情没有重开；发布 v2 后固定 v1 仍显示且下载字节不变，明确点击刷新才切换 v2；异步撤回把焦点移到「返回对话」；会话过期清除正式正文和引用、聚焦登录框并保留草稿，恢复后重新核验固定 v2；阅读引用只在阅读区可见且开关启用时存在。390/375 页面无横向溢出，宽表和长代码只在自身容器滚动；现有 safe-area、`100dvh` 和短屏 composer 行为未复现需改 CSS 的缺陷，因此没有重设计或新增移动组件。未使用带非零 safe-area 的真机或真实 OS 软键盘，只验证了浏览器设备尺寸和缩短视口。
+
+下载浏览器验收使用实际点击：Markdown v1 文件名 `00000000-0000-4000-8000-000000000101-r1.md`，8655 字节，SHA-256 `62bdc1ba08a716d5dab4a794e88d581cbd6d2b540097a4ce11013c7c8c6464cf`；发布 v2 后重下固定 v1 逐字节相同。HTML 使用固定 `.html` 名称并与合成入口精确比对；ZIP 使用固定 `.zip` 名称，条目为 `app.mjs`、`data.json`、`index.html`，自动测试逐件核对包内字节。故障注入证明无预检时浏览器只产生取消的 `download.json`，页面无明确提示；加入预检后成功下载仍触发原生下载事件，401 则进入明确登录状态并清除正式内容。
+
+最终隔离 Webchat 回归 96/96、Webchat 和 Agent TypeScript、Bernard-mem 构建、生产 Vite 构建、夹具语法/全部控制命令 smoke 及差异检查通过；Vite 仅保留既有主包超过 500 kB 提示。fresh-context 分支审查发现目录打开时异步移除焦点项仍会跳过恢复，已以失败用例复现并修复，随后全套 96/96 重跑通过；无剩余 Critical、Important 或 Minor finding。
+
+本轮只修改源码、测试、合成夹具和说明；未访问真实聊天、任务数据库、记忆、模型或浏览器配置，未部署、重启、合入 main 或推送。Ego Lite 0.6.3.14 提示有更新，本轮未擅自升级。
+
+## Webchat 图文统一原生 main（2026-11-22，本地实现）
+
+删除 Webchat 图片的独立视觉 provider、查图工具、私有历史、图片队列和工具/交付限制。附件在 Broker 执行前重新核对 bound manifest 与摘要，图片投影为 Pi 原生 image blocks，文档使用合计 12 KiB 的 UTF-8 前缀；随后与纯文字共用唯一 main 的工具、MCP、记忆、派单、方案、stream、steer、自动重试、取消和批准流程。普通 `tada_tasks` 不自动携带原件；用户主动加入本轮消息的附件自动进入 `webHandoff` 候选，但仍须由 main 按明确委办选择相关子集并核对版本和目的地，才可能转交 iHub/Branch。
+
+最终分支审查补齐了来源和持久化边界：Webchat subject 与其他前端 route 分别使用独立的 Pi 原生会话，同一 subject 的图文追问和进程重启继续沿原会话，主体轮换或其他渠道不会收到旧图；模型 HTTP POST 禁止重定向。即使关闭追加输入，Broker 仍以原始 `payload.message` 建立根授权；附件根和 amendment 的普通派单快照也只含这些本人原文。steer 批次只在内存返回投影内容，SQLite 保存输入 ID、摘要和字节数等证明，并按实际序列化响应体分批；已有外部效果时未追加 amendment 不回退成新轮重放。
+
+main 原生接收证据另存 broker prompt ACK 索引，不再为内部投递扫描可能含多 MiB image block 的整条 JSONL；RPC 按字节 LF 分帧，合法 U+2028/U+2029 不再截断响应。旧 subject 的普通/legacy 行统一从 catalog 隐藏，包含退役私有标记或原生图片的旧会话不自动收养。Pi compaction 仍采用原版普通历史的有损语义：压缩前及同 subject 重启可继续看到前图；图片一旦被原版压缩移出有效上下文，后续视觉核对需要重新附图，不恢复图片专属选择或无限重注入栈。
+
+真实 Broker＋原版 Pi RPC＋本机合成模型已验证：首次 503 由 Pi 原生重试，图像请求可调用普通方案工具并显示真实工具名；其他来源看不到该图，切回同一 Webchat subject 后纯文字追问继续携带前图。Agent 453/453、Webchat 91/91、launcher 91/91、Pi Guard 5/5、模型代理 4/4、原版 Pi Connect 2/2、main service／原生图片／stream-steer 集成 6/6 通过，Agent 与 Webchat TypeScript 检查及 diff 检查通过。附件投影、方案发布、取消、同 ID 幂等、格式与预算、失败回复、subject 轮换、steer 撤稿、旧 pending 转新主链、旧 running 不重放、显式 handoff、附件正文历史投影、跨来源会话隔离、超大原生记录后的内部投递均有回归。未调用真实模型、未部署、重启实例或合入 main。
+
+## Webchat 附件验收与边界确认（2026-11-22，专项复核）
+
+**源码实现。** Webchat 图片已走唯一 main 的 Pi 原生 image blocks。每份文档原件最多 4 MiB，图片原件合计最多 4 MiB，整条附件合计最多 8 MiB；所有文档共同分享 12 KiB 的模型可见前缀预算。原件额度不表示模型读取了完整文档。图文与纯文字共用工具、MCP、记忆、派单、方案、stream、steer、重试、取消和批准。普通 `tada_tasks` 不自动携带原件；本轮主动上传只会自动建立 `webHandoff` 候选，实际转交仍要求 main 明确选择冻结子集、核对相关性与版本，并且实例已配置获准目的地。退役的独立视觉 provider、查图工具、私有历史、图片队列和受保护工具栈保持不存在。
+
+**基线与进程启动证据。** 发布工作树和 2026-11-22 观察到的 launcher、Broker、pi-connect、Observer、Webchat 进程均来自 `main@0de458a5b937e9d4b1165e1f37225e5e883f6200`；专项最初以本机 `main@6c29ab332caff23be6b96e304037a0dc0f3ed181` 完成双基线复核，先重放到 Webchat 产物阅读提交 `9d90b06a21f5281c1a1a488563ac8dd53cdaf5df`，最终再重放到合并提交 `main@e14dc524e66dd0ac1e4850dabf56b18b718928fe`。该最终基底的祖先同时包含产物阅读提交与工具等待协调提交 `837184d411f41dc8191f79a7268d9282aad94d23`；专项未覆盖或回退其 MainPi deadline／settle／retire、Broker client、Webchat 阅读、下载预检或焦点修复。发布／启动基线、专项验证基线和最终集成基底分别记录，不相互替代。进程路径和启动时间只证明启动来源，不证明真实附件、真实模型或业务答案。实例配置未设置 `BERNARD_WEBCHAT_HANDOFF_DESTINATIONS`，因此显式 handoff 状态为 **未启用**，不是功能失败。
+
+**隔离自动验证。** 六个指定附件套件在发布基线 `0de458a5…` 与专项验证基线 `6c29ab33…` 分别通过且零跳过：原生图片 1/1、main service 1/1、文档投影 2/2、Webchat 附件 15/15（当前专项新增 pending 取消及多文档原件预算后为 17/17）、handoff 单测 5/5、原生 handoff 集成 1/1。handoff 集成在 `env -i` 内显式使用隔离的 `codex-cli 0.164.0` 和回环合成 Responses 网关，不调用真实模型；宿主 `codex-cli 0.171.0` 会按设计被版本锁拒绝为 `web_handoff_native_version_unverified`，不是 handoff 功能失败。重放到最终集成基底 `e14dc52…` 后，六套指定回归为 1/1、1/1、2/2、17/17、5/5、1/1，且零跳过；Webchat 全套 103/103、受影响 image-parity／MainPi 组 121/121、验收夹具及退役栈 3/3、两项 TypeScript 检查均通过。Agent 全套使用短临时 HOME／TMPDIR／XDG 根且不覆盖测试自行管理的 `BERNARD_RUN_ROOT` 时为 486/486、零失败、零跳过。通用 streaming wrapper 会覆盖该变量，不用于 Agent 全套。
+
+**compaction 与临时实例测量。** 真实 Broker＋原版 Pi RPC＋回环合成 provider 的同 subject 图片会话证明：压缩前纯文字追问的有效模型请求仍含前图；写入原生格式的隔离 compaction checkpoint、退役并恢复同一 Pi 会话后，请求不再含图片或附件投影，合成回答明确要求重新附图。此时 bound 原件与原生 JSONL 中的历史图片仍在磁盘，证明有效上下文缩减不是物理删除，也没有从 Webchat backing store／JSONL 隐式重装图片或恢复第二套图片链。代表性临时测量在 21 轮控制会话后连续加入 3 批 `3,687,708` bytes、合计 `11,063,124` bytes 的近预算 PNG；每批后的 JSONL 为 `1,806,693 → 3,522,326 → 5,238,347` bytes，bound 目录为 `3,688,577 → 7,376,447 → 11,064,317` bytes。compaction checkpoint 后 JSONL 为 `5,238,679` bytes，首个压缩后 turn 完成后为 `5,284,858` bytes；bound 目录始终为 `11,064,317` bytes。恢复 submit 到首个 provider 请求为 `699.664 ms`，原生对账扫描为 `8.676 ms`／`5,284,858` bytes／64 records。scope 退役前与压缩后 turn 完成后的 Broker RSS 分别为 `429,654,016` 与 `426,360,832` bytes；对应 Pi PID／RSS 分别为 `18109`／`594,477,056` 与 `18352`／`219,512,832` bytes，PID 变化因此不把两点解释为同一进程的增量。RSS 与时延是本机单次诊断值，不是容量承诺。
+
+**待授权真实验收。** 仓库提供 `connect/webchat/tests/fixtures/webchat-acceptance.mjs` 生成无敏感信息的红方块／蓝圆形 PNG、带首尾标记且超过 12 KiB 的 Markdown 和 manifest；README 给出观察点及配置回退步骤。本专项未向 bertest 上传附件、未写真实聊天／任务数据库、未读取真实附件、未调用实配模型、未改生产配置、未部署或重启，也未执行真实图像问答、同 subject 真实模型追问、真实重启恢复、真实文档问答或真实显式 handoff。
+
 ## Bernard-mem 子模块整合（2026-11-14，本地实现与验证完成）
 
 新增 `core/bernard-mem/` Git submodule，来源为同级本地 Bernard-mem 仓库；子模块实现固定到 `e2a0f9f`，父仓库整合改动保留未提交。`@bernard/mem` 是独立 Node ≥22.19 库，TS 编译为 ESM 与类型声明。SQLite 是唯一真源，Markdown 仅显式导出；知识、事项记忆和完整工具资产共享同一绝对 root，不按 AI 或私有 HOME 分库。任务台账、模型复盘、原生权限/认证及会话检查点仍在宿主。原 Truman 两份 charter 与打包原文逐字节相同，独立 bindings 映射到公共工具。
@@ -427,7 +507,7 @@ Pi工具、Codex工具及提示词、现行Bernard-mem模板入口同步移除�
 
 ## 唯一 main 薄壳并入 broker（2026-10-28）
 
-默认由 broker 服务中的 main 入口模块托管独立的原版 Pi RPC 子进程。Web/飞书各自的 Connect 代理接入同一真实 main，会话轮次串行，输入来源逐轮校验，普通回复回到原代理；Router、branch 调度和 A2A 接法未改。后台通知在 broker 内持久受理、审阅和逐项交付，不再启动 transport.py。Connect fork 暂时保留为渠道宿主，原有直发阻断仍在，仅允许持内部凭证且路由明确的 broker 审阅后交付。凭证不进入 main 或 branch 子进程。Web 全量聚合、原文历史工具及旧集中聊天页暂不迁入此模式。
+默认由 broker 服务中的 main 入口模块托管独立的原版 Pi RPC 子进程。Web/飞书各自的 Connect 代理接入同一真实 main，会话轮次串行，输入来源逐轮校验，普通回复回到原代理；Router、branch 调度和 A2A 接法未改。后台通知在 broker 内持久受理、审阅和逐项交付，不再启动 transport.py。Connect fork 暂时保留为渠道宿主，原有直发阻断仍在，仅允许持内部凭证且路由明确的 broker 审阅后交付。凭证不进入 main 或 branch 子进程。该历史阶段未迁入 Web 全量聚合、原文历史工具及旧集中聊天页；当前 broker `ledger-v1` 状态以上方 2026-11-28 节为准。
 
 隔离验证使用本机合成模型、真实原版 Pi/Core/broker 和模拟渠道：两入口得到同一 main ID，飞书输入后 Web 能接续上下文，后台审阅结果投递原飞书路由且不泄入 Web，broker 重启后恢复原生会话。单独回归覆盖 Web 别名、排队/取消隔离、工具及思考隐藏、附件快照与越界拒绝、已批准交付重试、未知用户执行不重放、旧 owner 会话精确接续、凭证隔离、丢失受理 ACK 后终止旧 Pi 进程，以及输入断线后取消交互并保留普通回复交付。
 
@@ -465,11 +545,11 @@ Agent 49、Codex 20、启动器13项及 TypeScript 检查通过。启动器覆�
 
 后台文字、图片和文件进入 main event，由 main 决定回复和 attachment_ids，再按事件固定渠道交付。附件保存实例内快照、校验哈希并逐项保存投递进度。共享 main 阻止直发 API 和未绑定路由，已绑定 IM 必须提供实际交付观察接口。Pi 自有扩展阻止直接消息发送工具；Codex 保留执行能力，通过每次调用的工具白名单排除发送工具，不再以禁用执行器替代工具约束。未修改 Pi 或原生 Codex。通用 Shell 仍使用宿主权限，不承诺任意脚本的网络隔离。
 
-仅 main 安装 bernard_chat_history，以 GET 和内存凭证查询 Connect 的用户可见日志，支持关键词、全文分页与相邻交流；不向 Bernard-mem 复制聊天。Core、broker、分支不获得历史凭证。用户明确暂不调整 Connect 自动展示工具结果、思考和进度，本轮保持现状。
+该历史实现仅 main 安装 legacy `bernard_chat_history`，以 GET 和内存凭证查询 Connect 用户可见日志，使用 search/read/context；不向 Bernard-mem 复制聊天，broker/branch 不获得旧凭证。它已由当前 broker `ledger-v1` 的独立 search/next/close 路径取代为默认说明，不能把旧 reader 的验收当作当前 broker capability 证据。
 
 实际验证：Agent 49、Core Python 45、Codex 20、启动器11项通过；TypeScript 检查通过。Codex 测试检查真实子进程启动参数：保留飞书查询、排除发送工具、仍能执行和取消任务，私有配置不变。Pi 测试实际注册合成发送工具并确认调用在实现执行前被阻断。Connect 的 core、config、agent/pi、platform/feishu 四包通过，覆盖历史只读与权限范围、附件审批、越界拒绝、重试和直发阻断。
 
-另在独立临时目录构建 Web/Connect，使用合成模型和未修改 Pi 验证：main 实际调用 search/read/context；原版 Subagents 分支未获得历史凭证，实际执行 bash 生成文件；文件经 main 选择后由 Web 下载且字节一致；后台完成结果经 main 回复。首次验收发现 Core 前台工具白名单遗漏历史工具，补齐后重跑通过。测试实例与模拟模型已停止。真实飞书投递、真实模型、设备部署未改动；图片测试限于附件审批与 MIME/快照处理，不冒充真实飞书图片发送验收。
+另在独立临时目录构建 Web/Connect，使用合成模型和未修改 Pi 验证：当时的 legacy main 实际调用 search/read/context；原版 Subagents 分支未获得历史凭证，实际执行 bash 生成文件；文件经 main 选择后由 Web 下载且字节一致；后台完成结果经 main 回复。首次验收发现 Core 前台工具白名单遗漏历史工具，补齐后重跑通过。测试实例与模拟模型已停止。真实飞书投递、真实模型、设备部署未改动；图片测试限于附件审批与 MIME/快照处理，不冒充真实飞书图片发送验收。
 
 Connect 全包 `go test -tags no_web ./...` 实际运行，除 daemon 包外均通过。daemon 的既有 TestLaunchdStatusUsesUserDomainWhenGUIDomainUnavailable 失败：测试没有创建 plist，而 Status 会在 plist 不存在时直接返回未安装。本轮没有修改该包，保留失败记录，不把全包回归报告为通过。
 

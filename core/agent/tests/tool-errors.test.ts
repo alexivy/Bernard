@@ -4,6 +4,7 @@ import {createServer,type Socket} from 'node:net';
 import {mkdtempSync,rmSync,readFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
+import {randomUUID} from 'node:crypto';
 import {SessionManager,createAgentSession,DefaultResourceLoader,ModelRuntime,SettingsManager,defineTool} from '@earendil-works/pi-coding-agent';
 import {Type} from 'typebox';
 import {jsonRequest} from '../runtime/broker-client.ts';
@@ -51,6 +52,103 @@ test('task client preserves successful data and distinguishes rejection, timeout
     await assert.rejects(jsonRequest(path,{}),{code:'TASK_SERVICE_CLOSED'});
   });
 });
+test('task client absolute deadline ends a drip-fed unterminated frame',async()=>{
+  await withSocket(socket=>socket.once('data',()=>{const timer=setInterval(()=>socket.write(' '),10);socket.once('close',()=>clearInterval(timer));}),async path=>{
+    const started=Date.now();
+    await assert.rejects(jsonRequest(path,{},70),(error:ToolFailure)=>error.code==='TASK_SERVICE_TIMEOUT'&&error.context.effect==='unknown');
+    assert(Date.now()-started<220,'absolute deadline was reset by incoming bytes');
+  });
+});
+test('successive Broker RPCs can share one remaining absolute budget',async()=>{
+  let calls=0;
+  await withSocket(socket=>socket.once('data',()=>{if(calls++===0)setTimeout(()=>socket.end('{"ok":true,"data":{"first":true}}\n'),70);}),async path=>{
+    const started=Date.now(),deadlineAt=started+130;
+    assert.deepEqual(await jsonRequest(path,{step:1},1000,2000000,undefined,{deadlineAt}),{first:true});
+    await assert.rejects(jsonRequest(path,{step:2},1000,2000000,undefined,{deadlineAt}),{code:'TASK_SERVICE_TIMEOUT'});
+    const elapsed=Date.now()-started;assert(elapsed>=110&&elapsed<190,`shared deadline elapsed ${elapsed}ms`);
+  });
+});
+test('task client pre-abort never connects and reports no effect',async()=>{
+  const root=mkdtempSync(join(tmpdir(),'tool-pre-abort-')),path=join(root,'api.sock');let connections=0;
+  const server=createServer(()=>connections++);await new Promise<void>((resolve,reject)=>{server.once('error',reject);server.listen(path,resolve);});
+  const controller=new AbortController();controller.abort();
+  try{
+    await assert.rejects(jsonRequest(path,{op:'submit'},100,2000000,controller.signal),(error:ToolFailure)=>error.context.effect==='none'&&error.context.retryable===true);
+    await new Promise(resolve=>setTimeout(resolve,30));assert.equal(connections,0);
+  }finally{await new Promise<void>(resolve=>server.close(()=>resolve()));rmSync(root,{recursive:true,force:true});}
+});
+test('task client abort after send closes transport and retains reconciliation identifiers',async()=>{
+  const controller=new AbortController();let closed=false;
+  await withSocket(socket=>{socket.once('close',()=>closed=true);socket.once('data',()=>controller.abort());},async path=>{
+    await assert.rejects(jsonRequest(path,{op:'submit'},1000,2000000,controller.signal,{context:{request_key:'request-1',receipt:'route:request-1',reconcile_op:'route'}}),(error:ToolFailure)=>
+      error.code==='TASK_REQUEST_ABORTED'&&error.context.effect==='unknown'&&error.context.receipt==='route:request-1'&&error.context.reconcile_op==='route');
+    await new Promise(resolve=>setTimeout(resolve,30));assert.equal(closed,true);
+  });
+});
+test('task client clears late deadline and abort handlers after success',async()=>{
+  const controller=new AbortController();let closes=0;
+  await withSocket(socket=>{socket.once('close',()=>closes++);socket.once('data',()=>socket.end('{"ok":true,"data":{"accepted":true}}\n'));},async path=>{
+    assert.deepEqual(await jsonRequest(path,{},40,2000000,controller.signal),{accepted:true});
+    controller.abort();await new Promise(resolve=>setTimeout(resolve,80));assert.equal(closes,1);
+  });
+});
+test('Broker RPC phases emit only low-sensitivity observation fields',async()=>{
+ const root=mkdtempSync(join(tmpdir(),'tool-observation-'));const oldState=process.env.BERNARD_AGENT_STATE,oldRole=process.env.BERNARD_ROLE,write=process.stderr.write.bind(process.stderr),chunks:string[]=[];
+ process.env.BERNARD_AGENT_STATE=root;process.env.BERNARD_ROLE='front';process.stderr.write=((chunk:any)=>{chunks.push(String(chunk));return true;}) as any;
+ const server=createServer(socket=>socket.once('data',()=>socket.end('{"ok":true,"data":{"policy":true}}\n')));
+ try{
+  await new Promise<void>(r=>server.listen(join(root,'broker.sock'),r));
+  const {default:extension}=await import('../runtime/extension.ts?rpc-observe='+randomUUID());const tools=new Map<string,any>();
+  extension({on(){},registerTool(t:any){tools.set(t.name,t);},registerCommand(){}} as any);await tools.get('tada_tasks').execute('call',{op:'policy'});
+  const events=chunks.join('').split('\n').filter(line=>line.startsWith('[BERNARD_OBSERVATION]')).map(line=>JSON.parse(line.slice('[BERNARD_OBSERVATION]'.length)));
+  assert.deepEqual(events.map(event=>event.phase),['tool_rpc_sent','tool_rpc_response']);
+  for(const event of events)assert.deepEqual(Object.keys(event).sort(),['correlation_id','elapsed_ms','phase','state']);
+ }finally{
+  process.stderr.write=write as any;oldState===undefined?delete process.env.BERNARD_AGENT_STATE:process.env.BERNARD_AGENT_STATE=oldState;
+  oldRole===undefined?delete process.env.BERNARD_ROLE:process.env.BERNARD_ROLE=oldRole;
+  await new Promise<void>(r=>server.close(()=>r()));rmSync(root,{recursive:true,force:true});
+ }
+});
+
+test('policy, query, and read propagate the Pi cancellation signal to Broker RPCs',async()=>{
+  const root=mkdtempSync(join(tmpdir(),'read-cancel-'));const oldState=process.env.BERNARD_AGENT_STATE,oldRole=process.env.BERNARD_ROLE;
+  process.env.BERNARD_AGENT_STATE=root;process.env.BERNARD_ROLE='front';let current:AbortController|undefined;const calls:string[]=[];
+  const server=createServer(socket=>socket.once('data',raw=>{calls.push(JSON.parse(String(raw)).op);current?.abort();}));
+  try{
+    await new Promise<void>(r=>server.listen(join(root,'broker.sock'),r));
+    const {default:extension}=await import('../runtime/extension.ts?read-cancel='+randomUUID());const tools=new Map<string,any>();
+    extension({on(){},registerTool(t:any){tools.set(t.name,t);},registerCommand(){}} as any);const tool=tools.get('tada_tasks');
+    for(const input of [{op:'policy'},{op:'query',query:null},{op:'read',read_task:'route:synthetic'}]){
+      current=new AbortController();const started=Date.now(),result=await tool.execute('call',input,current.signal);assert(Date.now()-started<180);
+      const error=JSON.parse(result.content[0].text).error;assert.equal(error.code,'TASK_REQUEST_ABORTED');assert.equal(error.effect,'none');
+    }
+    assert.deepEqual(calls,['dispatch_policy','list','route']);
+  }finally{
+    oldState===undefined?delete process.env.BERNARD_AGENT_STATE:process.env.BERNARD_AGENT_STATE=oldState;
+    oldRole===undefined?delete process.env.BERNARD_ROLE:process.env.BERNARD_ROLE=oldRole;
+    await new Promise<void>(r=>server.close(()=>r()));rmSync(root,{recursive:true,force:true});
+  }
+});
+
+test('front tool authorization and execution share one absolute deadline',async()=>{
+ const root=mkdtempSync(join(tmpdir(),'front-tool-deadline-'));const oldState=process.env.BERNARD_AGENT_STATE,oldRole=process.env.BERNARD_ROLE,realNow=Date.now;
+ process.env.BERNARD_AGENT_STATE=root;process.env.BERNARD_ROLE='front';let now=1000;Date.now=()=>now;
+ const server=createServer(socket=>socket.once('data',()=>setTimeout(()=>socket.end('{"ok":true,"data":{"policy":true}}\n'),20)));
+ try{
+  await new Promise<void>(r=>server.listen(join(root,'broker.sock'),r));
+  const {default:extension}=await import('../runtime/extension.ts?front-deadline='+randomUUID());const tools=new Map<string,any>(),hooks=new Map<string,any[]>();
+  extension({on(name:string,fn:any){hooks.set(name,[...(hooks.get(name)||[]),fn]);},registerTool(t:any){tools.set(t.name,t);},registerCommand(){}} as any);
+  for(const hook of hooks.get('tool_call')||[])await hook({toolName:'tada_tasks',toolCallId:'call-deadline',input:{op:'policy'}},{});
+  now=10999;const started=realNow();const result=await tools.get('tada_tasks').execute('call-deadline',{op:'policy'});
+  assert(realNow()-started<100,'execution received a fresh deadline after its hook budget');assert.equal(result.isError,true);
+  assert.equal(JSON.parse(result.content[0].text).error.code,'TASK_SERVICE_TIMEOUT');
+ }finally{
+  Date.now=realNow;oldState===undefined?delete process.env.BERNARD_AGENT_STATE:process.env.BERNARD_AGENT_STATE=oldState;
+  oldRole===undefined?delete process.env.BERNARD_ROLE:process.env.BERNARD_ROLE=oldRole;
+  await new Promise<void>(r=>server.close(()=>r()));rmSync(root,{recursive:true,force:true});
+ }
+});
+
 test('submit error exposes the original receipt and can be recovered by read without resubmission',async()=>{
   const root=mkdtempSync(join(tmpdir(),'submit-error-'));const oldState=process.env.BERNARD_AGENT_STATE,oldRole=process.env.BERNARD_ROLE;
   process.env.BERNARD_AGENT_STATE=root;process.env.BERNARD_ROLE='front';
@@ -124,11 +222,9 @@ test('memory context tool marks unsupported prepare as error while status remain
 test('external normalization matches pinned failure formats and leaves ordinary output unchanged',()=>{
   let hook:any;const pi:any={on:(_name:string,fn:any)=>hook=fn};installExternalToolErrors(pi);
   const event=(toolName:string,text:string,isError=false)=>({toolName,isError,content:[{type:'text',text}]});
-  assert.equal(hook(event('a2a_call',"Error: peer 'peer' rejected auth. Check the configured token.")).isError,true);
-  assert.equal(hook(event('a2a_orchestrate',"All 2 peer(s) failed for 'synthetic':\npeer failed")).isError,true);
   assert.equal(hook(event('steer_subagent','Failed to steer agent: stopped')).isError,true);
   assert.equal(hook(event('get_subagent_result','Agent not found: "missing". It may have been cleaned up.')).isError,true);
-  for(const e of [event('read','Error: a document about failure'),event('a2a_call','Error: domain answer'),event('a2a_orchestrate',"Replies from 1/2 peer(s) for 'synthetic':"),event('a2a_call','accepted'),event('a2a_call','existing error',true)])assert.equal(hook(e),undefined);
+  for(const e of [event('read','Error: a document about failure'),event('steer_subagent','accepted'),event('steer_subagent','existing error',true)])assert.equal(hook(e),undefined);
 });
 test('error output redacts configured secrets and preserves safe recovery identifiers',()=>{
   const old=process.env.BERNARD_TEST_API_KEY;process.env.BERNARD_TEST_API_KEY='synthetic-secret-value';
@@ -142,18 +238,18 @@ test('error output redacts configured secrets and preserves safe recovery identi
 });
 test('native Pi preserves normalized failures and allows a third batch with the upstream loop guard',{timeout:15000},async()=>{
   const root=mkdtempSync(join(tmpdir(),'native-tool-error-'));
-  const model=await fakeResponses((_p,index)=>index<3?{tool:{name:'a2a_call',args:{}}}:{text:'真实卡点已说明。'});
+  const model=await fakeResponses((_p,index)=>index<3?{tool:{name:'steer_subagent',args:{}}}:{text:'真实卡点已说明。'});
   const runtime=await ModelRuntime.create({authPath:join(root,'auth.json'),modelsPath:null,allowModelNetwork:false,refreshOnCreate:false});
   runtime.registerProvider('mock',{api:'openai-responses',baseUrl:model.baseUrl,apiKey:'fake',models:[{id:'test',name:'test',reasoning:false,input:['text'],contextWindow:128000,maxTokens:1024,cost:{input:0,output:0,cacheRead:0,cacheWrite:0}}]});
   const settings=SettingsManager.inMemory({retry:{enabled:false},compaction:{enabled:false}});
   const loader=new DefaultResourceLoader({cwd:root,agentDir:join(root,'profile'),settingsManager:settings,noExtensions:true,noSkills:true,noContextFiles:true,
-    additionalExtensionPaths:[loopGuardExtensionPath()],extensionFactories:[pi=>{installExternalToolErrors(pi);pi.registerTool(defineTool({name:'a2a_call',label:'synthetic',description:'synthetic',parameters:Type.Object({}),async execute(){return {content:[{type:'text',text:"Error: peer 'synthetic' rejected auth. Check the configured token."}],details:{}};}}));}]});
-  await loader.reload();const {session}=await createAgentSession({cwd:root,modelRuntime:runtime,model:runtime.getModel('mock','test'),resourceLoader:loader,settingsManager:settings,sessionManager:SessionManager.inMemory(root),tools:['a2a_call']});
+    additionalExtensionPaths:[loopGuardExtensionPath()],extensionFactories:[pi=>{installExternalToolErrors(pi);pi.registerTool(defineTool({name:'steer_subagent',label:'synthetic',description:'synthetic',parameters:Type.Object({}),async execute(){return {content:[{type:'text',text:'Failed to steer agent: stopped'}],details:{}};}}));}]});
+  await loader.reload();const {session}=await createAgentSession({cwd:root,modelRuntime:runtime,model:runtime.getModel('mock','test'),resourceLoader:loader,settingsManager:settings,sessionManager:SessionManager.inMemory(root),tools:['steer_subagent']});
   await session.bindExtensions({mode:'json'});
   try{
     await session.prompt('synthetic error handling');
     const results=session.messages.filter(m=>m.role==='toolResult');assert.equal(results.length,3);assert.ok(results.every(m=>m.isError));
-    assert.match(JSON.stringify(model.requests[1].input),/A2A_REQUEST_FAILED/);assert.notEqual(model.requests[2].tool_choice,'none');assert.equal(model.requests.length,4);
+    assert.match(JSON.stringify(model.requests[1].input),/SUBAGENT_REQUEST_FAILED/);assert.notEqual(model.requests[2].tool_choice,'none');assert.equal(model.requests.length,4);
   }finally{await session.extensionRunner.emit({type:'session_shutdown',reason:'quit'});session.dispose();await model.close();rmSync(root,{recursive:true,force:true});}
 });
 test('main context budgets follow the model window and stay within its output limit',()=>{

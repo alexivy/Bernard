@@ -18,8 +18,11 @@ const args=process.argv.slice(2);
 const steerTests=['core/agent/tests/main-steer.test.ts','core/agent/tests/main-steer-boundaries.test.mjs','core/agent/tests/main-steer-pi.integration.mjs'];
 const regressionTests=[...steerTests,...['main-ingress.test.ts','main-pi.test.ts','main-prompt.test.ts','main-adoption.test.ts','main-service.integration.mjs'].map(name=>'core/agent/tests/'+name),
  ...['config.test.mjs','catalog.test.mjs','broker-client.test.mjs','server.test.mjs','integration.test.mjs'].map(name=>'connect/webchat/tests/'+name)];
+const imageParityTests=['main-image-parity.integration.mjs','main-stream-steer.integration.mjs',
+ 'visible-history-regressions.test.ts','main-steer-delegation.test.ts'].map(name=>'core/agent/tests/'+name)
+ .concat(steerTests,['core/agent/tests/main-ingress.test.ts','core/agent/tests/main-pi.test.ts','core/dependencies/tests/llm-proxy.test.mjs']);
 const command=args[0]==='--check'?['node_modules/typescript/bin/tsc','--noEmit','-p','core/agent']:
- ['--experimental-strip-types','--import','./core/agent/tests/main-steer-preflight.mjs','--test',...(args[0]==='--regression'?regressionTests:args.length?args:steerTests)];
+ ['--experimental-strip-types','--import','./core/agent/tests/main-steer-preflight.mjs','--test',...(args[0]==='--regression'?regressionTests:args[0]==='--image-parity'?imageParityTests:args.length?args:steerTests)];
 console.log(JSON.stringify({isolated_root:root,command:[process.execPath,...command],inheritedEnvironment:false}));
 const result=spawnSync(process.execPath,command,{cwd:repo,env,stdio:'inherit'});
 if(result.error)throw result.error;

@@ -1,3 +1,4 @@
+import {mockMainPublication} from './mock-main-publication.ts';
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {DatabaseSync} from 'node:sqlite';
@@ -13,7 +14,7 @@ import {TaskStore} from '../src/store.ts';
 import {NativeInteractions} from '../runtime/native-interactions.ts';
 
 const token='synthetic-catalog-ingress-token-123456';
-const catalog='webchat:bernard';
+const catalog='webchat:bernard',subject='a'.repeat(64);
 const routes=[{channel:catalog,origin:catalog,delivery:'catalog' as const},{channel:'feishu:owner',origin:'feishu:owner'},{channel:'bridge:web:synthetic',origin:'bridge:web:synthetic'}];
 async function until(check:()=>boolean){
  const deadline=Date.now()+5000;
@@ -23,7 +24,7 @@ class Runner implements MainRunner{
  calls:Frame[]=[];
  gate?:Promise<void>;
  error?:Error;
- onRun?:()=>void;
+ onRun?:()=>void;publish!:(text:string)=>string;
  async state(){return {sessionId:'synthetic-catalog-main'};}
  async control(){return {data:{}};}
  async run(command:Frame,event:(frame:Frame)=>void){
@@ -33,7 +34,7 @@ class Runner implements MainRunner{
   this.onRun?.();
   const text='Synthetic approved text';
   event({type:'agent_end',messages:[{role:'assistant',content:[{type:'text',text}],stopReason:'stop'}]});
-  return text;
+  return this.publish(text);
  }
  async close(){}
 }
@@ -42,7 +43,8 @@ async function fixture(){
  const clients:Socket[]=[],external:{route:string;message:string}[]=[];
  let ingress:MainIngress;
  let binding:{id:string;token:string};
- const options=()=>({db,root,token,project:'synthetic',routes,runner,
+ runner.publish=text=>mockMainPublication(ingress,binding,text);
+ const options=()=>({db,root,token,project:'synthetic',routes,runner,webInput:{authority:()=>({subject})},
   prepare:(_route:unknown,_prompt:string,next:{id:string;execution:{id:string;token:string}})=>{binding=next.execution;ingress.executionContexts.assembled(next.id,'synthetic-catalog-main','native:'+next.id,true);},
   validatePrompt:(id:string)=>({ok:true,session_id:'synthetic-catalog-main',turn_id:'native:'+id}),
   deliver:async(route:string,message:string)=>{external.push({route,message});},
@@ -60,13 +62,18 @@ async function fixture(){
   socket.write(JSON.stringify({op:'conversation',version:1,project:'synthetic',channel,token,...hello})+'\n');
   await until(()=>frames.length>0);
   async function submit(id=randomUUID(),text='Synthetic catalog input'){
-   const command=randomUUID();socket.write(JSON.stringify({id:command,method:'submit',params:{request_id:id,text}})+'\n');
+   const command=randomUUID();socket.write(JSON.stringify({id:command,method:'submit',params:{request_id:id,text,...(channel===catalog?{subject}:{})}})+'\n');
    await until(()=>frames.some(frame=>frame.id===command));
    return frames.find(frame=>frame.id===command)!;
   }
   return {socket,frames,submit};
  }
- return {root,db,runner,external,peer,get ingress(){return ingress;},get binding(){return binding;},
+ async function bindTask(task:string,revision=1){
+  const owner=await peer(),parent=randomUUID();assert.equal((await owner.submit(parent)).ok,true);
+  await until(()=>ingress.status(parent)?.status==='delivered');owner.socket.destroy();
+  db.prepare('INSERT INTO execution_tasks(context_id,task_id,revision) VALUES(?,?,?)').run(parent,task,revision);
+ }
+ return {root,db,runner,external,peer,bindTask,get ingress(){return ingress;},get binding(){return binding;},
   async reopen(){await ingress.close();ingress=new MainIngress(options());ingress.kick();},
   async close(){await ingress.close();for(const socket of clients)socket.destroy();await new Promise<void>(resolve=>server.close(()=>resolve()));db.close();},
  };
@@ -74,12 +81,13 @@ async function fixture(){
 
 test('catalog background approval completes without a frontend or Connect while legacy routes still deliver',async()=>{
  const f=await fixture();try{
-  const ack=f.ingress.enqueue({notification_id:'catalog-background',project:'synthetic',session_key:catalog,kind:'failed',message:'Synthetic branch failure'});
+  const task=randomUUID();await f.bindTask(task);
+  const ack=f.ingress.enqueue({task_id:task,task_revision:1,notification_id:'catalog-background',project:'synthetic',session_key:catalog,kind:'failed',message:'Synthetic branch failure'});
   await until(()=>f.ingress.status(ack.event_id)?.status==='delivered');
   const row=f.ingress.status(ack.event_id)!;
   assert(Number(row.approved)>0);assert.equal(row.attempts,0);
   assert.deepEqual(JSON.parse(row.payload).delivered,['text']);
-  assert.match(f.runner.calls[0].message,/独立 Webchat/);assert.match(f.runner.calls[0].message,/不发送通用附件/);
+  assert.match(f.runner.calls.at(-1)!.message,/独立 Webchat/);assert.match(f.runner.calls.at(-1)!.message,/不发送通用附件/);
   assert.equal(f.external.length,0);
   for(const channel of ['feishu:owner','bridge:web:synthetic']){
    const legacy=f.ingress.enqueue({notification_id:channel,project:'synthetic',session_key:channel,kind:'completed',message:'Synthetic legacy result'});
@@ -112,14 +120,14 @@ test('team background results retain the independent catalog origin after anothe
   const plan=f.ingress.team.acceptPlan(message,{deliveries:[{target_kind:'main',target_id:'main',background:'Synthetic task context',message:'Synthetic native task failure'}],task_actions:[]},'bound',{});
   const delivery=f.db.prepare('SELECT * FROM team_deliveries WHERE plan_id=?').get(plan)!;
   const ack=f.ingress.enqueueTeam(delivery,f.ingress.team.get(message));
-  await until(()=>f.ingress.status(ack.event_id)?.status==='delivered');
+  await until(()=>f.ingress.status(ack.event_id)?.status==='suppressed');
   assert.equal(f.ingress.status(ack.event_id)?.route,catalog);
   assert.equal(f.external.length,0);
   assert.deepEqual(JSON.parse(f.ingress.status(ack.event_id)!.payload).delivery_ids,[delivery.delivery_id]);
  }finally{await f.close();}
 });
 
-test('native requests reach catalog and only a durable owner reply from the same Webchat origin resolves them',async()=>{
+test('native requests reach catalog and main resolves them via origin-bound resolveFromMain',async()=>{
  const f=await fixture(),store=new TaskStore(join(f.root,'tasks.sqlite'),f.root,join(f.root,'branch'));
  const interactions=new NativeInteractions(store,f.root),signal=new AbortController();
  try{
@@ -127,26 +135,22 @@ test('native requests reach catalog and only a durable owner reply from the same
   const [job]=store.dispatch([{op:'start',title:'Synthetic native approval',instruction:'Synthetic',executor:'native'}]);
   store.claim(job.id,job.revision);store.setSession(job.id,'native:catalog-session');
   store.db.prepare('INSERT INTO task_origins VALUES(?,?)').run(job.id,JSON.stringify(origin));
+  await f.bindTask(job.id,job.revision);
   let notice:Frame|undefined,eventId='';
-  // Use the same trusted route normalization and authenticated-input hook as broker.
   interactions.setNotifier(value=>{notice=value;const ack=f.ingress.enqueue(value);eventId=ack.event_id;return ack;},candidate=>{
    const route=f.ingress.route(candidate.channel);
    return candidate.role==='front'&&f.ingress.accepts(candidate.project,candidate.channel)&&route&&route.channel!=='internal:main'?{...candidate,channel:route.origin}:undefined;
   });
-  f.ingress.setUserInputHandler((owner,text)=>interactions.respondFromUser(owner,text));
   let resolved=false;
   const pending=interactions.request(job,{executor:'native',sessionRef:'native:catalog-session',kind:'input',summary:'Synthetic owner question',choices:[{id:'answer',label:'Answer'}],signal:signal.signal}).then(value=>{resolved=true;return value;});
   await until(()=>!!eventId&&f.ingress.status(eventId)?.status==='delivered');
   assert.equal(notice!.session_key,catalog);assert.equal(f.external.length,0);assert.equal(resolved,false);
-  const command=notice!.message.match(/原生回复 [a-f0-9-]{36} [a-f0-9]{32} answer/)![0]+' {"answers":{"synthetic":"yes"}}';
-  const wrongId=randomUUID(),bridge=await f.peer('bridge:web:synthetic');await bridge.submit(wrongId,command);
-  await until(()=>Number(f.ingress.status(wrongId)?.approved)>0);
-  const wrong=JSON.parse(f.ingress.status(wrongId)!.payload).native_interaction_result;
-  assert.deepEqual(wrong,{handled:true,accepted:false,reason:'wrong_origin'});assert.equal(resolved,false);
-  const rightId=randomUUID(),webchat=await f.peer();await webchat.submit(rightId,command);
+  const [item]=interactions.listPending(origin);
+  assert.ok(item);
+  assert.deepEqual(interactions.resolveFromMain({...origin,channel:'bridge:web:synthetic'},{interaction_id:item.interaction_id,decision:'answer'}),{accepted:false,reason:'wrong_origin'});
+  assert.equal(resolved,false);
+  interactions.resolveFromMain(origin,{interaction_id:item.interaction_id,decision:'answer',payload:{answers:{synthetic:'yes'}}});
   assert.deepEqual(await pending,{decision:'answer',payload:{answers:{synthetic:'yes'}}});
-  await until(()=>f.ingress.status(rightId)?.status==='delivered');
-  assert.deepEqual(JSON.parse(f.ingress.status(rightId)!.payload).native_interaction_result,{handled:true,accepted:true});
   assert.equal(store.db.prepare('SELECT status FROM native_interactions').get()!.status,'responded');
   assert.equal(store.get(job.id)!.status,'running');assert.equal(f.external.length,0);
  }finally{interactions.close();await f.close();store.db.close();}
@@ -198,7 +202,8 @@ test('catalog inference failures persist one neutral reply without Connect retri
 test('catalog rejects output attachments rather than dropping them or forwarding them to Connect',async()=>{
  const f=await fixture();try{
   const filename=join(f.root,'synthetic.txt');writeFileSync(filename,'Synthetic attachment');
-  const ack=f.ingress.enqueue({notification_id:'catalog-attachment',project:'synthetic',session_key:catalog,kind:'completed',message:'Synthetic result',attachments:[{kind:'file',path:filename}]});
+  const task=randomUUID();await f.bindTask(task);
+  const ack=f.ingress.enqueue({task_id:task,task_revision:1,notification_id:'catalog-attachment',project:'synthetic',session_key:catalog,kind:'completed',message:'Synthetic result',attachments:[{kind:'file',path:filename}]});
   const attachment=JSON.parse(f.ingress.status(ack.event_id)!.payload).notice.attachments[0];
   let rejected=false;
   f.runner.onRun=()=>{assert.throws(()=>f.ingress.stageActions(f.binding,{attachment_ids:[attachment.id]}),/main_catalog_attachments_unsupported/);rejected=true;};

@@ -94,6 +94,7 @@ function zip(files){
 }
 export function artifactDownload(artifact){
  const name=`${artifact.id}-r${artifact.revision}`;
+ if(artifact.format==='unknown')return {name:name+'.bin',type:'application/octet-stream',bytes:Buffer.from(artifact.content)};
  if(artifact.format!=='html')return {name:name+'.md',type:'text/markdown; charset=utf-8',bytes:Buffer.from(artifact.content)};
  const {files}=artifact.package;
  return files.length===1?{name:name+'.html',type:'application/octet-stream',bytes:htmlBytes(files[0])}:

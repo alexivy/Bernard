@@ -1,6 +1,6 @@
-/** Load Pi's official MCP and discovery factories in CLI and A2A SDK sessions.
+/** Load Pi's official MCP and discovery factories in CLI SDK sessions.
  * CLI's replaceable builtins yield to these identical tool/command registrations.
- * No upstream Pi or pi-a2a files are modified.
+ * No upstream Pi files are modified.
  */
 import {
   createMcpExtension,

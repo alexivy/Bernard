@@ -5,6 +5,11 @@ import type {Origin} from './broker-client.ts';
 import {OriginController} from './task-origins.ts';
 import {installAdmissions,completeAdmission,validateAdmissionAction,AdmissionError,rootStartCount} from './admission-store.ts';
 import {TeamMessages,eventKey,transaction} from './team-messages.ts';
+import {sameWorkOrigin} from './work-orders.ts';
+
+export type StopOperation='pause'|'cancel';
+type StopRequest={task_id:string;expected_revision:number;operation:StopOperation};
+type StopRecord={task_id:string;expected_revision:number;operation:StopOperation;result_revision:number;state:string};
 
 type ExecutionAdmission={
  validate(actions:Action[],receipt?:string):void;
@@ -13,13 +18,89 @@ type ExecutionAdmission={
  freeze?(actions:Action[],operationIds:string[]):void;
  policy?():{default_executor:string;allowed_branch_executors:string[]};
  descriptions?():Record<string,string>;
+ specialists?():{id:string;executor_id:string;responsibility:string}[];
+ consumesLocalSlot?(executorId:string):boolean;
+ taskConsumesLocalSlot?(taskId:string):boolean;
 };
 /** Durable operations await real capacity. A completed receipt is immutable. */
 export class BranchController extends OriginController {
  private draining=false;
  private execution?:ExecutionAdmission;
  override serializeCwd=false;
- constructor(store:TaskStore,factory:WorkerFactory,max=3,execution?:ExecutionAdmission){super(store,factory,max);this.execution=execution;installAdmissions(store);}
+ constructor(store:TaskStore,factory:WorkerFactory,max=3,execution?:ExecutionAdmission){
+  super(store,factory,max);this.execution=execution;installAdmissions(store);
+  store.db.exec(`CREATE TABLE IF NOT EXISTS branch_controls(id TEXT PRIMARY KEY,task_id TEXT NOT NULL,expected_revision INTEGER NOT NULL DEFAULT 0,
+   operation TEXT NOT NULL,origin TEXT NOT NULL,turn_id TEXT NOT NULL,result_revision INTEGER NOT NULL DEFAULT 0,state TEXT NOT NULL,
+   created INTEGER NOT NULL DEFAULT 0,updated INTEGER NOT NULL DEFAULT 0);
+   CREATE INDEX IF NOT EXISTS branch_controls_revision ON branch_controls(task_id,result_revision);`);
+  transaction(store.db,()=>{
+   store.db.prepare("UPDATE branch_controls SET state='unverified',updated=? WHERE state='stopping'").run(Date.now());
+  });
+ }
+ override taskConsumesLocalSlot(taskId:string):boolean{
+  return this.execution?.taskConsumesLocalSlot?this.execution.taskConsumesLocalSlot(taskId):true;
+ }
+ override actionConsumesLocalSlot(action:Action):boolean{
+  if(action.op==='start'){
+   const executor=action.executor||this.execution?.policy?.().default_executor;
+   return executor&&this.execution?.consumesLocalSlot?this.execution.consumesLocalSlot(executor):true;
+  }
+  return action.task_id?this.taskConsumesLocalSlot(action.task_id):true;
+ }
+ override specialists(){return this.execution?.specialists?.()??[];}
+ control(input:StopRequest,origin:Origin,turnId:string,statusOnly=false,guard:()=>void=()=>{}):StopRecord&{receipt:string;duplicate:boolean;accepted:boolean;current_revision:number;current_status:string}{
+  const {task_id,expected_revision,operation}=input,db=this.store.db;
+  if(this.stopping)throw Error('branch_control_unavailable');
+  if(!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(task_id)||
+     !Number.isSafeInteger(expected_revision)||expected_revision<1||!['pause','cancel'].includes(operation))throw Error('branch_control_invalid_target');
+  const receipt=eventKey('branch-control',origin.role,origin.project,origin.channel,task_id,expected_revision,operation);
+  const read=()=>db.prepare('SELECT task_id,expected_revision,operation,result_revision,state FROM branch_controls WHERE id=?').get(receipt) as StopRecord|undefined;
+  const result:{record:StopRecord;duplicate:boolean;active?:number}=transaction(db,()=>{
+   const job=this.store.get(task_id),binding=db.prepare('SELECT origin FROM task_origins WHERE task_id=?').get(task_id);
+   if(!job||!binding||origin.role!=='front'||!origin.project||!origin.channel||!sameWorkOrigin(origin,JSON.parse(String(binding.origin))))throw Error('branch_control_target_not_managed');
+   const old=read();if(old)return {record:old,duplicate:true};
+   if(statusOnly)throw Error('branch_control_receipt_not_found');
+   if(job.revision!==expected_revision)throw Error('branch_control_stale_revision');
+   guard();
+   const terminal=['completed','failed','cancelled'].includes(job.status),active=this.activeRevision(task_id);
+   const alreadyManual=operation==='pause'&&job.status==='paused'&&job.pause_reason==='manual';
+   const neverStarted=job.status==='queued'&&job.revision===1&&job.applied_revision===0&&!job.session_file;
+   const state=active!==undefined?'stopping':terminal?'already_terminal':neverStarted?'stopped':'unverified';
+   const change=!terminal&&!alreadyManual;
+   const revision=change?this.store.dispatch([{op:operation,task_id}],receipt)[0].revision:job.revision;
+   const now=Date.now();
+   db.prepare('INSERT INTO branch_controls VALUES(?,?,?,?,?,?,?,?,?,?)').run(receipt,task_id,expected_revision,operation,JSON.stringify({role:origin.role,project:origin.project,channel:origin.channel}),turnId,revision,state,now,now);
+   if(!terminal){
+    const unapplied="task_id=? AND status='pending' AND NOT EXISTS(SELECT 1 FROM receipts r WHERE r.id=branch_admission_ops.id)";
+    const pending=db.prepare(`SELECT DISTINCT batch_receipt FROM branch_admission_ops WHERE ${unapplied}`).all(task_id);
+    db.prepare(`UPDATE branch_admission_ops SET status='failed',error='branch_control_superseded' WHERE ${unapplied}`).run(task_id);
+    for(const row of pending)completeAdmission(this.store,String(row.batch_receipt));
+   }
+   return {record:read()!,duplicate:false,active};
+  });
+  if(!result.duplicate&&operation==='cancel'&&db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_collaborations'").get()){
+   // Cascade cancellation to active peer collaboration tasks spawned by this task.
+   for(const child of db.prepare('SELECT task_id FROM task_collaborations WHERE requester_task_id=?').all(task_id)){
+    const cjob=this.store.get(String(child.task_id));
+    if(cjob&&['queued','running','paused'].includes(cjob.status)){
+     try{this.control({task_id:cjob.id,expected_revision:cjob.revision,operation:'cancel'},origin,turnId+':cascade');}catch{}
+    }
+   }
+  }
+  if(!result.duplicate&&result.record.state==='stopping'){
+   const stop=this.stopRun(task_id,result.active!);
+   const settle=(state:'stopped'|'unverified')=>{
+    if(this.stopping)return;
+    transaction(db,()=>{
+     db.prepare("UPDATE branch_controls SET state=?,updated=? WHERE id=? AND state='stopping'").run(state,Date.now(),receipt);
+    });
+   };
+   if(stop)void stop.then(verified=>settle(verified?'stopped':'unverified'),()=>settle('unverified')).catch(()=>{});
+   else settle('unverified');
+  }
+  const {record,duplicate}=result,current=this.store.get(task_id)!;
+  return {...record,receipt,duplicate,accepted:record.state!=='already_terminal',current_revision:current.revision,current_status:current.status};
+ }
  override executionPolicy(){return this.execution?.policy?.();}
  override nativeOptionDescriptions(){return this.execution?.descriptions?.()??{};}
  override selectActions(actions:Action[],receipt?:string,preferred?:string){return this.execution?.select?.(actions,receipt,preferred)||super.selectActions(actions,receipt,preferred);}
@@ -30,7 +111,7 @@ export class BranchController extends OriginController {
   this.enqueue(actions,receipt);
   this.kick();return this.admissionStatus(receipt!).tasks;
  }
- enqueue(actions:Action[],receipt?:string){
+ enqueue(actions:Action[],receipt?:string,basedOn:Record<string,number>={}){
   if(this.stopping)throw Error('TADA正在关闭。');
   if(!receipt)throw Error('分支准入需要持久回执');
   if(!Array.isArray(actions)||actions.length>50)throw Error('每批最多50个操作');
@@ -49,8 +130,8 @@ export class BranchController extends OriginController {
    const ordered=[...selected.filter(a=>a.op!=='start'),...selected.filter(a=>a.op==='start')],now=Date.now(),db=this.store.db;
    transaction(db,()=>{
     db.prepare('INSERT INTO branch_admission_batches(receipt,created) VALUES(?,?)').run(receipt,now);
-    for(const [seq,action] of ordered.entries())db.prepare('INSERT INTO branch_admission_ops(id,batch_receipt,seq,action,task_id,created) VALUES(?,?,?,?,?,?)')
-     .run(`${receipt}:admit:${seq}`,receipt,seq,JSON.stringify(action),action.task_id||'',now);
+    for(const [seq,action] of ordered.entries())db.prepare('INSERT INTO branch_admission_ops(id,batch_receipt,seq,action,task_id,created,expected_revision) VALUES(?,?,?,?,?,?,?)')
+     .run(`${receipt}:admit:${seq}`,receipt,seq,JSON.stringify(action),action.task_id||'',now,action.task_id?basedOn[action.task_id]??0:0);
     this.freezeActions(ordered,ordered.map((_,seq)=>`${receipt}:admit:${seq}`));
     if(!ordered.length)completeAdmission(this.store,receipt);
    });
@@ -82,9 +163,11 @@ export class BranchController extends OriginController {
      if(!replay&&action.op!=='start'){
       existing=this.store.get(action.task_id!);
       if(!existing)throw new AdmissionError('任务ID不存在，请从任务列表选择。');
+      if(Number(row.expected_revision)>0&&existing.revision!==row.expected_revision)throw new AdmissionError('任务版本在等待准入期间已变化。');
      }
      if(!replay)this.validateActions([action],key);
-     const needsSlot=action.op==='start'||(['update','resume'].includes(action.op)&&existing&&!['queued','running'].includes(existing.status)&&!this.active.has(existing.id));
+     const consumesSlot=this.actionConsumesLocalSlot(action);
+     const needsSlot=consumesSlot&&(action.op==='start'||(['update','resume'].includes(action.op)&&existing&&!['queued','running'].includes(existing.status)&&!this.active.has(existing.id)));
      if(!replay&&needsSlot&&this.occupiedSlots>=this.maxConcurrent){if(target)blocked.add(target);continue;}
      const source=this.store.db.prepare('SELECT origin FROM route_origins WHERE route_id=?').get(String(row.batch_receipt).replace(/^route:/,''));
      if(!source)throw new AdmissionError('派单来源不存在');
@@ -100,8 +183,6 @@ export class BranchController extends OriginController {
      }catch(error){this.store.db.exec('ROLLBACK');throw error;}
     }catch(error){
      const message=String((error as Error).message).slice(0,500);
-     // A committed operation may only be recovered by its stable receipt.
-     // Unknown/storage errors remain retryable; malformed operations terminate.
      const committed=this.store.db.prepare('SELECT 1 FROM receipts WHERE id=?').get(key);
      const failed=!committed&&(error instanceof AdmissionError||error instanceof SyntaxError);
      if(target)blocked.add(target);
@@ -112,10 +193,11 @@ export class BranchController extends OriginController {
       completeAdmission(this.store,String(row.batch_receipt));
       const source=this.store.db.prepare('SELECT origin FROM route_origins WHERE route_id=?').get(String(row.batch_receipt).replace(/^route:/,''));
       let origin;try{origin=source&&JSON.parse(String(source.origin));}catch{}
+      const batch=String(row.batch_receipt),detail=`操作 ${key} ${failed?'已失败':'等待恢复'}：${message}。其他独立操作可继续；请核对该操作，勿重发整个批次。`;
       if(origin?.role==='front'&&origin.project&&origin.channel){
        const messages=new TeamMessages(this.store.db),producer_key=eventKey('admission-fault',key);
        if(!this.store.db.prepare('SELECT 1 FROM team_messages WHERE producer_key=?').get(producer_key))messages.accept({producer_key,sender_kind:'broker',origin,kind:'control_fault',
-        background:'任务准入故障；批次 '+row.batch_receipt,message:`操作 ${key} ${failed?'已失败':'等待恢复'}：${message}。其他独立操作可继续；请核对该操作，勿重发整个批次。`,dispatch_class:'internal_bound',trusted_target:{target_kind:'main',target_id:'main'}});
+        background:'任务准入故障；批次 '+batch,message:detail,dispatch_class:'internal_bound',trusted_target:{target_kind:'main',target_id:'main'}});
       }
      });
     }
@@ -144,12 +226,12 @@ export async function admitActions(controller:Controller,receipt:string,origin:O
    const job=controller.store.get(action.task_id!);
    if(!job||basedOn[job.id]!==job.revision)throw new AdmissionError('事项已变化，请读取当前版本。');
    const source=db.prepare('SELECT origin FROM task_origins WHERE task_id=?').get(job.id);
-   if(source){const old=JSON.parse(String(source.origin));if(old.project!==origin.project||old.channel!==origin.channel)throw new AdmissionError('任务来源不在本次交办范围。');}
+   if(source){const old=JSON.parse(String(source.origin));if(!sameWorkOrigin(old,origin))throw new AdmissionError('任务来源不在本次交办范围。');}
   }
   controller.validateActions(selected,receipt);
  };
  check();
- if(controller instanceof BranchController){transaction(db,()=>{check();controller.enqueue(selected,receipt);queued?.();});controller.kick();}
+ if(controller instanceof BranchController){transaction(db,()=>{check();controller.enqueue(selected,receipt,basedOn);queued?.();});controller.kick();}
  else{controller.dispatch(selected,receipt);queued?.();}
  return controller.admissionStatus(receipt);
 }

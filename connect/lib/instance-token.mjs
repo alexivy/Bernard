@@ -3,7 +3,7 @@ import {join, resolve} from 'node:path';
 import {parseEnv} from 'node:util';
 
 const LIMIT = 1024 * 1024;
-const SERVICES = {observer: {token: 'BERNARD_OBSERVER_TOKEN', port: 'BERNARD_OBSERVER_PORT', fallback: 9830},
+const SERVICES = {observer: {token: 'BERNARD_OBSERVER_TOKEN', port: 'BERNARD_OBSERVER_PORT', origin: 'BERNARD_OBSERVER_ORIGIN', fallback: 9830},
   webchat: {token: 'BERNARD_WEBCHAT_TOKEN', port: 'BERNARD_WEBCHAT_PORT', fallback: 9840}};
 const invalid = service => Object.assign(new Error(
   `访问配置不可用；请在实例 config/.env 中配置 ${SERVICES[service]?.token || 'BERNARD_<服务>_TOKEN'}（start.sh --init 新建时自动生成），并确认 config/.env 是 0600 普通文件。`,
@@ -32,7 +32,7 @@ function readPrivateFile(filename) {
   }
 }
 
-/** Reads only this service's token and port from the instance config/.env.
+/** Reads only this service's browser access settings from the instance config/.env.
  * Other keys in the file (model credentials) are parsed but not returned. */
 export function loadInstanceAccess(instanceRoot, service) {
   try {
@@ -45,7 +45,9 @@ export function loadInstanceAccess(instanceRoot, service) {
     if (rawPort && !/^\d{1,5}$/.test(rawPort)) throw Error('bad port');
     const port = rawPort ? Number(rawPort) : keys.fallback;
     if (port < 1 || port > 65535) throw Error('bad port');
-    return {token, port};
+    const result={token,port};
+    if(keys.origin&&(values[keys.origin]||'').trim())result.advertisedOrigin=values[keys.origin].trim();
+    return result;
   } catch { throw invalid(service); }
 }
 

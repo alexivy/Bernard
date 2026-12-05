@@ -8,13 +8,14 @@
   <script src="/theme.js"></script>
   <link rel="stylesheet" href="/style.css">
   <link rel="stylesheet" href="/theme.css">
+  <script src="/bootstrap.js"></script>
   <script type="module" src="/app.js"></script>
 </head>
 <body>
   <header class="topbar">
     <a class="brand" href="/" aria-label="Bernard Observer 首页">
       <span class="brand-mark" aria-hidden="true"><span></span><span></span><span></span></span>
-      <span>Bernard <strong>Observer</strong></span>
+      <span class="brand-copy"><span class="brand-product"><strong id="brand-name">Bernard</strong><small>Observer</small></span><span id="instance-name" class="instance-name" dir="auto">Hybrid Super Agent</span></span>
     </a>
     <div class="topbar-meta">
       <button id="theme-toggle" class="secondary-button theme-toggle" type="button" aria-pressed="false">深色模式</button>
@@ -232,7 +233,7 @@
         <p id="router-topology-notice" class="inline-notice" hidden></p>
         <div id="router-topology-tree" class="topology-tree" hidden>
           <h3>sRouter</h3>
-          <ul id="router-topology-roots" class="topology-level" aria-label="iHub 根节点"></ul>
+          <ul id="router-topology-roots" class="topology-level" aria-label="领域 Bernard 分支实例"></ul>
         </div>
       </article>
       <div id="branch-inspector-host" hidden></div>

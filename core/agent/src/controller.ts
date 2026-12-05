@@ -2,6 +2,7 @@ import { mkdirSync, writeFileSync, renameSync, openSync, closeSync, readFileSync
 import { join } from "node:path";
 import { TaskStore, type Action, type Job, type Requirement } from "./store.ts";
 import {randomUUID} from 'node:crypto';
+import {recordBranchActivity,type BranchActivityAction} from '../runtime/display-events.ts';
 
 export interface Worker {
   /** Opaque persisted native locator; only the executor may interpret it as a path or URI. */
@@ -10,10 +11,12 @@ export interface Worker {
   run(events: Requirement[], revision: number): Promise<string>;
   review?(signal:AbortSignal):Promise<void>;
   abort(): Promise<void>;
+  /** Positive, revision-bound evidence that the native worker did not start or has exited. */
+  verifyStopped?(): Promise<boolean>;
   dispose(): void | Promise<void>;
 }
 export type WorkerFactory = (job: Job) => Promise<Worker>;
-type Running = { revision: number; cwd: string; runId:string; abort:AbortController; promise?: Promise<void>; worker?: Worker; abortRequested: boolean; executing?: boolean };
+type Running = { revision: number; cwd: string; runId:string; abort:AbortController; promise?: Promise<void>; worker?: Worker; abortRequested: boolean; executing?: boolean; stopping?:Promise<boolean> };
 
 export class Controller {
   protected active = new Map<string, Running>();
@@ -21,9 +24,20 @@ export class Controller {
   private resultHandoff?:(job:Job,runId:string,signal:AbortSignal)=>Promise<boolean>;
   setResultHandoff(handoff:(job:Job,runId:string,signal:AbortSignal)=>Promise<boolean>){this.resultHandoff=handoff;}
   serializeCwd = true;
+  protected taskConsumesLocalSlot(_taskId: string): boolean { return true; }
+  protected actionConsumesLocalSlot(_action: Action): boolean { return true; }
   get occupiedSlots():number {
-    return new Set([...this.active.keys(),...this.store.occupiedIds()]).size;
+    const ids = new Set([...this.active.keys(),...this.store.occupiedIds()]);
+    let count = 0;
+    for (const id of ids) if (this.taskConsumesLocalSlot(id)) count++;
+    return count;
   }
+  protected activeLocalSlots(): number {
+    let count = 0;
+    for (const id of this.active.keys()) if (this.taskConsumesLocalSlot(id)) count++;
+    return count;
+  }
+  specialists(): { id: string; executor_id: string; responsibility: string }[] { return []; }
   /** Business runs only: claimed slots, result handoff and worker disposal are not execution. */
   *executingTasks(): IterableIterator<{id:string;revision:number}> {
     if (this.stopping) return;
@@ -40,6 +54,7 @@ export class Controller {
   nativeOptionDescriptions():Record<string,string>{return {};}
   selectActions(actions:Action[],_receipt?:string,_preferred?:string):Action[]{
     if(actions.some(action=>action.executor!==undefined))throw new Error('当前控制器不支持选择执行器。');
+    if(actions.some(action=>action.runtime!==undefined))throw new Error('当前控制器不支持选择运行时。');
     if(actions.some(action=>action.native_options!==undefined&&Object.keys(action.native_options).length))throw new Error('当前控制器不支持原生工作模式。');
     return actions;
   }
@@ -58,6 +73,9 @@ export class Controller {
     this.lockPath = store.filename + ".lock";
     this.acquireLock();
     store.recover();
+  }
+  private displayActivity(job:Pick<Job,'id'|'revision'>,runId:string,action:BranchActivityAction,text:string){
+    try{recordBranchActivity(this.store.db,{eventId:`branch:lifecycle:${job.id}:${job.revision}:${runId}:${action}`,taskId:job.id,revision:job.revision,displayText:text,action});}catch{}
   }
   private acquireLock(): void {
     try {
@@ -78,18 +96,31 @@ export class Controller {
     const changed = this.store.dispatch(replay?actions:this.selectActions(actions,receipt), receipt);
     for (const job of changed) {
       const running = this.active.get(job.id);
-      if (running && running.revision !== job.revision) {
-        running.abortRequested = true;running.abort.abort();
-        void running.worker?.abort().catch(() => {});
+      if (running && running.revision !== (replay?this.store.get(job.id)?.revision:job.revision)) {
+        void this.stopRun(job.id,running.revision)?.catch(()=>{});
       }
     }
     this.kick(); this.onChange();
     return changed;
   }
+  protected activeRevision(id:string):number|undefined { return this.active.get(id)?.revision; }
+  protected stopRun(id:string,revision:number):Promise<boolean>|undefined {
+    const entry=this.active.get(id);
+    if(!entry||entry.revision!==revision)return;
+    if(!entry.stopping){
+      entry.abortRequested=true;
+      entry.abort.abort();
+      // Neither a queued stop signal nor the wrapper's completion proves native exit.
+      entry.stopping=Promise.all([Promise.resolve().then(()=>entry.worker?.abort()),entry.promise])
+        .then(async()=>await entry.worker?.verifyStopped?.()===true);
+    }
+    return entry.stopping;
+  }
   kick(): void {
     if (this.stopping) return;
     for (const job of this.store.queued()) {
-      if (this.active.size >= this.maxConcurrent) break;
+      const needsSlot = this.taskConsumesLocalSlot(job.id);
+      if (needsSlot && this.activeLocalSlots() >= this.maxConcurrent) continue;
       if (this.serializeCwd && [...this.active.values()].some(entry => entry.cwd === job.cwd)) continue;
       if (job.status !== "queued" || this.active.has(job.id) || !this.store.claim(job.id, job.revision)) continue;
       const entry: Running = { revision: job.revision, cwd: job.cwd, runId:randomUUID(),abort:new AbortController(),abortRequested: false };
@@ -105,7 +136,7 @@ export class Controller {
       if (entry.abortRequested || this.stopping || this.store.get(job.id)?.revision !== job.revision) return;
       const events = this.store.requirements(job.id, worker.appliedRevision);
       const pending = worker.run(events, job.revision);
-      entry.executing = true;
+      entry.executing = true;this.displayActivity(job,entry.runId,'running','Branch 正在执行任务');
       this.store.applied(job.id, job.revision);
       const result = await pending;
       entry.executing = false;
@@ -116,7 +147,7 @@ export class Controller {
       const filename = join(directory, `${job.id}-v${job.revision}.md`);
       writeFileSync(filename + ".tmp", result, { mode: 0o600 }); renameSync(filename + ".tmp", filename);
       if(!this.store.finish(job.id, job.revision, result, filename))return;
-      businessCompleted=true;
+      businessCompleted=true;this.displayActivity(job,entry.runId,'completed','Branch 已完成执行，等待 main 审阅');
       if(worker.review)await this.reviewCompleted(this.store.get(job.id)!,entry);
       else this.onChange();
     } catch (error) {
@@ -124,7 +155,8 @@ export class Controller {
         if ((error as {code?:string})?.code === 'WAITING_FOR_USER') {
           this.store.db.prepare("UPDATE tasks SET status='paused',pause_reason='waiting_reply',error=?,updated=? WHERE id=? AND revision=? AND status='running'")
             .run(error instanceof Error ? error.message : String(error),Date.now(),job.id,job.revision);
-        } else this.store.finish(job.id, job.revision, null, null, error instanceof Error ? error.message : String(error));
+          this.displayActivity(job,entry.runId,'waiting_input','Branch 正在等待输入');
+        } else if(this.store.finish(job.id, job.revision, null, null, error instanceof Error ? error.message : String(error)))this.displayActivity(job,entry.runId,'failed','Branch 执行未完成');
       }
     } finally {
       entry.executing = false;

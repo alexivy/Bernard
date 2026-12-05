@@ -2,10 +2,12 @@ import type {ExtensionAPI} from '@earendil-works/pi-coding-agent';
 import type {ExecutionBinding} from './execution-context.ts';
 import {STEER_TYPE,fingerprint} from './main-steer.ts';
 
+const HOOK_DEADLINE_MS=10000;
+type HookControl={deadlineAt:number};
 /** Only public Pi boundaries. No abort/replay and no direct delivery/dispatch. */
 export function installMainSteer(pi:ExtensionAPI,options:{
  binding:()=>ExecutionBinding|undefined;
- request:(data:unknown)=>Promise<any>;
+ request:(data:unknown,control:HookControl)=>Promise<any>;
  refresh:(snapshot:any)=>void;
  invalid:()=>void;
  continuing?:()=>void;
@@ -27,7 +29,7 @@ export function installMainSteer(pi:ExtensionAPI,options:{
     }
     proofs.push({id:details.batch_id,entry:entry.id,digest:details.digest});
    }
-   const snapshot=await options.request({op:'main_steer_context',execution,leaf:ctx.sessionManager.getLeafId(),batches:proofs});
+   const snapshot=await options.request({op:'main_steer_context',execution,leaf:ctx.sessionManager.getLeafId(),batches:proofs},{deadlineAt:Date.now()+HOOK_DEADLINE_MS});
    options.refresh(snapshot);contextVersion=snapshot.authority_version;contextId=snapshot.context_id;contextual=proofs.map(p=>p.id);
    // Only newly appended images need extraction; root images were handled by
    // before_agent_start. The broker snapshot itself never repeats base64 data.
@@ -43,7 +45,7 @@ export function installMainSteer(pi:ExtensionAPI,options:{
   try{
    if(!settle&&event.outcome!=='completed')return;
    const result=await options.request({op:'main_steer_checkpoint',execution,settle:settle&&!event.continue,context_version:contextVersion,context_id:contextId,
-    ...(!settle?{outcome:event.outcome,answer:event.messageEntryId}:{})});
+    ...(!settle?{outcome:event.outcome,answer:event.messageEntryId}:{})},{deadlineAt:Date.now()+HOOK_DEADLINE_MS});
    if(!settle){for(const id of contextual)consumed.add(id);unresolved=false;}
    if(result.batch){
     options.continuing?.();

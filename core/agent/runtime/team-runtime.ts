@@ -2,25 +2,25 @@ import type {TaskStore,Action} from '../src/store.ts';
 import type {HostActivity} from './host-activity.ts';
 import type {BranchController} from './admission.ts';
 import {admitActions} from './admission.ts';
-import type {Router} from '../src/router.ts';
+import {validateAdmissionAction} from './admission-store.ts';
 import type {MainIngress} from './main-ingress.ts';
-import {TeamMessages,eventKey,digest,transaction,type TeamDelivery} from './team-messages.ts';
+import type {MainTeamMessage} from './main-decision.ts';
+import {TeamMessages,eventKey,transaction,type TeamDelivery} from './team-messages.ts';
 import {ExecutionContexts} from './execution-context.ts';
 import type {DeliveryEvidence} from './executors.ts';
-import {ToolFailure,safeErrorText} from '../src/tool-errors.ts';
+import {safeErrorText} from '../src/tool-errors.ts';
 import {MainDelegations,type MainDelegation} from './main-delegation.ts';
-import type {IHubTopology} from './ihub-topology.ts';
-import type {IHubRuntime} from './ihub-runtime.ts';
-import {getWorkOrder,workAction,resolveRouteTargets,type WorkEnvelope,type RouteTarget} from './work-orders.ts';
+import {getWorkOrder,sameWorkOrigin,type WorkEnvelope} from './work-orders.ts';
+import {resolveWorkAction} from './work-dispatch.ts';
 
 type DeliveryBatch={branch?:any;main?:any};
 export interface DeliveryReceiver{
  selectExecutor?(task:string):string;resolveExecutor?(task:string):string;beginBatch?(deliveries:readonly any[]):unknown;
- inspectDelivery?(delivery:any,batch?:any):unknown|Promise<unknown>;deliveryState?(delivery:any):unknown;sessionRef?(job:any):string|undefined;
- acceptDelivery(delivery:any,kick:()=>void,canResume:()=>boolean,evidence?:DeliveryEvidence):Promise<string>;ackDelivery?(delivery:any,receipt:any):void;
+ inspectDelivery?(delivery:any,batch?:any):unknown|Promise<unknown>;deliveryState?(delivery:any):unknown;sessionRef?(job:any):string|undefined;messageContext?(job:any):{origin?:any;related?:string[]}|undefined;
+ acceptDelivery(delivery:any,kick:()=>void,canResume:()=>boolean,evidence?:DeliveryEvidence):Promise<string>;ackDelivery?(delivery:any,receipt:any):void;prepareMessageContexts?(jobs:readonly any[]):Promise<any[]>;
 }
 const parse=(value:any)=>JSON.parse(String(value));
-const quietBlocks=new Set(['legacy_receipt_review_required','session_evidence_unavailable','main_execution_interrupted','interrupted','requires_task_action','manual_pause','waiting_reply_relation','admission_failed','main_unavailable','waiting_final_result','executor_disabled']);
+const quietBlocks=new Set(['legacy_receipt_review_required','session_evidence_unavailable','main_receipt_conflict','main_execution_interrupted','interrupted','requires_task_action','manual_pause','waiting_reply_relation','admission_failed','main_unavailable','waiting_final_result','executor_disabled']);
 const blockedFallbackMs=30000;
 export class TeamRuntime{
  readonly messages:TeamMessages;
@@ -29,18 +29,42 @@ export class TeamRuntime{
  private routeWork?:Promise<void>;
  private sends=new Map<string,Promise<void>>();
  private stopped=false;
- private ihub?:IHubRuntime;
  private blockedWatches=new Map<number,{state:string;checked:boolean}>();
+ private recoveryCursor?:{created:number;message_id:string};
  private readonly activity?:HostActivity;
- readonly store:TaskStore;readonly router:Router;readonly controller:BranchController;readonly executor:DeliveryReceiver;readonly main?:MainIngress;
- constructor(store:TaskStore,router:Router,controller:BranchController,executor:DeliveryReceiver,main?:MainIngress,_topology?:IHubTopology,activity?:HostActivity){
-  this.activity=activity;
-  this.store=store;this.router=router;this.controller=controller;this.executor=executor;this.main=main;
+ private readonly webHandoffs?:import('./webchat-handoff.ts').WebchatHandoffs;
+ readonly store:TaskStore;readonly controller:BranchController;readonly executor:DeliveryReceiver;readonly main?:MainIngress;
+ constructor(store:TaskStore,controller:BranchController,executor:DeliveryReceiver,main?:MainIngress,activity?:HostActivity,webHandoffs?:import('./webchat-handoff.ts').WebchatHandoffs){
+  this.activity=activity;this.webHandoffs=webHandoffs;
+  this.store=store;this.controller=controller;this.executor=executor;this.main=main;
   this.messages=new TeamMessages(store.db);this.delegations=new MainDelegations(store.db);
+  store.db.exec(`CREATE INDEX IF NOT EXISTS team_message_origin_recovery ON team_messages(route_status,error,sender_kind,kind,created,message_id);
+   CREATE TABLE IF NOT EXISTS task_collaborations(
+    task_id TEXT PRIMARY KEY,
+    requester_task_id TEXT NOT NULL,
+    requester_revision INTEGER NOT NULL,
+    requester_message_id TEXT NOT NULL,
+    requester_domain TEXT,
+    path_refs TEXT NOT NULL DEFAULT '[]',
+    delegation_chain TEXT NOT NULL DEFAULT '[]',
+    created INTEGER NOT NULL
+   );
+   CREATE TABLE IF NOT EXISTS team_message_context(
+    message_id TEXT PRIMARY KEY,
+    path_refs TEXT NOT NULL DEFAULT '[]',
+    delegation_chain TEXT NOT NULL DEFAULT '[]',
+    created INTEGER NOT NULL
+   );`);
   store.db.prepare("UPDATE team_messages SET route_status='pending_route' WHERE route_status='routing'").run();
  }
- setIHub(runtime:IHubRuntime){this.ihub=runtime;}
- kick(){if(this.stopped)return;if(!this.routing)this.routeWork=this.routePending().catch(()=>{});this.deliverPending();this.ihub?.kick();}
+ kick(){if(this.stopped)return;if(!this.routing)this.routeWork=this.routePending().catch(()=>{});this.deliverPending();}
+ private admittedOrigin(job:any){
+  const rows=this.store.db.prepare("SELECT s.origin,r.response FROM task_sources AS s JOIN receipts AS r ON r.id='route:'||s.route_id WHERE s.task_id=?").all(job.id);
+  const origins=rows.filter(row=>{try{return parse(row.response).some((item:any)=>item.id===job.id&&item.revision===job.revision);}catch{return false;}}).map(row=>parse(row.origin));
+  if(origins.length&&origins.every(origin=>sameWorkOrigin(origin,origins[0])))return origins[0];
+  if(job.revision===1){const source=this.store.db.prepare('SELECT origin FROM task_origins WHERE task_id=?').get(job.id);if(source)return parse(source.origin);}
+ }
+ private reportOrigin(job:any){const context=this.executor.messageContext?.(job);return context?.origin?.channel?context.origin:this.admittedOrigin(job);}
  private sourceTask(msg:any){
   if(msg.sender_kind==='branch'&&msg.source_task_id)return {id:String(msg.source_task_id),revision:Number(msg.source_revision)};
   if(msg.sender_kind!=='main')return;
@@ -52,20 +76,172 @@ export class TeamRuntime{
  }
  private envelope(msg:any,delegation?:MainDelegation):WorkEnvelope{
   const work=getWorkOrder(this.store.db,'message:'+msg.message_id),source=this.sourceTask(msg),origin=parse(msg.origin);
-  return {id:'message:'+msg.message_id,kind:work?'work':msg.kind==='question'?'question':'report',work,origin,background:msg.background,message:msg.message,attachments:parse(msg.attachments),
-   parent:msg.sender_kind==='branch'&&msg.kind==='question'&&source?{kind:'task',task_id:source.id,revision:source.revision,message_id:String(msg.message_id)}:{kind:'main'},
+  const kind=work?'work':msg.kind==='question'?'question':msg.kind==='peer_request'?'peer_request':'report';
+  return {id:'message:'+msg.message_id,kind,work,origin,background:msg.background,message:msg.message,attachments:parse(msg.attachments),
+   parent:msg.sender_kind==='branch'&&(msg.kind==='question'||msg.kind==='peer_request')&&source?{kind:'task',task_id:source.id,revision:source.revision,message_id:String(msg.message_id)}:{kind:'main'},
    authority:{message_id:delegation?String(msg.message_id):undefined,request:delegation?JSON.stringify(delegation.roots):'',allow_dispatch:!!work&&!!delegation,root_ids:delegation?.roots.map(root=>root.turn_id)},
    source_task_id:source?.id,source_revision:source?.revision,source_message_id:String(msg.message_id),related_message_ids:parse(msg.related_message_ids)};
  }
- private targets(msg:any,envelope:WorkEnvelope){
-  const targets=this.router.targets(envelope.origin,{allowStart:!!envelope.work&&envelope.authority.allow_dispatch,allowIHub:!!this.ihub}).filter(target=>target.kind!=='manager'&&
-   !(msg.sender_kind==='branch'&&(target.task_id===envelope.source_task_id||target.reply_to_message_id)));
-  if(envelope.source_task_id&&this.ihub){
-   const owner=this.ihub.store.parentForTask(envelope.source_task_id,envelope.source_revision),session=owner&&this.ihub.store.session(owner.session_id);
-   const old=this.router.ihubForTask(envelope.source_task_id),node=session?.node||old?.node||old?.root;
-   if(node&&!targets.some(target=>target.id==='ihub:'+node.id))targets.push({id:'ihub:'+node.id,kind:'ihub',node_id:node.id,description:node.responsibility});
+ private taskExecutor(taskId?:string):string|undefined{
+  if(!taskId)return;
+  const row=this.store.db.prepare('SELECT executor FROM task_executors WHERE task_id=?').get(taskId);
+  return row?String(row.executor):undefined;
+ }
+ private privateTask(id:string){return !!this.webHandoffs?.hasTask(id);}
+ /** Synchronously validate main_actions.team_messages before staging them on the turn. */
+ validateMainTeamMessages(origin:WorkEnvelope['origin'],messages:readonly MainTeamMessage[]){
+  for(const item of messages){
+   if(item.work){
+    const {action}=resolveWorkAction(this.controller,item.work,origin,{
+     allowExisting:!item.web_handoff,
+     allowSpecialists:true,
+     checkOrigin:true,
+     privateTask:id=>this.privateTask(id),
+    });
+    validateAdmissionAction(action);
+    const selected=this.controller.selectActions([action]);
+    this.controller.validateActions(selected);
+    continue;
+   }
+   if(item.reply_to_message_id){
+    const question=this.messages.get(item.reply_to_message_id);
+    if(!question||question.sender_kind!=='branch'||question.kind!=='question'||!question.source_task_id)throw Error('team_reply_not_current');
+    const questionOrigin=parse(question.origin);
+    if(!origin.project||!origin.channel||!sameWorkOrigin(questionOrigin,origin))throw Error('team_reply_origin_denied');
+    const job=this.store.get(String(question.source_task_id));
+    if(!job||job.revision!==Number(question.source_revision)||job.pause_reason!=='waiting_reply'||job.waiting_message_id!==question.message_id||!['running','paused'].includes(job.status))throw Error('team_reply_not_current');
+    if(item.target_task_id&&this.store.resolveId(item.target_task_id)!==job.id)throw Error('team_reply_target_mismatch');
+    continue;
+   }
+   if(item.target_task_id){
+    const taskId=this.store.resolveId(item.target_task_id),job=this.store.get(taskId);
+    if(!job)throw Error('任务ID不存在，请从任务列表选择。');
+    if(this.privateTask(job.id))throw Error('任务不在通用交办可管理范围。');
+    const source=this.store.db.prepare('SELECT origin FROM task_origins WHERE task_id=?').get(job.id);
+    if(!source||!sameWorkOrigin(parse(source.origin),origin))throw Error('team_delivery_origin_denied');
+    if(job.status==='cancelled')throw Error('team_target_cancelled');
+    if(['completed','failed'].includes(job.status))throw Error('team_target_requires_action');
+    if(job.status==='paused')throw Error('暂停任务不能通过普通消息自动恢复；请使用 work(operation="resume") 或 reply_to_message_id。');
+    continue;
+   }
+   throw Error('team_target_required');
   }
-  return targets;
+ }
+ /** Deterministic branch routing: verify origin/revision, handle collaborations & peer_request, send ordinary reports straight to main. */
+ private async routeBranch(msg:any){
+  const envelope=this.envelope(msg),id=envelope.source_task_id,job=id&&this.store.get(id);
+  if(!job||job.revision!==envelope.source_revision)throw Error('team_branch_stale_source');
+  const source=job&&this.reportOrigin(job);
+  if(!source||!sameWorkOrigin(source,envelope.origin))throw Error('team_branch_origin_denied');
+  const hasCollab=!!this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_collaborations'").get();
+  if(hasCollab&&msg.kind!=='peer_request'&&['completed','failed','question','progress','notice'].includes(String(msg.kind))){
+   const collab=this.store.db.prepare('SELECT * FROM task_collaborations WHERE task_id=?').get(job.id);
+   if(collab){
+    const requester=this.store.get(String(collab.requester_task_id));
+    if(requester&&['queued','running','paused'].includes(requester.status)){
+     if(msg.kind==='completed'&&this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='bernard_branch_runs'").get()){
+      const runRow=this.store.db.prepare('SELECT completed_path_refs FROM bernard_branch_runs WHERE task_id=? AND revision=?').get(job.id,job.revision);
+      if(runRow?.completed_path_refs&&this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='team_message_context'").get()){
+       this.store.db.prepare('INSERT OR REPLACE INTO team_message_context(message_id,path_refs,delegation_chain,created) VALUES(?,?,?,?)')
+        .run(String(msg.message_id),String(runRow.completed_path_refs),'[]',Date.now());
+      }
+     }
+     this.acceptDelivery(msg,{target_kind:'task',target_id:requester.id,target_revision:requester.revision},'collaboration_return','协作任务结果回传发起方');
+     return;
+    }
+    this.messages.acceptPlan(String(msg.message_id),{deliveries:[],task_actions:[],no_delivery_reason:'主推进者已结束，协助分支不独立对外交付。'},'collaboration_suppressed',{requester_task_id:String(collab.requester_task_id)});
+    return;
+   }
+  }
+  if(msg.kind==='peer_request'){
+   if(hasCollab){
+    const collab=this.store.db.prepare('SELECT requester_task_id FROM task_collaborations WHERE task_id=?').get(job.id);
+    if(collab){
+     this.messages.acceptPlan(String(msg.message_id),{deliveries:[],task_actions:[],no_delivery_reason:'协助分支不能再发起跨领域协作请求；请将建议交回主推进者统筹。'},'collaboration_suppressed',{requester_task_id:String(collab.requester_task_id)});
+     return;
+    }
+   }
+   const targetMeta=msg.trusted_target?parse(msg.trusted_target):undefined;
+   const targetDomain=typeof targetMeta?.target_domain==='string'?targetMeta.target_domain.trim():'';
+   const specialists=this.controller.specialists?.()??[];
+   const spec=specialists.find(entry=>entry.id===targetDomain);
+   if(!spec)throw Error('peer_request_target_domain_invalid');
+   const requesterExec=this.taskExecutor(job.id);
+   if(requesterExec&&spec.executor_id===requesterExec)throw Error('peer_request_self_domain_denied');
+   const title=String(msg.background||msg.message).split('\n')[0].slice(0,120)||'跨领域协作';
+   const action:Action={op:'start',title,instruction:String(msg.message),executor:spec.executor_id};
+   const receipt='route:message:'+msg.message_id;
+   const check=()=>{if(this.stopped)throw Error('team_stopping');};
+   const accept=()=>{
+    const refs=this.store.db.prepare('SELECT id FROM branch_admission_ops WHERE batch_receipt=? ORDER BY seq').all(receipt).map(row=>String(row.id));
+    this.messages.acceptPlan(String(msg.message_id),{deliveries:[],task_actions:[action],routing_reason:'peer_request直派领域 '+spec.id},'peer_collaboration',{target_domain:spec.id,executor:spec.executor_id},refs);
+   };
+   await admitActions(this.controller,receipt,envelope.origin,[action],{},check,accept);
+   const ctxRow=this.store.db.prepare('SELECT path_refs,delegation_chain FROM team_message_context WHERE message_id=?').get(msg.message_id);
+   const pathRefs=ctxRow?String(ctxRow.path_refs):'[]';
+   const chain=ctxRow?String(ctxRow.delegation_chain):'[]';
+   const requesterDomain=requesterExec?.startsWith('bernard:')?requesterExec.slice(8):null;
+   const admitted=this.controller.admissionStatus(receipt).tasks;
+   for(const childJob of admitted){
+    this.store.db.prepare(`INSERT OR IGNORE INTO task_collaborations(task_id,requester_task_id,requester_revision,requester_message_id,requester_domain,path_refs,delegation_chain,created)
+     VALUES(?,?,?,?,?,?,?,?)`).run(childJob.id,job.id,job.revision,String(msg.message_id),requesterDomain,pathRefs,chain,Date.now());
+   }
+   return;
+  }
+  this.acceptDelivery(msg,{target_kind:'main',target_id:'main'},'branch_report','分支汇报直达main');
+ }
+ /** Deterministic main team_messages routing: explicit work order or explicit task/reply target. */
+ private async routeMain(msg:any){
+  let delegation:MainDelegation|undefined;
+  try{delegation=this.delegations.read(String(msg.message_id));}catch{}
+  const envelope=this.envelope(msg,delegation),handoff=this.webHandoffs?.hasMessage(String(msg.message_id));
+  if(handoff&&!envelope.authority.allow_dispatch)throw Error('web_handoff_target_unavailable');
+  if(envelope.work){
+   delegation=this.delegations.read(String(msg.message_id));
+   const {action,basedOn}=resolveWorkAction(this.controller,envelope.work,envelope.origin,{
+    allowExisting:!handoff,
+    allowSpecialists:true,
+    checkOrigin:true,
+    privateTask:id=>this.privateTask(id),
+   });
+   const actions=[action],starts=action.op==='start'?1:0,receipt='route:message:'+msg.message_id;
+   const check=()=>{
+    if(this.stopped)throw Error('team_stopping');
+    this.delegations.assertBudget(this.delegations.read(String(msg.message_id)),starts);
+   };
+   const accept=()=>{
+    const refs=this.store.db.prepare('SELECT id FROM branch_admission_ops WHERE batch_receipt=? ORDER BY seq').all(receipt).map(row=>String(row.id));
+    if(handoff&&this.webHandoffs)this.webHandoffs.bindMessageOperation(String(msg.message_id),receipt,0);
+    if(delegation)for(const root of delegation.roots)this.store.db.prepare('INSERT OR IGNORE INTO execution_receipts(context_id,receipt_id) VALUES(?,?)').run(root.turn_id,receipt.replace(/^route:/,''));
+    this.messages.acceptPlan(String(msg.message_id),{deliveries:[],task_actions:actions,based_on:basedOn},'upstream',{target:action.op==='start'?(action.executor||'branch'):'task:'+action.task_id},refs);
+   };
+   await admitActions(this.controller,receipt,envelope.origin,actions,basedOn,check,accept);
+   return;
+  }
+  const targetMeta=msg.trusted_target?parse(msg.trusted_target):undefined;
+  if(!targetMeta)throw Error('team_target_required');
+  let candidate:any;
+  if(targetMeta.reply_to_message_id){
+   const question=this.messages.get(String(targetMeta.reply_to_message_id));
+   if(!question||question.sender_kind!=='branch'||question.kind!=='question'||!question.source_task_id)throw Error('team_reply_not_current');
+   const job=this.store.get(String(question.source_task_id));
+   if(!job||job.revision!==Number(question.source_revision))throw Error('team_reply_not_current');
+   if(targetMeta.target_task_id&&this.store.resolveId(String(targetMeta.target_task_id))!==job.id)throw Error('team_reply_target_mismatch');
+   candidate={target_kind:'task',target_id:job.id,target_revision:job.revision,reply_to_message_id:String(targetMeta.reply_to_message_id),background:msg.background,message:msg.message,attachment_ids:envelope.attachments.map(a=>a.id)};
+  }else if(targetMeta.target_task_id){
+   const taskId=this.store.resolveId(String(targetMeta.target_task_id)),job=this.store.get(taskId);
+   if(!job)throw Error('team_stale_candidate');
+   if(this.privateTask(job.id))throw Error('team_delivery_origin_denied');
+   if(job.status==='paused')throw Error('暂停任务不能因普通补充自动恢复。');
+   candidate={target_kind:'task',target_id:job.id,target_revision:job.revision,background:msg.background,message:msg.message,attachment_ids:envelope.attachments.map(a=>a.id)};
+  }else{
+   throw Error('team_target_required');
+  }
+  transaction(this.store.db,()=>{
+   if(this.stopped)throw Error('team_stopping');
+   const {deliveries}=this.validate(msg,{deliveries:[candidate],task_actions:[]});
+   this.messages.acceptPlan(String(msg.message_id),{deliveries,task_actions:[]},'direct',{target_id:candidate.target_id,...(candidate.reply_to_message_id?{reply_to_message_id:candidate.reply_to_message_id}:{})});
+  });
  }
  private async routePending(){
   this.routing=true;
@@ -76,7 +252,7 @@ export class TeamRuntime{
     this.store.db.prepare("UPDATE team_messages SET route_status='routing' WHERE message_id=? AND route_status='pending_route'").run(msg.message_id);
     try{
      const accepted=this.store.db.prepare("SELECT decision,external_ref FROM team_route_plans WHERE message_id=? AND status='accepted'").get(msg.message_id);
-     if(accepted){const plan=parse(accepted.decision);this.store.db.prepare('UPDATE team_messages SET route_status=?,error=NULL WHERE message_id=?').run(plan.deliveries.length||plan.task_actions.length||plan.ihub_receipt||accepted.external_ref?'routed':'no_delivery',msg.message_id);this.controller.kick();continue;}
+     if(accepted){const plan=parse(accepted.decision);this.store.db.prepare('UPDATE team_messages SET route_status=?,error=NULL WHERE message_id=?').run(plan.deliveries.length||plan.task_actions.length||accepted.external_ref?'routed':'no_delivery',msg.message_id);this.controller.kick();continue;}
      if(msg.dispatch_class==='external'){
       const ref=parse(msg.trusted_target)?.outbox_id,turn=typeof ref==='string'?this.store.db.prepare('SELECT payload FROM main_turns WHERE id=?').get(ref):undefined,decision=turn&&parse(turn.payload).decision;
       if(!decision?.send||decision.message!==msg.message||JSON.stringify((decision.attachment_ids||[]).slice().sort())!==JSON.stringify(parse(msg.attachments).map((a:any)=>a.id).sort()))throw Error('team_external_requires_existing_outbox_reference');
@@ -85,69 +261,13 @@ export class TeamRuntime{
      if(msg.dispatch_class==='internal_bound'){
       this.acceptDelivery(msg,parse(msg.trusted_target),'bound');continue;
      }
-     let delegation:MainDelegation|undefined;
-     if(msg.sender_kind==='main'){try{delegation=this.delegations.read(String(msg.message_id));}catch{}}
-     const envelope=this.envelope(msg,delegation),targets=this.targets(msg,envelope);
-     await this.router.infer({kind:envelope.kind,work:envelope.work,origin:envelope.origin,targets,background:msg.background,message:msg.message,attachments:envelope.attachments,
-      source:{sender_kind:msg.sender_kind,source_task_id:envelope.source_task_id,source_revision:envelope.source_revision,related_message_ids:envelope.related_message_ids,in_reply_to:msg.in_reply_to,can_dispatch:envelope.authority.allow_dispatch}},async choice=>{
-      try{
-       const selected=resolveRouteTargets(choice,targets);
-       const existing=this.store.db.prepare("SELECT plan_id FROM team_route_plans WHERE message_id=? AND status='accepted'").get(msg.message_id);
-       if(existing)return {plan_id:Number(existing.plan_id)};
-       const actions:Action[]=[],basedOn:Record<string,number>={},recipients:RouteTarget[]=[],candidates:any[]=[];
-       for(const target of selected){
-        if(target.kind==='ihub'){
-         if(!this.ihub||!target.node_id)throw Error('ihub_runtime_unavailable');
-         recipients.push(target);continue;
-        }
-        if((target.kind==='branch'||target.kind==='task')&&envelope.work&&!target.reply_to_message_id){
-         if(msg.sender_kind!=='main')throw Error('team_delegation_main_required');
-         delegation=this.delegations.read(String(msg.message_id));
-         const job=target.task_id?this.store.get(target.task_id):undefined;
-         if(target.task_id&&(!job||job.revision!==target.revision))throw Error('team_stale_candidate');
-         if(job?.status==='paused'&&!['resume','pause','cancel'].includes(envelope.work.operation||''))throw Error('暂停任务不能因普通补充自动恢复。');
-         const binding=job&&this.store.db.prepare('SELECT executor FROM task_executors WHERE task_id=?').get(job.id);
-         actions.push(workAction(envelope.work,job?{id:job.id,executor:binding?String(binding.executor):undefined}:undefined));
-         if(job)basedOn[job.id]=target.revision!;
-         continue;
-        }
-        if(target.kind==='branch')throw Error('team_work_order_required');
-        if(target.kind==='main'||target.kind==='task'){
-         const candidate:any={target_kind:target.kind,target_id:target.task_id||'main',background:msg.background,message:msg.message,attachment_ids:envelope.attachments.map(a=>a.id)};
-         if(target.revision!==undefined)candidate.target_revision=target.revision;
-         if(target.reply_to_message_id)candidate.reply_to_message_id=target.reply_to_message_id;
-         candidates.push(candidate);
-        }
-       }
-       const starts=actions.filter(action=>action.op==='start').length,receipt='route:message:'+msg.message_id;
-       const check=()=>{
-        if(this.stopped)throw Error('team_stopping');
-        if(actions.length)this.delegations.assertBudget(this.delegations.read(String(msg.message_id)),starts);
-        if(candidates.length)this.validate(msg,{deliveries:candidates,task_actions:[]});
-       };
-       check();let plan_id=0;
-       const accept=()=>{
-        const deliveries=candidates.length?this.validate(msg,{deliveries:candidates,task_actions:[]}).deliveries:[];
-        const ihubReceipts=recipients.map(target=>this.ihub!.receiveMessage(selected.length>1?{...envelope,id:envelope.id+':target:'+digest(target.id)}:envelope,target.node_id!).mail_id);
-        const refs=actions.length?this.store.db.prepare('SELECT id FROM branch_admission_ops WHERE batch_receipt=? ORDER BY seq').all(receipt).map(row=>String(row.id)):[];
-        if(actions.length)for(const root of delegation!.roots)this.store.db.prepare('INSERT OR IGNORE INTO execution_receipts(context_id,receipt_id) VALUES(?,?)').run(root.turn_id,receipt.replace(/^route:/,''));
-        plan_id=this.messages.acceptPlan(String(msg.message_id),{deliveries,task_actions:actions,...(actions.length?{based_on:basedOn}:{}),
-         ...(ihubReceipts.length?{ihub_receipt:ihubReceipts.length===1?ihubReceipts[0]:ihubReceipts}:{}),
-         ...(!deliveries.length&&!actions.length&&!ihubReceipts.length?{no_delivery_reason:choice.reason||'缺少安全去向。'}:{}),...(choice.reason?{routing_reason:choice.reason}:{})},
-         actions.length?'upstream':'router',{target_id:choice.target_id},refs);
-       };
-       if(actions.length)await admitActions(this.controller,receipt,envelope.origin,actions,basedOn,check,accept);
-       else transaction(this.store.db,()=>{check();accept();});
-       return {plan_id};
-      }catch(error){
-       if(this.store.db.prepare("SELECT 1 FROM team_route_plans WHERE message_id=? AND status='accepted'").get(msg.message_id))throw error;
-       const errorText=safeErrorText(error),now=Date.now();
-       this.store.db.prepare("INSERT INTO team_route_plans(message_id,attempt_no,source,input_snapshot,decision,status,error,created,operation_refs) VALUES(?,(SELECT COALESCE(MAX(attempt_no),0)+1 FROM team_route_plans WHERE message_id=?),'router',?,?,'rejected',?,?, '[]')").run(msg.message_id,msg.message_id,JSON.stringify({target_id:choice.target_id}),JSON.stringify(choice),errorText,now);
-       this.store.db.prepare('UPDATE team_messages SET attempts=attempts+1 WHERE message_id=?').run(msg.message_id);
-       throw new ToolFailure('ROUTE_REJECTED',errorText,{effect:'none',recovery:'只修正去向，不改消息正文或代选执行选项。'});
-      }
-     },{messageId:String(msg.message_id)});
-     if(!['routed','no_delivery'].includes(String(this.messages.get(String(msg.message_id))?.route_status)))throw Error('router_submission_required');
+     if(msg.sender_kind==='branch'){
+      await this.routeBranch(msg);continue;
+     }
+     if(msg.sender_kind==='main'){
+      await this.routeMain(msg);continue;
+     }
+     throw Error('team_unsupported_unrouted_sender');
     }catch(error){
      if(['routed','no_delivery'].includes(String(this.messages.get(String(msg.message_id))?.route_status)))continue;
      if(this.stopped){this.store.db.prepare("UPDATE team_messages SET route_status='pending_route' WHERE message_id=? AND route_status='routing'").run(msg.message_id);continue;}
@@ -159,19 +279,31 @@ export class TeamRuntime{
  }
  private acceptDelivery(msg:any,target:any,source:string,reason=''){
   return transaction(this.store.db,()=>{
-   const candidate={...target,background:msg.background,message:msg.message,attachment_ids:parse(msg.attachments).map((a:any)=>a.id)};
+   const destination={...target};
+   const candidate={...destination,background:msg.background,message:msg.message,attachment_ids:parse(msg.attachments).map((a:any)=>a.id)};
    for(const key of Object.keys(candidate))if(candidate[key]===undefined)delete candidate[key];
    const {deliveries}=this.validate(msg,{deliveries:[candidate],task_actions:[]});
    const plan_id=this.messages.acceptPlan(String(msg.message_id),{deliveries,task_actions:[],...(reason?{routing_reason:reason}:{})},source,{target_kind:target.target_kind,target_id:target.target_id});return {plan_id};
   });
  }
- async acceptWorkReply(envelope:WorkEnvelope,target:RouteTarget){
+ mainAnswer(questionId:string,origin:WorkEnvelope['origin'],message:string,turnId:string){
+  const question=this.messages.get(questionId);
+  if(!question||question.kind!=='question'||!sameWorkOrigin(parse(question.origin),origin))throw Error('team_question_not_manageable');
+  if(question.sender_kind!=='branch'||!question.source_task_id)throw Error('team_question_not_manageable');
+  const task_id=String(question.source_task_id),revision=Number(question.source_revision);
+  return this.acceptWorkReply({id:'direct-answer:'+questionId,kind:'answer',origin:{role:origin.role,project:origin.project,channel:origin.channel},background:'上级答复原问题',message,attachments:[],parent:{kind:'main'},
+   authority:{request:'',allow_dispatch:false}}, {task_id,revision,reply_to_message_id:questionId},turnId);
+ }
+ async acceptWorkReply(envelope:WorkEnvelope,target:{task_id:string;revision:number;reply_to_message_id:string},turnId?:string){
   if(!target.task_id||!target.reply_to_message_id)throw Error('team_reply_target_required');
   const ctx=envelope.authority.route_id&&this.store.db.prepare('SELECT context_id FROM execution_receipts WHERE receipt_id=?').get(envelope.authority.route_id);
   const result=transaction(this.store.db,()=>{
-   const id=this.messages.accept({producer_key:eventKey('work-reply',envelope.id),sender_kind:'main',execution_context_id:ctx?String(ctx.context_id):undefined,origin:envelope.origin,kind:'message',background:envelope.background,message:envelope.message,attachments:envelope.attachments,
+   const key=eventKey('work-reply',envelope.id),previous=this.store.db.prepare('SELECT execution_context_id FROM team_messages WHERE producer_key=?').get(key);
+   const id=this.messages.accept({producer_key:key,sender_kind:'main',execution_context_id:previous?.execution_context_id?String(previous.execution_context_id):turnId??(ctx?String(ctx.context_id):undefined),origin:envelope.origin,kind:'message',background:envelope.background,message:envelope.message,attachments:envelope.attachments,
     in_reply_to:target.reply_to_message_id,related_message_ids:[target.reply_to_message_id!],dispatch_class:'internal_bound',trusted_target:{target_kind:'task',target_id:target.task_id,target_revision:target.revision,reply_to_message_id:target.reply_to_message_id}});
-   return this.acceptDelivery(this.messages.get(id),{target_kind:'task',target_id:target.task_id,target_revision:target.revision,reply_to_message_id:target.reply_to_message_id},'router');
+   const plan=this.store.db.prepare("SELECT plan_id FROM team_route_plans WHERE message_id=? AND status='accepted'").get(id);
+   if(plan)return {plan_id:Number(plan.plan_id),message_id:id,duplicate:true};
+   return {...this.acceptDelivery(this.messages.get(id),{target_kind:'task',target_id:target.task_id,target_revision:target.revision,reply_to_message_id:target.reply_to_message_id},turnId?'bound':'direct'),message_id:id};
   });this.kick();return result;
  }
  private validate(msg:any,p:any):{actions:never[];deliveries:TeamDelivery[]}{
@@ -240,7 +372,7 @@ export class TeamRuntime{
   const deliveryBatch=batch;
   const inspect=async()=>{const receipt=d.target_kind==='task'?await this.executor.inspectDelivery?.(d,deliveryBatch.branch):this.main?.inspectReceipt?.(d,deliveryBatch.main);evidence={file:d.target_session,receipt};return receipt;};
   if(d.target_session){let receipt;try{receipt=await inspect();}catch(error){this.evidenceFailure(d,error);return;}if(receipt){if(d.target_kind==='task'&&this.executor.ackDelivery)this.executor.ackDelivery(d,receipt);else this.messages.ack(Number(d.delivery_id),receipt);return;}}
-  if(d.blocked_reason==='legacy_receipt_review_required'||d.blocked_reason==='session_evidence_unavailable'){this.block(d,String(d.blocked_reason));return;}
+  if(['legacy_receipt_review_required','session_evidence_unavailable','main_receipt_conflict'].includes(String(d.blocked_reason))){this.block(d,String(d.blocked_reason));return;}
   if(d.depends_on_op){
    const op=db.prepare('SELECT * FROM branch_admission_ops WHERE id=?').get(d.depends_on_op);if(op?.status==='failed'){this.block(d,'admission_failed',String(op.error));return;}if(!op||op.status!=='admitted'){this.block(d,'waiting_admission');return;}
    const result=parse(op.result)[0];if(!result)throw Error('team_operation_result_missing');d={...d,target_id:result.id,target_revision:result.revision};db.prepare('UPDATE team_deliveries SET target_id=?,target_revision=? WHERE delivery_id=? AND target_session IS NULL').run(result.id,result.revision,d.delivery_id);new ExecutionContexts(db).linkMessageTasks(String(d.message_id),String(op.id));
@@ -266,7 +398,7 @@ export class TeamRuntime{
  private block(d:any,reason:string,error?:string){
   this.store.db.prepare("UPDATE team_deliveries SET status='blocked',blocked_reason=?,error=?,due=?,updated=? WHERE delivery_id=? AND status!='delivered'").run(reason,error||null,Date.now()+blockedFallbackMs,Date.now(),d.delivery_id);
   this.blockedWatches.set(Number(d.delivery_id),{state:this.waitingState({...d,blocked_reason:reason}),checked:true});
-  if(['session_evidence_unavailable','legacy_receipt_review_required','main_execution_interrupted','interrupted','requires_task_action','executor_disabled'].includes(reason)&&!d.fault_message_id){const fault=this.fault(this.messages.get(String(d.message_id))!,'delivery:'+d.delivery_id,reason);if(fault)this.store.db.prepare('UPDATE team_deliveries SET fault_message_id=? WHERE delivery_id=?').run(fault,d.delivery_id);}
+  if(['session_evidence_unavailable','main_receipt_conflict','legacy_receipt_review_required','main_execution_interrupted','interrupted','requires_task_action','executor_disabled'].includes(reason)&&!d.fault_message_id){const fault=this.fault(this.messages.get(String(d.message_id))!,'delivery:'+d.delivery_id,reason);if(fault)this.store.db.prepare('UPDATE team_deliveries SET fault_message_id=? WHERE delivery_id=?').run(fault,d.delivery_id);}
  }
  private failure(d:any,error:unknown){
   const db=this.store.db,current=db.prepare('SELECT * FROM team_deliveries WHERE delivery_id=?').get(d.delivery_id);if(!current||current.status==='delivered')return;
@@ -278,8 +410,41 @@ export class TeamRuntime{
   if(msg.sender_kind==='broker'&&msg.kind==='control_fault')return;
   const key=eventKey('team-fault',msg.message_id,object),prior=this.store.db.prepare('SELECT message_id FROM team_messages WHERE producer_key=?').get(key);if(prior)return String(prior.message_id);
   const recovery=error==='requires_task_action'?'；目标已结束本轮，需要上级明确交办续办，不能重投原消息。':'';
-  return this.messages.accept({producer_key:key,sender_kind:'broker',origin:parse(msg.origin),kind:'control_fault',background:'broker确定性故障反馈',message:`消息 ${msg.message_id}；对象 ${object}；需要核对：${error.slice(0,300)}${recovery}`,dispatch_class:'internal_bound',trusted_target:{target_kind:'main',target_id:'main'}});
+  const message=`消息 ${msg.message_id}；对象 ${object}；需要核对：${error.slice(0,300)}${recovery}`;
+  return this.messages.accept({producer_key:key,sender_kind:'broker',origin:parse(msg.origin),kind:'control_fault',background:'broker确定性故障反馈',message,dispatch_class:'internal_bound',trusted_target:{target_kind:'main',target_id:'main'}});
  }
- retry(id:string){return transaction(this.store.db,()=>{const routes=this.store.db.prepare("UPDATE team_messages SET route_status='pending_route',error=NULL,due=0 WHERE message_id=? AND route_status='route_failed'").run(id).changes;const deliveries=this.store.db.prepare("UPDATE team_deliveries SET status='pending',blocked_reason=NULL,error=NULL,due=0 WHERE message_id=? AND status IN ('blocked','failed') AND blocked_reason NOT IN ('legacy_receipt_review_required','session_evidence_unavailable','main_execution_interrupted','interrupted')").run(id).changes;return {retried:!!(routes||deliveries)};});}
- async close(){this.stopped=true;if(this.routing)await this.router.close();await this.routeWork;await Promise.allSettled([...this.sends.values()]);}
+ async recoverDeniedTerminalReports(limit=64){
+  let recovered=0;const cursor=this.recoveryCursor;
+  const rows=this.store.db.prepare(`SELECT m.* FROM team_messages AS m JOIN tasks AS t ON t.id=m.source_task_id AND t.revision=m.source_revision
+   WHERE m.sender_kind='branch' AND m.route_status='route_failed' AND m.error='team_branch_origin_denied'
+   AND m.kind IN ('completed','failed','cancelled') AND t.status IN ('completed','failed','cancelled')
+   AND (? IS NULL OR m.created<? OR (m.created=? AND m.message_id<?))
+   AND NOT EXISTS(SELECT 1 FROM team_messages AS r WHERE r.source_event_key='branch-origin-recovery:'||m.message_id)
+   ORDER BY m.created DESC,m.message_id DESC LIMIT ?`).all(cursor?cursor.created:null,cursor?.created||0,cursor?.created||0,cursor?.message_id||'',limit);
+  const jobs=rows.map(row=>this.store.get(String(row.source_task_id))).filter((job):job is NonNullable<typeof job>=>!!job);
+  const ready=new Set(this.executor.prepareMessageContexts?await this.executor.prepareMessageContexts(jobs):jobs);
+  for(const row of rows){
+   const job=this.store.get(String(row.source_task_id));
+   if(!job||!ready.has(job)||job.revision!==Number(row.source_revision))continue;
+   const source=this.reportOrigin(job);
+   if(!source||!source.channel)continue;
+   this.messages.accept({producer_key:eventKey('branch-origin-recovery',row.message_id),source_event_key:'branch-origin-recovery:'+row.message_id,sender_kind:'branch',source_task_id:job.id,source_revision:job.revision,execution_context_id:row.execution_context_id?String(row.execution_context_id):undefined,origin:source,kind:String(row.kind),background:String(row.background),message:String(row.message),attachments:parse(row.attachments),related_message_ids:parse(row.related_message_ids)});
+   recovered++;
+  }
+  const last=rows.at(-1);
+  this.recoveryCursor=rows.length===limit&&last?{created:Number(last.created),message_id:String(last.message_id)}:undefined;
+  return {recovered,remaining:rows.length===limit};
+ }
+ retry(id:string){
+  return transaction(this.store.db,()=>{
+   const routes=this.store.db.prepare("UPDATE team_messages SET route_status='pending_route',error=NULL,due=0 WHERE message_id=? AND route_status='route_failed'").run(id).changes;
+   const deliveryRows=this.store.db.prepare("SELECT delivery_id FROM team_deliveries WHERE (message_id=? OR delivery_id=?) AND status IN ('blocked','failed') AND blocked_reason NOT IN ('legacy_receipt_review_required','session_evidence_unavailable','main_receipt_conflict','main_execution_interrupted','interrupted','requires_task_action')").all(id,Number.isSafeInteger(Number(id))?Number(id):-1);
+   for(const row of deliveryRows){
+    this.store.db.prepare("UPDATE team_deliveries SET status='pending',blocked_reason=NULL,error=NULL,due=0 WHERE delivery_id=?").run(row.delivery_id);
+    this.blockedWatches.delete(Number(row.delivery_id));
+   }
+   return {retried:!!(routes||deliveryRows.length)};
+  });
+ }
+ async close(){this.stopped=true;await this.routeWork;await Promise.allSettled(this.sends.values());}
 }

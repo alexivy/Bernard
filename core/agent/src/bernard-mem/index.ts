@@ -3,7 +3,7 @@ import { defineTool,type ExtensionAPI,type ExtensionContext,type ExtensionFactor
 import { MemoryStore,assemblePrompt,toolCatalog,dispatch } from '@bernard/mem';
 import { bernardMemConfig,type BernardMemConfig } from './config.ts';
 import { MemoryReview,type PreparedMemoryReview } from './review.ts';
-import {ToolFailure,toolFailure,installExternalToolErrors,safeErrorText} from '../tool-errors.ts';
+import {toolFailure,installExternalToolErrors,safeErrorText} from '../tool-errors.ts';
 
 export const BERNARD_MEM_TOOLS=toolCatalog.map(tool=>tool.name);
 export type BernardMemPreparedReview={run(signal:AbortSignal):Promise<void>;dispose():Promise<void>};
@@ -12,9 +12,7 @@ const reviewsKey=Symbol.for('bernard.mem.reviews');
 function reviews():Map<string,BernardMemReviewHandle>{return (globalThis as any)[reviewsKey]??=new Map<string,BernardMemReviewHandle>();}
 /** Host-owned only: ordinary agent tools cannot start a post-handoff review. */
 export function bernardMemReview(sessionId:string){return reviews().get(sessionId);}
-export function createBernardMem(overrides:Partial<BernardMemConfig>={},options:{managedPrompt?:boolean}={}):ExtensionFactory {
-  // Standalone memory Pi owns its work; only the managed main delegates it.
-  const main=options.managedPrompt===true&&(overrides.role??'main')==='main';
+export function createBernardMem(overrides:Partial<BernardMemConfig>={},options:{managedPrompt?:boolean;authorizeWrite?:(input:Record<string,unknown>,signal?:AbortSignal)=>Promise<void>}={}):ExtensionFactory {
   return (pi:ExtensionAPI)=>{
     installExternalToolErrors(pi);
     let memory:MemoryStore|undefined;
@@ -57,15 +55,14 @@ export function createBernardMem(overrides:Partial<BernardMemConfig>={},options:
     };
     async function stop(){retireReview();markCandidate=()=>{};review=undefined;await releaseReview();memory?.close();memory=undefined;sessionContext=undefined;}
     const definitions=toolCatalog.map(tool=>defineTool({name:tool.name,label:tool.name==='bernard_mem_memory'?'Bernard-mem记忆':'Bernard-mem状态',
-      description:tool.description+(main&&tool.name==='bernard_mem_memory'?' main只查询事项，不创建或更新entity:matter档案；事项建档和状态维护由实际承办的iHub或执行器负责，不能把建档作为交办前置。':''),parameters:Type.Unsafe<Record<string,unknown>>(tool.inputSchema),annotations:tool.annotations,
+      description:tool.description,parameters:Type.Unsafe<Record<string,unknown>>(tool.inputSchema),annotations:tool.annotations,
       async execute(callId,p,signal,_onUpdate,context){try{
-        if(main&&tool.name==='bernard_mem_memory'&&p.entity==='matter'&&p.op==='remember')
-          throw new ToolFailure('MAIN_MATTER_READ_ONLY','main只读事项档案，建档和状态更新由实际承办的iHub或执行器完成。',{
-            effect:'none',field:'entity',recovery:'按需查询已有事项以完善交办，再交给实际承办方建档维护；不要改用knowledge或tool绕过事项职责。'});
         const manager=(context??sessionContext)?.sessionManager;
         if(!manager)throw new Error('Bernard-mem缺少宿主会话上下文');
         const session=manager.getSessionId();
         const turn=[...manager.getBranch()].reverse().find(entry=>entry.type==='message'&&entry.message.role==='user')?.id;
+        if(options.authorizeWrite&&tool.name==='bernard_mem_memory'&&['save_topic','remember','restore'].includes(String(p.op)))
+          await options.authorizeWrite(Object.fromEntries(Object.entries(p).filter(([,value])=>value!==null)),signal);
         const value=await dispatch(required(),tool.name,p,{actor:'ai',client:'pi',session,turn,requestId:`pi:${session}:${callId}`,signal});
         return reply(tool.name==='bernard_mem_context'&&p.op==='status'?{...value as object,role:currentConfig?.role,...(review?{review:review.status}:{})}:value);
       }catch(error){return toolFailure(error,{tool:tool.name,op:typeof p.op==='string'?p.op:undefined});}}}));

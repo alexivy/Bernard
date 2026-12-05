@@ -1,3 +1,4 @@
+import {mockMainPublication} from './mock-main-publication.ts';
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {mkdtempSync,writeFileSync,appendFileSync} from 'node:fs';
@@ -25,7 +26,7 @@ async function fixture({seal=true,refresh=true,rollback=false}={}){
  const file=join(root,'native.jsonl');let leaf:string|null=null,serial=0,binding:ExecutionBinding,expected:any;
  writeFileSync(file,JSON.stringify({type:'session',id:'synthetic-main',version:3})+'\n');
  const append=(type:string,fields:any)=>{const entry={id:'entry-'+(++serial),parentId:leaf,type,...fields};appendFileSync(file,JSON.stringify(entry)+'\n');leaf=entry.id;return entry;};
- const main=new MainIngress({db:store.db,root,steer:true,token:'synthetic-token-123456789012345',project:'synthetic',routes:[{channel,origin:channel,delivery:'catalog'}],
+ const main:MainIngress=new MainIngress({db:store.db,root,steer:true,token:'synthetic-token-123456789012345',project:'synthetic',routes:[{channel,origin:channel,delivery:'catalog'}],
   prepare:(_r,_p,b)=>{binding=b.execution;},validatePrompt:()=>({ok:true,session_id:'synthetic-main',turn_id:'synthetic-turn'}),deliver:async()=>{throw Error('external send forbidden');},
   runner:{async state(){return {};},async control(){return {};},async close(){},async run(){
    append('message',{message:{role:'user',content:original}});
@@ -38,25 +39,46 @@ async function fixture({seal=true,refresh=true,rollback=false}={}){
    assert.equal(main.steer.admit('amendment','root',channel,1002),undefined);
    assert.throws(()=>main.stageActions(binding,actions),/authority_stale/);
    assert.equal(JSON.parse(String(store.db.prepare("SELECT payload FROM main_turns WHERE id='root'").get()!.payload)).actions,undefined);
-   const answer=()=>append('message',{message:{role:'assistant',content:[{type:'text',text:'NO_REPLY'}],stopReason:'stop'}});
-   const batch=main.steer.checkpoint(binding,{answer:answer().id,outcome:'completed',context_version:1,context_id:context.context_id}).batch!;
+   const answer=(text:string)=>append('message',{message:{role:'assistant',content:[{type:'text',text}],stopReason:'stop'}});
+   const batch=main.steer.checkpoint(binding,{answer:answer('superseded draft').id,outcome:'completed',context_version:1,context_id:context.context_id}).batch!;
    const native=append('custom_message',{customType:STEER_TYPE,content:batch.content,details:batch});
    context=main.steer.context(binding,leaf!,[{id:batch.batch_id,entry:native.id,digest:batch.digest}]);binding={...binding,...context};
    expected=main.steer.snapshot('root',2);
    if(refresh)main.stageActions(binding,{team_messages:actions.team_messages.map(message=>({...message,work:{...message.work,instruction:original+'\n'+correction}}))});
-   main.steer.checkpoint(binding,{answer:answer().id,outcome:'completed',context_version:2,context_id:context.context_id});
+   main.steer.checkpoint(binding,{answer:answer('').id,outcome:'completed',context_version:2,context_id:context.context_id});
+   const text=mockMainPublication(main,binding,'',leaf!);
    if(seal)main.steer.checkpoint(binding,{settle:true,context_version:2});
-   return 'NO_REPLY';
+   return text;
   }}
  });
- const inputs:any[]=[],router={snapshot:()=>[],targets:()=>[{id:'branch',kind:'branch'},{id:'main',kind:'main'}],infer:async(input:any,submit:any)=>{inputs.push(input);const choice={target_id:'branch'};const result=await submit(choice);assert.deepEqual(await submit(choice),result);return result;}};
- const team=new TeamRuntime(store,router as any,controller,registry,main);
+ const team=new TeamRuntime(store,controller,registry,main);
  if(rollback)store.db.exec("CREATE TRIGGER fail_authority BEFORE INSERT ON main_message_authority BEGIN SELECT RAISE(ABORT,'synthetic approval rollback'); END");
  store.db.prepare("INSERT INTO main_turns(id,route,kind,payload,status,created) VALUES('root',?,'user',?,'pending',1000)").run(channel,JSON.stringify({type:'prompt',message:original,reply_mode:'deferred'}));
  main.kick();await until(()=>['completed','suppressed','failed'].includes(String(store.db.prepare("SELECT status FROM main_turns WHERE id='root'").get()?.status)));
  const messages=()=>JSON.parse(String(store.db.prepare("SELECT payload FROM main_turns WHERE id='root'").get()!.payload)).message_ids||[];
- return {store,main,team,controller,inputs,expected,messages,async route(){await (team as any).routePending();await controller.idle();},async close(){await team.close();await main.close();await controller.close();}};
+ return {store,main,team,controller,expected,messages,async route(){await (team as any).routePending();await controller.idle();},async close(){await team.close();await main.close();await controller.close();}};
 }
+
+test('ordinary attachment roots and steers delegate only authenticated user text',async()=>{
+ const f=await fixture();try{
+  const [message]=f.messages();
+  for(const id of ['root','amendment']){
+   const row=f.store.db.prepare('SELECT payload FROM main_turns WHERE id=?').get(id)!;
+   const payload=JSON.parse(String(row.payload));
+   payload.type='attachment_prompt';payload.webSubject='a'.repeat(64);payload.webParts=[{name:'PRIVATE_FILE_NAME',excerpt:'PRIVATE_DOCUMENT'}];
+   f.store.db.prepare("UPDATE main_turns SET kind='web_attachment',payload=? WHERE id=?").run(JSON.stringify(payload),id);
+  }
+  f.store.db.prepare("UPDATE main_input_executions SET scope=? WHERE execution_id='root'").run('a'.repeat(64));
+  f.store.db.prepare('DELETE FROM main_message_authority WHERE message_id=?').run(message);
+  const rootPayload=JSON.parse(String(f.store.db.prepare("SELECT payload FROM main_turns WHERE id='root'").get()!.payload));
+  f.store.db.prepare("UPDATE main_input_executions SET state='open' WHERE execution_id='root'").run();
+  f.main.delegations.stage(message,'root',rootPayload);
+  f.store.db.prepare("UPDATE main_input_executions SET state='completed' WHERE execution_id='root'").run();
+  const authority=f.main.delegations.read(message),serialized=JSON.stringify(authority);
+  assert.deepEqual(authority.roots[0].steer!.inputs.map(input=>input.message),[original,correction]);
+  assert.doesNotMatch(serialized,/PRIVATE_FILE_NAME|PRIVATE_DOCUMENT|webParts/);
+ }finally{await f.close();}
+});
 
 test('steer-approved delegation carries the exact consumed version, rejects old actions and admits once',async()=>{
  const f=await fixture();try{
@@ -66,7 +88,6 @@ test('steer-approved delegation carries the exact consumed version, rejects old 
   assert.deepEqual(root.steer!.inputs.map(i=>i.message),[original,correction]);
   assert.equal(f.store.db.prepare("SELECT approved FROM main_turns WHERE id='amendment'").get()!.approved,0);
   await f.route();await f.route();assert.equal(f.store.count(),1);
-  assert.equal(f.inputs[0].source.can_dispatch,true);assert.equal(f.inputs[0].source.delegation,undefined);
   const instruction=f.store.requirements(f.store.list()[0].id)[0].text;
   assert(instruction.includes(correction));assert(instruction.includes(original));
   assert.equal(f.store.db.prepare('SELECT count(*) n FROM branch_admission_ops').get()!.n,1);

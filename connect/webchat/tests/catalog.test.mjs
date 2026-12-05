@@ -44,6 +44,34 @@ test('independent Webchat output and existing Web history are readable without i
   }finally{catalog?.close();f.db.close();}
 });
 
+test('every subject-bound Webchat row is hidden after its attachment subject rotates',()=>{
+ const f=fixture();let catalog;
+ try{
+  const current='a'.repeat(64),retired='b'.repeat(64);
+  f.add('current',{route:'webchat:bernard',payload:{type:'prompt',message:'current text',webSubject:current}});
+  f.add('retired-user',{route:'webchat:bernard',payload:{type:'prompt',message:'retired text',webSubject:retired}});f.approve('retired-user',1,'retired reply');
+  f.add('retired-legacy',{route:'webchat:bernard',kind:'user',payload:{type:'prompt',message:'legacy protected text',webSubject:retired,webMainProtected:true}});
+  f.add('unscoped',{route:'bridge:web:bernard',payload:{type:'prompt',message:'ordinary web history'}});
+  catalog=createCatalog(f.root,{attachmentSubject:current});
+  const serialized=JSON.stringify(catalog.listMessages().messages);
+  assert.match(serialized,/current text|ordinary web history/);
+  assert.doesNotMatch(serialized,/retired text|retired reply|legacy protected text/);
+ }finally{catalog?.close();f.db.close();}
+});
+
+test('catalog exposes saved exact document context but omits unsettled draft snapshots',()=>{
+ const f=fixture();let catalog;
+ try{
+  const documentId='123e4567-e89b-42d3-a456-426614174000';
+  f.add('saved',{route:'webchat:bernard',payload:{type:'prompt',message:'saved',readingContext:{kind:'document',documentId,revision:4,title:'Saved',viewMode:'reading'}}});
+  f.add('draft',{route:'webchat:bernard',payload:{type:'prompt',message:'draft',readingContext:{kind:'documentDraftSnapshot',documentId,baseRevision:4,snapshotId:'223e4567-e89b-42d3-a456-426614174000',bodyDigest:'a'.repeat(64),title:'Draft',viewMode:'editing'}}});
+  catalog=createCatalog(f.root);
+  const messages=catalog.listMessages().messages;
+  assert.deepEqual(messages.find(message=>message.id==='saved').readingContext,{kind:'document',documentId,revision:4,title:'Saved',viewMode:'reading'});
+  assert.equal(messages.find(message=>message.id==='draft').readingContext,undefined);
+ }finally{catalog?.close();f.db.close();}
+});
+
 test('steered input remains visible while pending and exposes completion or uncertainty without a second assistant',()=>{
  const f=fixture();let catalog;
  try{
@@ -102,6 +130,20 @@ test('independent user and approval watermarks recover late approval on an old r
     while(before){const page=catalog.listMessages({before,limit:1});prior.unshift(...page.messages);before=page.before;}
     assert.deepEqual(prior.map(message=>message.id),['old','new']);
   }finally{catalog?.close();f.db.close();}
+});
+
+test('历史审阅的异常静默标记不会重放；合法 writer 可讨论它，且不会丢失后续分页',()=>{
+ const f=fixture();let catalog;
+ try{
+  f.add('bad',{kind:'review',payload:{}});f.approve('bad',1,'  NO_REPLY\n\nPRIVATE_REVIEW');
+  f.add('question',{payload:{type:'prompt',message:'NO_REPLY 是什么意思？'}});
+  f.add('writer',{kind:'review',payload:{publicReplyVersion:1}});f.approve('writer',2,'NO_REPLY\n是旧文本标记的示例。');
+  catalog=createCatalog(f.root);const page=historical(catalog,1);
+  assert.deepEqual(page.messages.map(m=>m.id),['question','assistant:writer']);assert.doesNotMatch(JSON.stringify(page.messages),/PRIVATE_REVIEW/);
+  f.add('bad-late',{kind:'scheduled',payload:{}});f.approve('bad-late',3,'NO_REPLY\nPRIVATE_LATE');
+  f.add('normal',{kind:'review',payload:{}});f.approve('normal',4,'正常回复');
+  assert.deepEqual(updates(catalog,page.after,1).messages.map(m=>m.id),['assistant:normal']);
+ }finally{catalog?.close();f.db.close();}
 });
 
 test('recent status projection recovers a failed accepted input even when the text cursor has no new messages',()=>{

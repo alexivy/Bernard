@@ -124,6 +124,7 @@ export function activityWorker<T>(activity:HostActivity|undefined,kind:string,fa
   return {
    get sessionFile(){return worker.sessionFile;},get appliedRevision(){return worker.appliedRevision;},
    run:(events,revision)=>worker.run(events,revision),abort:()=>worker.abort(),
+   get verifyStopped(){return worker.verifyStopped?()=>worker.verifyStopped!():undefined;},
    get review(){return worker.review?(signal:AbortSignal)=>worker.review!(signal):undefined;},
    dispose:()=>disposal??=(async()=>{try{await worker.dispose();}finally{release();}})(),
   };
