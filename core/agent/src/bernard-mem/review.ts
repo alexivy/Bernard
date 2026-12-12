@@ -148,8 +148,8 @@ export class MemoryReview {
           installExternalToolErrors(reviewPi);
           reviewPi.on('tool_call',event=>{
             const input=event.input as Record<string,unknown>;
-            if(!tools.includes(event.toolName)||event.toolName===this.knowledgeTool.name&&input.op==='restore')
-              return {block:true,reason:'内部复盘仅允许检索、保存知识和已验证工具。'};
+            if(!tools.includes(event.toolName)||event.toolName===this.knowledgeTool.name&&['restore','delete','delete_topic','replace_topic'].includes(String(input.op)))
+              return {block:true,reason:'内部复盘仅允许检索、保存知识和已验证工具，不执行恢复或删除/替换维护操作。'};
             if(['write','edit'].includes(event.toolName)){
               if(!directory||!reviewToolWrite(directory,source.cwd,input.path))
                 return {block:true,reason:'复盘文件写入只能位于指定工具目录，且不能经过符号链接。'};

@@ -35,6 +35,10 @@ export class NativeInteractions {
    details_path TEXT NOT NULL,status TEXT NOT NULL,created INTEGER NOT NULL,updated INTEGER NOT NULL,response TEXT,error TEXT);
    UPDATE native_interactions SET status='invalidated',error='broker_restarted',updated=${Date.now()} WHERE status='pending';`);
  }
+ private changed?:()=>void;
+ /** Optional display signal for pending-set changes. Injected after construction because the ingress does not exist yet. */
+ setChangeSignal(signal:(()=>void)|undefined){this.changed=signal;}
+ private signal(){try{this.changed?.();}catch{/* display signal only */}}
  setContextResolver(resolve:(job:Job)=>MessageContext|undefined){this.resolver=resolve;}
  setNotifier(notify:(notice:MainNotice)=>unknown,normalize:(origin:Origin)=>Origin|undefined){this.notify=notify;this.normalize=normalize;}
  private current(row:any){
@@ -45,7 +49,7 @@ export class NativeInteractions {
  private invalidate(id:string,reason:string){
   this.store.db.prepare("UPDATE native_interactions SET status='invalidated',error=?,updated=? WHERE id=? AND status='pending'").run(reason,Date.now(),id);
   const pending=this.pending.get(id);if(!pending)return;
-  this.pending.delete(id);pending.cleanup();pending.reject(error(reason));
+  this.pending.delete(id);pending.cleanup();pending.reject(error(reason));this.signal();
  }
  isWaiting(taskId:string,revision:number){
   for(const [id,entry] of this.pending)if(entry.taskId===taskId&&entry.revision===revision&&this.isPending(id))return true;
@@ -105,6 +109,7 @@ export class NativeInteractions {
    this.pending.set(id,{taskId:job.id,revision:job.revision,resolve,reject,cleanup:()=>request.signal.removeEventListener('abort',abort)});
    request.signal.addEventListener('abort',abort,{once:true});
    if(request.signal.aborted)abort();
+   else this.signal();
   });
   void promise.catch(()=>{});
   let message=`[BERNARD_NATIVE_INTERACTION]\n内部执行分支发起了原生 ${request.kind} 请求（interaction_id=${id}），原执行回调正在等待。\n`+
@@ -144,7 +149,7 @@ export class NativeInteractions {
   }
   const pending=this.pending.get(id)!;
   this.store.db.prepare("UPDATE native_interactions SET status='responded',response=?,updated=? WHERE id=? AND status='pending'").run(JSON.stringify(response),Date.now(),id);
-  this.pending.delete(id);pending.cleanup();pending.resolve(response);
+  this.pending.delete(id);pending.cleanup();pending.resolve(response);this.signal();
   return {accepted:true,interaction_id:id,decision};
  }
  close(){this.closed=true;for(const id of this.pending.keys())this.invalidate(id,'host_closed');}

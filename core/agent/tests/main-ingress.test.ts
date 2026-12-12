@@ -770,3 +770,33 @@ test('Router 退回 main 自身发出的消息时，facts 必须透传 returned_
   assert(seen.includes(reason));
  }finally{await f.close();}
 });
+
+test('入口压缩期间发起取消会立即下发 abort 并以 cancelled 干净收尾',async()=>{
+ const subject='b'.repeat(64),channel='webchat:bernard',requestId='11000000-0000-4000-8000-000000000002';
+ let aborted!:()=>void;const waitAbort=new Promise<void>(r=>aborted=r);
+ const commands:Frame[]=[];
+ const runner:MainRunner={
+  async state(){return {sessionId:'synthetic-unique-main',sessionFile:'/synthetic/main.jsonl'};},
+  async control(command:Frame){commands.push(command);if(command.type==='abort')aborted();return {data:{}};},
+  async run(_command:Frame,event:(frame:Frame)=>void){
+   event({type:'compaction_start',reason:'threshold'});
+   await waitAbort;
+   event({type:'compaction_end',reason:'threshold',aborted:true,willRetry:false});
+   event({type:'agent_settled',aborted:true});
+   throw Error('main_turn_aborted');
+  },
+  async close(){},
+ };
+ const f=await fixture(false,{routes:webRoutes,runner,webInput:{authority:()=>({subject})}});
+ try{
+  const web=await f.peer(channel,token,true,true);
+  web.send({id:'submit',method:'submit',params:{text:'synthetic',request_id:requestId,subject}});
+  await wait(()=>web.frames.some(e=>e.data?.state==='compacting'));
+  web.send({id:'cancel',method:'cancel',params:{request_id:requestId,subject}});
+  await wait(()=>web.frames.some(e=>e.kind==='response'&&e.id==='cancel'));
+  const cancelReply=web.frames.find(e=>e.kind==='response'&&e.id==='cancel')!;
+  assert.equal(cancelReply.ok,true,JSON.stringify(cancelReply));
+  assert(commands.some(c=>c.type==='abort'),'abort should be dispatched during pre-prompt compaction');
+  await wait(()=>f.ingress.status(requestId)?.status==='cancelled');
+ }finally{aborted();await f.close();}
+});

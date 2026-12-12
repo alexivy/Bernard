@@ -1,0 +1,557 @@
+import { createHash } from 'node:crypto';
+import { mkdirSync, renameSync, writeFileSync } from 'node:fs';
+import { basename, join } from 'node:path';
+import { validateCodexTaskNativeOptions, taskNativeOptionsDescription as codexTaskNativeOptionsDescription } from '../../codex/plugins/bernard-codex/lib/native-options.mjs';
+import { recordBranchActivity } from '../../../core/agent/runtime/display-events.ts';
+import { readTaskNativeExecutorOptions } from '../../../core/agent/runtime/native-execution-options.mjs';
+import {
+  MAX_ARTIFACT_CHUNK_BYTES,
+  MAX_ARTIFACT_FILE_BYTES,
+  MAX_LONG_POLL_WAIT_MS,
+  REMOTE_BRANCH_PROTOCOL_VERSION,
+  RemoteRpcError,
+  formatRemoteExecutorId,
+  remoteHttpRpc,
+  resolveRunnerAuthToken,
+  validateWorkspaceName,
+  workIdFor,
+} from './protocol.mjs';
+
+const SESSION_PREFIX = 'remote-branch://';
+const TERMINAL_STATUSES = new Set(['completed', 'failed', 'cancelled', 'interrupted']);
+const parse = v => JSON.parse(String(v));
+
+export function parseRemoteBranchSession(value) {
+  if (typeof value !== 'string' || !value.startsWith(SESSION_PREFIX)) throw Error('remote_branch_session_ref_invalid');
+  const parts = value.slice(SESSION_PREFIX.length).split('/');
+  if (parts.length !== 3 || parts.some(p => !p)) throw Error('remote_branch_session_ref_invalid');
+  return { runnerId: parts[0], executor: parts[1], workId: parts[2] };
+}
+
+function sleepAbortable(ms, signal) {
+  if (ms <= 0 || signal?.aborted) return Promise.resolve();
+  return new Promise(resolve => {
+    const done = () => { clearTimeout(timer); signal?.removeEventListener('abort', done); resolve(); };
+    const timer = setTimeout(done, ms);
+    timer.unref();
+    signal?.addEventListener('abort', done, { once: true });
+  });
+}
+
+function safeArtifactFilename(name, artifactId, format) {
+  const clean = basename(String(name || '')).replace(/[^A-Za-z0-9._-]/g, '_');
+  if (clean && (clean.endsWith('.md') || clean.endsWith('.html'))) return clean;
+  return `${String(artifactId).replace(/[^A-Za-z0-9_-]/g, '')}.${format === 'html' ? 'html' : 'md'}`;
+}
+
+export function createRemoteBranchExecutor({
+  entry,
+  targetExecutor = 'codex-cli',
+  store,
+  config,
+  reportHost,
+  interactions,
+  parentInstanceId,
+  env = process.env,
+  rpc = remoteHttpRpc,
+  pollWaitMs = MAX_LONG_POLL_WAIT_MS,
+  offlineNoticeMs = 5 * 60 * 1000,
+  offlineFailMs = 30 * 60 * 1000,
+  backoffScheduleMs = [500, 1000, 2000, 5000, 10000],
+} = {}) {
+  const executorId = formatRemoteExecutorId(entry.id, targetExecutor);
+  const live = new Map();
+  let closing = false;
+  let cachedWorkspaces = [...(entry.workspaces || [])];
+  let cachedDescription = entry.description || '';
+
+  store.db.exec(`
+    CREATE TABLE IF NOT EXISTS remote_runs(
+      task_id TEXT NOT NULL,
+      revision INTEGER NOT NULL,
+      executor TEXT NOT NULL,
+      runner_id TEXT NOT NULL,
+      work_id TEXT NOT NULL,
+      last_event_seq INTEGER NOT NULL DEFAULT 0,
+      status TEXT NOT NULL DEFAULT 'running',
+      cancel_requested INTEGER NOT NULL DEFAULT 0,
+      offline_since INTEGER,
+      origin TEXT NOT NULL,
+      started INTEGER NOT NULL,
+      ended INTEGER,
+      error TEXT,
+      PRIMARY KEY(task_id,revision)
+    );
+    CREATE INDEX IF NOT EXISTS remote_runs_by_status ON remote_runs(executor,status);
+  `);
+
+  const token = () => resolveRunnerAuthToken(entry, env);
+
+  function taskOrigin(job) {
+    const row = store.db.prepare('SELECT origin FROM task_origins WHERE task_id=?').get(job.id);
+    return row ? parse(row.origin) : { role: 'front', project: config.cwd, channel: 'standalone:' + config.cwd };
+  }
+
+  function validateTaskNativeOptions(value = {}) {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) throw Error('remote_task_native_options_invalid');
+    const copy = structuredClone(value);
+    const { workspace, ...rest } = copy;
+    if (workspace !== undefined) validateWorkspaceName(workspace);
+    if (targetExecutor === 'codex-cli') {
+      validateCodexTaskNativeOptions(rest);
+    } else if (Object.keys(rest).length) {
+      throw Error('remote_executor_task_native_options_unsupported:' + targetExecutor);
+    }
+    return copy;
+  }
+
+  function buildDescription() {
+    const desc = cachedDescription ? `（${cachedDescription}）` : '';
+    const ws = cachedWorkspaces.length
+      ? `远端可用 workspace 项目名：${cachedWorkspaces.join(', ')}（可省略以在远端自动建默认工作目录）。`
+      : '可选 native_options.workspace 指定远端已存在的项目名（不含 / 与 ..），省略则在远端建默认目录。';
+    const execHint = targetExecutor === 'codex-cli'
+      ? `远端 Codex 支持 ${codexTaskNativeOptionsDescription} 宿主级权限预授权（如 allowTaskPermissionOverrides）由远端 runner 本地强制校验。`
+      : '';
+    return `远端裸执行器 ${executorId}${desc}。${ws}${execHint}第一期不支持同任务续办与运行中 steer。`;
+  }
+
+  async function callRunner(op, params = {}, { timeoutMs = 15000, signal } = {}) {
+    return await rpc(entry.url, {
+      op,
+      version: REMOTE_BRANCH_PROTOCOL_VERSION,
+      token: token(),
+      ...params,
+    }, { timeoutMs, signal });
+  }
+
+  async function fetchArtifactToLocal(job, workId, artifactMeta, signal) {
+    const artifactId = String(artifactMeta.artifact_id || '');
+    const format = artifactMeta.format === 'html' ? 'html' : 'markdown';
+    const dir = join(job.cwd, 'remote-artifacts');
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const filename = safeArtifactFilename(artifactMeta.name, artifactId, format);
+    const targetPath = join(dir, filename);
+    const tmpPath = `${targetPath}.${Date.now()}.tmp`;
+
+    const chunks = [];
+    let offset = 0, total = 0, expectedSha = '', expectedSize = 0;
+    while (true) {
+      signal?.throwIfAborted();
+      const page = await callRunner('remote_fetch_artifact', {
+        work_id: workId,
+        artifact_id: artifactId,
+        offset,
+        length: MAX_ARTIFACT_CHUNK_BYTES,
+      }, { timeoutMs: 20000, signal });
+      expectedSha = String(page.sha256 || expectedSha);
+      expectedSize = Number(page.size || expectedSize);
+      const buf = Buffer.from(String(page.data_base64 || ''), 'base64');
+      total += buf.length;
+      if (total > MAX_ARTIFACT_FILE_BYTES) throw Error('remote_artifact_too_large');
+      chunks.push(buf);
+      offset += buf.length;
+      if (page.eof || buf.length === 0) break;
+    }
+    const full = Buffer.concat(chunks);
+    if (expectedSize && full.length !== expectedSize) throw Error('remote_artifact_size_mismatch');
+    const actualSha = createHash('sha256').update(full).digest('hex');
+    if (expectedSha && actualSha !== expectedSha) throw Error('remote_artifact_sha256_mismatch');
+    writeFileSync(tmpPath, full, { mode: 0o600 });
+    renameSync(tmpPath, targetPath);
+    return { path: targetPath, name: filename, format, size: full.length, sha256: actualSha };
+  }
+
+  const adapter = {
+    consumesLocalSlot: false,
+    get taskNativeOptionsDescription() { return buildDescription(); },
+    validateTaskNativeOptions,
+    validateNativeOptions: validateTaskNativeOptions,
+    resolveNativeOptions: (_host, task) => validateTaskNativeOptions(task || {}),
+
+    async prepare() {
+      if (closing) throw Error('remote_branch_executor_closed');
+      const res = await callRunner('remote_handshake', {}, { timeoutMs: 10000 });
+      if (res?.version !== REMOTE_BRANCH_PROTOCOL_VERSION || res?.kind !== 'runner') {
+        throw Error('remote_runner_protocol_mismatch');
+      }
+      if (res.runner_id !== entry.id) throw Error('remote_runner_id_mismatch');
+      if (!Array.isArray(res.executors) || !res.executors.includes(targetExecutor)) {
+        throw Error('remote_runner_executor_unavailable:' + targetExecutor);
+      }
+      if (Array.isArray(res.workspaces) && res.workspaces.length) cachedWorkspaces = [...new Set([...cachedWorkspaces, ...res.workspaces])];
+      if (typeof res.description === 'string' && res.description.trim()) cachedDescription = res.description.trim();
+    },
+
+    validate(job) {
+      if (closing) throw Error('remote_branch_executor_closed');
+      token();
+      if (!job?.session_file) return;
+      const parsed = parseRemoteBranchSession(job.session_file);
+      if (parsed.runnerId !== entry.id || parsed.executor !== targetExecutor) {
+        throw Error('remote_branch_session_binding_mismatch');
+      }
+      // Allow re-attaching the exact in-flight revision after an A-side restart;
+      // reject cross-revision resume/update in Phase 1.
+      const existing = store.db.prepare('SELECT status FROM remote_runs WHERE task_id=? AND revision=?').get(job.id, job.revision);
+      if (!existing || existing.status !== 'running') {
+        throw Error('remote_branch_resume_unsupported_in_phase1: 第一期远端分支暂不支持同任务续办，请新建任务。');
+      }
+    },
+
+    sessionRef(job) { return job.session_file || undefined; },
+    deliveryState(d) {
+      const run = live.get(String(d.target_id));
+      return [run?.workId, run?.lastSeq, run?.stopped];
+    },
+    async inspectDelivery() { return undefined; },
+    async acceptDelivery() { return 'unsupported'; },
+
+    messageContext(job) {
+      const current = store.get(job.id);
+      if (!current || current.revision !== job.revision) return { origin: { role: 'front', channel: '', project: '' } };
+      const row = store.db.prepare('SELECT origin FROM remote_runs WHERE task_id=? AND revision=?').get(job.id, job.revision);
+      if (row) return { origin: parse(row.origin) };
+      return { origin: taskOrigin(job) };
+    },
+
+    async recover() {
+      const inflight = store.db.prepare("SELECT * FROM remote_runs WHERE executor=? AND status='running'").all(executorId);
+      for (const row of inflight) {
+        const taskId = String(row.task_id), revision = Number(row.revision), workId = String(row.work_id);
+        const job = store.get(taskId);
+        if (!job || job.revision !== revision || job.status === 'cancelled' || Number(row.cancel_requested) === 1) {
+          if (Number(row.cancel_requested) === 1 || job?.status === 'cancelled') {
+            try { await callRunner('remote_cancel', { work_id: workId, reason: '重启后补发取消意图' }, { timeoutMs: 8000 }); } catch {}
+          }
+          store.db.prepare("UPDATE remote_runs SET status='cancelled',ended=?,error='A 重启前已取消或改版' WHERE task_id=? AND revision=? AND status='running'")
+            .run(Date.now(), taskId, revision);
+          continue;
+        }
+        // TaskStore.recover() marks running tasks paused(interrupted) before executor.recover().
+        // Re-queue matching in-flight remote runs so Controller.kick() cleanly re-attaches them.
+        if (job.status === 'paused' && job.pause_reason === 'interrupted') {
+          store.db.prepare("UPDATE tasks SET status='queued',pause_reason=NULL,error=NULL,updated=? WHERE id=? AND revision=? AND status='paused' AND pause_reason='interrupted'")
+            .run(Date.now(), taskId, revision);
+        }
+      }
+    },
+
+    async factory(job) {
+      if (closing) throw Error('remote_branch_executor_closed');
+      if (live.size >= entry.max_inflight) throw Error('remote_runner_max_inflight_exceeded:' + entry.id);
+
+      const priorSameRev = store.db.prepare('SELECT * FROM remote_runs WHERE task_id=? AND revision=?').get(job.id, job.revision);
+      const isReattach = !!priorSameRev && priorSameRev.status === 'running';
+      const workId = priorSameRev ? String(priorSameRev.work_id) : workIdFor(parentInstanceId, job.id);
+      const sessionRef = `${SESSION_PREFIX}${entry.id}/${targetExecutor}/${workId}`;
+      const origin = taskOrigin(job);
+      const run = {
+        job,
+        workId,
+        sessionRef,
+        origin,
+        abort: new AbortController(),
+        stopped: false,
+        lastSeq: isReattach ? Number(priorSameRev.last_event_seq || 0) : 0,
+        activeInteractions: new Map(),
+      };
+      live.set(job.id, run);
+      mkdirSync(job.cwd, { recursive: true, mode: 0o700 });
+
+      if (!isReattach) {
+        store.db.prepare(`
+          INSERT OR REPLACE INTO remote_runs(task_id,revision,executor,runner_id,work_id,last_event_seq,status,cancel_requested,offline_since,origin,started,ended,error)
+          VALUES(?,?,?,?,?,?, 'running',0,NULL,?,?,NULL,NULL)
+        `).run(job.id, job.revision, executorId, entry.id, workId, 0, JSON.stringify(origin), Date.now());
+      }
+
+      const cancelLocalInteractions = () => {
+        for (const ctrl of run.activeInteractions.values()) ctrl.abort();
+        run.activeInteractions.clear();
+      };
+
+      const spawnInteraction = item => {
+        const interactionId = String(item.interaction_id || '');
+        if (!interactionId || run.activeInteractions.has(interactionId) || run.abort.signal.aborted) return;
+        if (!interactions?.request) return;
+        const ctrl = new AbortController();
+        run.activeInteractions.set(interactionId, ctrl);
+        const combinedSignal = AbortSignal.any([run.abort.signal, ctrl.signal]);
+        void (async () => {
+          try {
+            const reply = await interactions.request(job, {
+              executor: executorId,
+              sessionRef,
+              kind: item.kind,
+              nativeRequestId: interactionId,
+              summary: String(item.summary || '远端执行器请求原生确认'),
+              choices: Array.isArray(item.choices) && item.choices.length ? item.choices : [{ id: 'cancel', label: '取消' }],
+              payload: item.payload,
+              signal: combinedSignal,
+              messageContext: { origin },
+            });
+            for (let attempt = 0; attempt < 5 && !combinedSignal.aborted; attempt++) {
+              try {
+                await callRunner('remote_reply_question', {
+                  work_id: workId,
+                  interaction_id: interactionId,
+                  decision: reply.decision,
+                  ...(reply.text !== undefined ? { text: reply.text } : {}),
+                  ...(reply.payload !== undefined ? { payload: reply.payload } : {}),
+                }, { timeoutMs: 15000, signal: combinedSignal });
+                break;
+              } catch (err) {
+                if (err?.code === 'question_stale' || err?.code === 'aborted' || err?.retryable === false) break;
+                await sleepAbortable(backoffScheduleMs[Math.min(attempt, backoffScheduleMs.length - 1)], combinedSignal);
+              }
+            }
+          } catch {
+            // Cancelled or invalidated locally (e.g. remote closed or task aborted).
+          } finally {
+            run.activeInteractions.delete(interactionId);
+          }
+        })();
+      };
+
+      const syncPendingInteractions = pendingList => {
+        if (!Array.isArray(pendingList)) return;
+        const aliveIds = new Set();
+        for (const item of pendingList) {
+          if (!item?.interaction_id) continue;
+          aliveIds.add(String(item.interaction_id));
+          spawnInteraction(item);
+        }
+        for (const [id, ctrl] of [...run.activeInteractions.entries()]) {
+          if (!aliveIds.has(id)) {
+            ctrl.abort();
+            run.activeInteractions.delete(id);
+          }
+        }
+      };
+
+      const worker = {
+        sessionFile: sessionRef,
+        appliedRevision: isReattach ? job.applied_revision : 0,
+
+        async run(events, revision) {
+          try {
+            const taskNativeOptions = readTaskNativeExecutorOptions(store, job);
+            const instruction = events.map(e => e.text).join('\n\n') || store.requirements(job.id, 0).map(e => e.text).join('\n\n');
+            const runtime = job.runtime_snapshot ? {
+              resolved_model: job.runtime_snapshot.resolved_model,
+              resolved_native_reasoning: job.runtime_snapshot.resolved_native_reasoning,
+              profile_id: job.runtime_snapshot.profile_id,
+            } : undefined;
+
+            if (isReattach) {
+              const state = await callRunner('remote_get_work_state', { work_id: workId }, { timeoutMs: 15000, signal: run.abort.signal });
+              if (state.status === 'missing') {
+                throw Error('remote_work_missing_on_reattach: 远端 runner 未找到该任务记录。');
+              }
+              syncPendingInteractions(state.pending_interactions);
+            } else {
+              let submitted = false;
+              for (let attempt = 0; !submitted && !run.abort.signal.aborted; attempt++) {
+                try {
+                  const res = await callRunner('remote_submit', {
+                    work_id: workId,
+                    parent_instance_id: parentInstanceId,
+                    parent_task_id: job.id,
+                    parent_revision: revision,
+                    executor: targetExecutor,
+                    title: job.title,
+                    instruction,
+                    native_options: taskNativeOptions,
+                    ...(runtime ? { runtime } : {}),
+                  }, { timeoutMs: 20000, signal: run.abort.signal });
+                  syncPendingInteractions(res.pending_interactions);
+                  submitted = true;
+                } catch (err) {
+                  if (run.abort.signal.aborted) throw err;
+                  if (!(err instanceof RemoteRpcError) || !err.retryable || attempt >= 4) {
+                    throw Error(String(err?.message || err));
+                  }
+                  await sleepAbortable(backoffScheduleMs[Math.min(attempt, backoffScheduleMs.length - 1)], run.abort.signal);
+                }
+              }
+            }
+
+            let consecutiveErrors = 0;
+            let offlineSince = priorSameRev?.offline_since ? Number(priorSameRev.offline_since) : null;
+            let offlineNoticed = false;
+
+            while (!run.abort.signal.aborted && !closing) {
+              let polled;
+              try {
+                polled = await callRunner('remote_poll_events', {
+                  work_id: workId,
+                  after_seq: run.lastSeq,
+                  limit: 50,
+                  wait_ms: pollWaitMs,
+                }, { timeoutMs: pollWaitMs + 5000, signal: run.abort.signal });
+                consecutiveErrors = 0;
+                if (offlineSince !== null) {
+                  offlineSince = null;
+                  offlineNoticed = false;
+                  store.db.prepare('UPDATE remote_runs SET offline_since=NULL WHERE task_id=? AND revision=?').run(job.id, revision);
+                }
+              } catch (err) {
+                if (run.abort.signal.aborted || closing) break;
+                if (err instanceof RemoteRpcError && (!err.retryable || err.code === 'auth_failed')) {
+                  const msg = err.code === 'auth_failed'
+                    ? '远端 runner 鉴权失败，已停止重试。'
+                    : String(err.message || err.code);
+                  store.db.prepare("UPDATE remote_runs SET status='failed',error=?,ended=? WHERE task_id=? AND revision=?").run(msg, Date.now(), job.id, revision);
+                  throw Error(msg);
+                }
+                const now = Date.now();
+                if (offlineSince === null) {
+                  offlineSince = now;
+                  store.db.prepare('UPDATE remote_runs SET offline_since=? WHERE task_id=? AND revision=?').run(offlineSince, job.id, revision);
+                }
+                const elapsed = now - offlineSince;
+                if (elapsed >= offlineFailMs) {
+                  const msg = '远端 runner 失联超时，任务已终止（远端状态未确认）。';
+                  store.db.prepare("UPDATE remote_runs SET status='failed',error=?,ended=? WHERE task_id=? AND revision=?").run(msg, now, job.id, revision);
+                  throw Error(msg);
+                }
+                if (elapsed >= offlineNoticeMs && !offlineNoticed) {
+                  offlineNoticed = true;
+                  try {
+                    recordBranchActivity(store.db, {
+                      eventId: `remote:offline:${job.id}:${revision}:${offlineSince}`,
+                      taskId: job.id,
+                      revision,
+                      displayText: `远端 runner（${entry.id}）暂时离线，正在重连`,
+                      action: 'progress',
+                    });
+                  } catch {}
+                  try {
+                    reportHost.report(job, sessionRef, `remote-offline:${offlineSince}`, {
+                      kind: 'progress',
+                      background: '远端执行器连接状态',
+                      message: `远端 runner（${entry.id}）暂时不可达，正在持续退避重连。`,
+                    }, undefined, { origin });
+                  } catch {}
+                }
+                const delay = backoffScheduleMs[Math.min(consecutiveErrors, backoffScheduleMs.length - 1)];
+                consecutiveErrors++;
+                await sleepAbortable(delay, run.abort.signal);
+                continue;
+              }
+
+              syncPendingInteractions(polled.pending_interactions);
+
+              for (const event of polled.events || []) {
+                run.lastSeq = Math.max(run.lastSeq, Number(event.seq));
+                store.db.prepare('UPDATE remote_runs SET last_event_seq=? WHERE task_id=? AND revision=?').run(run.lastSeq, job.id, revision);
+                if (event.kind === 'progress') {
+                  const msg = String(event.payload?.message || '').trim();
+                  if (msg) {
+                    reportHost.report(job, sessionRef, event.event_id, {
+                      kind: 'progress',
+                      background: `远端执行进展（${entry.id}）`,
+                      message: msg,
+                    }, undefined, { origin });
+                  }
+                } else if (event.kind === 'question') {
+                  if (event.payload?.interaction_id) {
+                    const stillPending = (polled.pending_interactions || []).find(p => p.interaction_id === event.payload.interaction_id);
+                    if (stillPending) spawnInteraction(stillPending);
+                  }
+                } else if (event.kind === 'interaction_closed') {
+                  const closedId = String(event.payload?.interaction_id || '');
+                  if (closedId && run.activeInteractions.has(closedId)) {
+                    run.activeInteractions.get(closedId).abort();
+                    run.activeInteractions.delete(closedId);
+                  }
+                } else if (event.kind === 'artifact') {
+                  const localFile = await fetchArtifactToLocal(job, workId, event.payload || {}, run.abort.signal);
+                  reportHost.report(job, sessionRef, event.event_id, {
+                    kind: 'artifact',
+                    background: `远端执行产物（${entry.id}）`,
+                    message: `远端执行器提交了产物文件：${localFile.name}`,
+                    candidate: {
+                      title: localFile.name,
+                      summary: `来自远端 runner（${entry.id}）的 ${localFile.format} 产物（${localFile.size} 字节）`,
+                      format: localFile.format,
+                      source_path: localFile.path,
+                    },
+                  }, undefined, { origin });
+                } else if (event.kind === 'completed') {
+                  cancelLocalInteractions();
+                  const text = String(event.payload?.message || '').trim();
+                  store.db.prepare("UPDATE remote_runs SET status='completed',ended=? WHERE task_id=? AND revision=?").run(Date.now(), job.id, revision);
+                  return text || '远端执行已完成。';
+                } else if (event.kind === 'failed' || event.kind === 'cancelled' || event.kind === 'interrupted') {
+                  cancelLocalInteractions();
+                  const errText = String(event.payload?.error || event.payload?.message || `远端执行状态：${event.kind}`);
+                  store.db.prepare('UPDATE remote_runs SET status=?,error=?,ended=? WHERE task_id=? AND revision=?').run(event.kind, errText, Date.now(), job.id, revision);
+                  throw Error(errText);
+                }
+              }
+
+              // Fallback when re-attaching after terminal event already passed cursor
+              if (TERMINAL_STATUSES.has(polled.status) && !(polled.events || []).length) {
+                const state = await callRunner('remote_get_work_state', { work_id: workId }, { timeoutMs: 10000, signal: run.abort.signal });
+                cancelLocalInteractions();
+                if (state.status === 'completed') {
+                  store.db.prepare("UPDATE remote_runs SET status='completed',ended=? WHERE task_id=? AND revision=?").run(Date.now(), job.id, revision);
+                  return String(state.result_text || '远端执行已完成。');
+                }
+                const errText = String(state.error || `远端执行状态：${state.status}`);
+                store.db.prepare('UPDATE remote_runs SET status=?,error=?,ended=? WHERE task_id=? AND revision=?').run(state.status, errText, Date.now(), job.id, revision);
+                throw Error(errText);
+              }
+            }
+            throw Error('remote_branch_aborted');
+          } finally {
+            cancelLocalInteractions();
+            run.stopped = true;
+          }
+        },
+
+        async abort() {
+          run.abort.abort();
+          cancelLocalInteractions();
+          store.db.prepare('UPDATE remote_runs SET cancel_requested=1 WHERE task_id=? AND revision=?').run(job.id, job.revision);
+          for (let attempt = 0; attempt < 3; attempt++) {
+            try {
+              await callRunner('remote_cancel', { work_id: workId, reason: '上级取消或暂停任务' }, { timeoutMs: 8000 });
+              break;
+            } catch (err) {
+              if (err instanceof RemoteRpcError && !err.retryable) break;
+              await new Promise(r => setTimeout(r, 300).unref());
+            }
+          }
+        },
+
+        async verifyStopped() {
+          try {
+            const state = await callRunner('remote_get_work_state', { work_id: workId }, { timeoutMs: 5000 });
+            return (TERMINAL_STATUSES.has(state.status) || state.status === 'missing') && (state.active_children || 0) === 0;
+          } catch {
+            return false;
+          }
+        },
+
+        dispose() {
+          run.abort.abort();
+          cancelLocalInteractions();
+          run.stopped = true;
+          if (live.get(job.id) === run) live.delete(job.id);
+        },
+      };
+      return worker;
+    },
+
+    async close() {
+      closing = true;
+      for (const run of live.values()) run.abort.abort();
+      live.clear();
+    },
+  };
+
+  return adapter;
+}

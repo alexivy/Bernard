@@ -85,34 +85,42 @@ test('scope switching only briefly waits for hung post-settle maintenance',async
  finally{await runner.close();}
 });
 
-test('default finalization grace accommodates a bounded settle hook after agent_end',async()=>{
- const root=mkdtempSync(join(tmpdir(),'main-pi-settle-hook-')),script=join(root,'native.mjs');
- writeFileSync(script,`import{createInterface}from'node:readline';const emit=x=>console.log(JSON.stringify(x));createInterface({input:process.stdin}).on('line',line=>{const x=JSON.parse(line);emit({type:'response',id:x.id,success:true,data:{sessionId:'s',sessionFile:'f'}});if(x.type==='prompt'){emit({type:'agent_start'});emit({type:'agent_end',messages:[{role:'assistant',stopReason:'stop',content:[{type:'text',text:'after hook'}]}]});setTimeout(()=>emit({type:'agent_settled'}),2200);}});`);
+test('pre-prompt compaction pauses prompt acceptance timeout and completes without retiring Pi',async()=>{
+ const root=mkdtempSync(join(tmpdir(),'main-pi-pre-compact-')),script=join(root,'native.mjs'),pids=join(root,'pids');
+ writeFileSync(script,`import{createInterface}from'node:readline';import{appendFileSync}from'node:fs';appendFileSync(${JSON.stringify(pids)},process.pid+'\\n');const emit=x=>console.log(JSON.stringify(x));createInterface({input:process.stdin}).on('line',line=>{const x=JSON.parse(line);if(x.type==='get_state'){emit({type:'response',id:x.id,success:true,data:{sessionId:'s',sessionFile:'f'}});return;}if(x.type==='prompt'){emit({type:'compaction_start',reason:'threshold'});setTimeout(()=>{emit({type:'compaction_end',reason:'threshold',result:{summary:'ok'},aborted:false,willRetry:false});emit({type:'response',id:x.id,command:'prompt',success:true,data:{disposition:'started'}});setTimeout(()=>{emit({type:'agent_start'});emit({type:'agent_end',messages:[{role:'assistant',stopReason:'stop',content:[{type:'text',text:'after pre-compaction'}]}]});emit({type:'agent_settled'});},5);},260);}});`);
+ const phases:any[]=[],runner=new MainPi({command:[process.execPath,script],cwd:root,env:process.env,resume:()=>undefined,save:()=>{},acceptTimeoutMs:120,observe:(event:any)=>phases.push(event)});
+ try{
+  assert.equal(await runner.run({message:'run'},()=>{}),'after pre-compaction');
+  assert.equal(readFileSync(pids,'utf8').trim().split('\n').length,1);
+  assert.deepEqual(phases.filter(e=>!e.phase.startsWith('post_settle_')).map(e=>e.phase),['prompt_sent','compaction_start','compaction_end','prompt_ack','agent_start','agent_end','agent_settled']);
+ }finally{await runner.close();}
+});
+
+test('a lost prompt ACK after compaction_end re-arms acceptance timeout and retires Pi',async()=>{
+ const root=mkdtempSync(join(tmpdir(),'main-pi-compact-lost-ack-')),script=join(root,'native.mjs'),pids=join(root,'pids');
+ writeFileSync(script,`import{createInterface}from'node:readline';import{appendFileSync}from'node:fs';appendFileSync(${JSON.stringify(pids)},process.pid+'\\n');const emit=x=>console.log(JSON.stringify(x));createInterface({input:process.stdin}).on('line',line=>{const x=JSON.parse(line);if(x.type==='get_state'){emit({type:'response',id:x.id,success:true,data:{sessionId:'s',sessionFile:'f'}});return;}if(x.type==='prompt'&&x.message==='lose-after-compact'){emit({type:'compaction_start',reason:'threshold'});setTimeout(()=>{emit({type:'compaction_end',reason:'threshold',result:{summary:'ok'},aborted:false,willRetry:false});},180);return;}emit({type:'response',id:x.id,command:x.type,success:true,data:{disposition:'started'}});if(x.type==='prompt'){emit({type:'agent_start'});emit({type:'agent_end',messages:[{role:'assistant',stopReason:'stop',content:[{type:'text',text:'recovered'}]}]});emit({type:'agent_settled'});}});`);
+ const runner=new MainPi({command:[process.execPath,script],cwd:root,env:process.env,resume:()=>undefined,save:()=>{},acceptTimeoutMs:120});
+ try{
+  const started=Date.now();
+  await assert.rejects(runner.run({message:'lose-after-compact'},()=>{}),/main_acceptance_unknown/);
+  assert(Date.now()-started>=270,'prompt timer should pause during compaction and expire after compaction_end');
+  assert.equal(await runner.run({message:'next'},()=>{}),'recovered');
+  const processes=readFileSync(pids,'utf8').trim().split('\n');assert.equal(processes.length,2);assert.notEqual(processes[0],processes[1]);
+ }finally{await runner.close();}
+});
+
+test('post-turn retry backoff, continuation, and post-turn compaction settle without retirement',async()=>{
+ const root=mkdtempSync(join(tmpdir(),'main-pi-post-turn-')),script=join(root,'native.mjs'),pids=join(root,'pids');
+ writeFileSync(script,`import{createInterface}from'node:readline';import{appendFileSync}from'node:fs';appendFileSync(${JSON.stringify(pids)},process.pid+'\\n');const emit=x=>console.log(JSON.stringify(x));createInterface({input:process.stdin}).on('line',line=>{const x=JSON.parse(line);emit({type:'response',id:x.id,success:true,data:{sessionId:'s',sessionFile:'f'}});if(x.type==='prompt'){emit({type:'agent_start'});emit({type:'agent_end',messages:[{role:'assistant',stopReason:'error',errorMessage:'transient',content:[]}]});emit({type:'auto_retry_start',attempt:1,maxAttempts:3,delayMs:100});setTimeout(()=>{emit({type:'agent_start'});emit({type:'auto_retry_end',success:true,attempt:1});emit({type:'agent_end',messages:[{role:'assistant',stopReason:'stop',content:[{type:'text',text:'after retry and compact'}]}]});emit({type:'compaction_start',reason:'threshold'});setTimeout(()=>{emit({type:'compaction_end',reason:'threshold',result:{summary:'ok'},aborted:false,willRetry:false});emit({type:'agent_settled'});},120);},120);}});`);
  const runner=new MainPi({command:[process.execPath,script],cwd:root,env:process.env,resume:()=>undefined,save:()=>{}});
- try{assert.equal(await runner.run({message:'run'},()=>{}),'after hook');}
+ try{assert.equal(await runner.run({message:'run'},()=>{}),'after retry and compact');assert.equal(readFileSync(pids,'utf8').trim().split('\n').length,1);}
  finally{await runner.close();}
 });
 
-test('agent_end without agent_settled expires finalization grace and retires the child',async()=>{
- const root=mkdtempSync(join(tmpdir(),'main-pi-grace-')),script=join(root,'native.mjs');
- writeFileSync(script,`import{createInterface}from'node:readline';const emit=x=>console.log(JSON.stringify(x));createInterface({input:process.stdin}).on('line',line=>{const x=JSON.parse(line);emit({type:'response',id:x.id,success:true,data:{sessionId:'s',sessionFile:'f'}});if(x.type==='prompt'){emit({type:'agent_start'});emit({type:'agent_end',messages:[{role:'assistant',stopReason:'stop',content:[{type:'text',text:'unsettled'}]}]});}});`);
- const phases:any[]=[],runner=new MainPi({command:[process.execPath,script],cwd:root,env:process.env,resume:()=>undefined,save:()=>{},finalizationGraceMs:60,observe:(event:any)=>phases.push(event)});
- try{const started=Date.now();await assert.rejects(Promise.race([runner.run({message:'run'},()=>{}),delay(400).then(()=>{throw Error('grace did not expire');})]),/main_settlement_unknown/);assert(Date.now()-started>=55);assert.deepEqual(phases.filter(e=>['agent_end','retire_start','child_exit'].includes(e.phase)).map(e=>e.phase),['agent_end','retire_start','child_exit']);}
- finally{await runner.close();}
-});
-
-test('an acknowledged explicit abort starts finalization grace when Pi emits no final events',async()=>{
- const root=mkdtempSync(join(tmpdir(),'main-pi-abort-grace-')),script=join(root,'native.mjs');
- writeFileSync(script,`import{createInterface}from'node:readline';const emit=x=>console.log(JSON.stringify(x));createInterface({input:process.stdin}).on('line',line=>{const x=JSON.parse(line);emit({type:'response',id:x.id,success:true,data:{sessionId:'s',sessionFile:'f'}});if(x.type==='prompt')emit({type:'agent_start'});});`);
- const phases:any[]=[],runner=new MainPi({command:[process.execPath,script],cwd:root,env:process.env,resume:()=>undefined,save:()=>{},finalizationGraceMs:60,observe:(event:any)=>phases.push(event)});
- try{const running=runner.run({message:'run'},()=>{});await until(()=>phases.some(event=>event.phase==='agent_start'));await runner.control({type:'abort'});await assert.rejects(Promise.race([running,delay(400).then(()=>{throw Error('abort grace did not expire');})]),/main_settlement_unknown/);assert.deepEqual(phases.filter(e=>['retire_start','child_exit'].includes(e.phase)).map(e=>e.phase),['retire_start','child_exit']);}
- finally{await runner.close();}
-});
-
-test('a rejected explicit abort does not arm finalization grace',async()=>{
+test('a rejected explicit abort lets the running turn complete without retiring Pi',async()=>{
  const root=mkdtempSync(join(tmpdir(),'main-pi-abort-rejected-')),script=join(root,'native.mjs');
  writeFileSync(script,`import{createInterface}from'node:readline';const emit=x=>console.log(JSON.stringify(x));createInterface({input:process.stdin}).on('line',line=>{const x=JSON.parse(line);if(x.type==='abort'){emit({type:'response',id:x.id,success:false,error:'abort_rejected'});return;}emit({type:'response',id:x.id,success:true,data:{sessionId:'s',sessionFile:'f'}});if(x.type==='prompt'){emit({type:'agent_start'});setTimeout(()=>{emit({type:'agent_end',messages:[{role:'assistant',stopReason:'stop',content:[{type:'text',text:'continued'}]}]});emit({type:'agent_settled'});},140);}});`);
- const phases:any[]=[],runner=new MainPi({command:[process.execPath,script],cwd:root,env:process.env,resume:()=>undefined,save:()=>{},finalizationGraceMs:60,observe:(event:any)=>phases.push(event)});
+ const phases:any[]=[],runner=new MainPi({command:[process.execPath,script],cwd:root,env:process.env,resume:()=>undefined,save:()=>{},observe:(event:any)=>phases.push(event)});
  try{const running=runner.run({message:'run'},()=>{});await until(()=>phases.some(event=>event.phase==='agent_start'));await assert.rejects(runner.control({type:'abort'}),/main_command_rejected/);assert.equal(await running,'continued');assert.equal(phases.some(event=>event.phase==='retire_start'),false);}
  finally{await runner.close();}
 });
@@ -120,7 +128,7 @@ test('a rejected explicit abort does not arm finalization grace',async()=>{
 test('a slow model is not retired before final agent_end',async()=>{
  const root=mkdtempSync(join(tmpdir(),'main-pi-slow-')),script=join(root,'native.mjs'),pids=join(root,'pids');
  writeFileSync(script,`import{createInterface}from'node:readline';import{appendFileSync}from'node:fs';appendFileSync(${JSON.stringify(pids)},process.pid+'\\n');const emit=x=>console.log(JSON.stringify(x));createInterface({input:process.stdin}).on('line',line=>{const x=JSON.parse(line);emit({type:'response',id:x.id,success:true,data:{sessionId:'s',sessionFile:'f'}});if(x.type==='prompt'){emit({type:'agent_start'});setTimeout(()=>{emit({type:'agent_end',messages:[{role:'assistant',stopReason:'stop',content:[{type:'text',text:'slow result'}]}]});emit({type:'agent_settled'});},140);}});`);
- const runner=new MainPi({command:[process.execPath,script],cwd:root,env:process.env,resume:()=>undefined,save:()=>{},finalizationGraceMs:30});
+ const runner=new MainPi({command:[process.execPath,script],cwd:root,env:process.env,resume:()=>undefined,save:()=>{}});
  try{assert.equal(await runner.run({message:'run'},()=>{}),'slow result');assert.equal(readFileSync(pids,'utf8').trim().split('\n').length,1);}
  finally{await runner.close();}
 });

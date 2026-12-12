@@ -1,5 +1,5 @@
 import {
-  useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore,
+  useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore,
   type CSSProperties, type FormEvent,
 } from 'react';
 import { flushSync } from 'react-dom';
@@ -8,7 +8,7 @@ import {
   type AppendMessage, type ThreadMessageLike,
 } from '@assistant-ui/react';
 import { consumeStartupToken, createChatClient, mainStatus, MAX_INPUT_LENGTH, MAX_MESSAGES, shouldSubmitOnEnter, WEB_INPUT_ACCEPT,
-  type ChatClient, type ChatMessage, type ChatState, type ExecutionRecord } from './client.mjs';
+  type ChatClient, type ChatMessage, type ChatState, type ExecutionRecord, type RunActivity } from './client.mjs';
 import { artifactReference, MarkdownMessage } from './markdown';
 import { ArtifactReader, Icon } from './artifacts';
 import { BranchActivity } from './branch-activity';
@@ -44,6 +44,21 @@ function PhaseAge({since}:{since:string}) {
   const seconds=Math.floor((now-Date.parse(since))/1000);
   return Number.isFinite(seconds)&&seconds>=1?<small aria-label="当前阶段耗时">本阶段已用 {seconds} 秒</small>:null;
 }
+function MainTrace({trace}:{trace:NonNullable<RunActivity['trace']>}){
+  const [open,setOpen]=useState(false),id=useId();
+  if(!trace.length)return null;
+  const failed=trace.filter(step=>step.state==='failed').length,running=trace.filter(step=>step.state==='running').length;
+  const clock=(value?:string)=>{const date=value?new Date(value):undefined;return date&&!Number.isNaN(date.getTime())?new Intl.DateTimeFormat('zh-CN',{hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false}).format(date):'';};
+  const mark={running:'…',succeeded:'✓',failed:'✕'} as const,word={running:'进行中',succeeded:'已完成',failed:'未完成'} as const;
+  return <>
+    <button type="button" className="main-trace-toggle" aria-expanded={open} aria-controls={id} onClick={()=>setOpen(!open)}>
+      <span aria-hidden="true">{open?'⌄':'›'}</span>{trace.length} 步{running?` · ${running} 进行中`:''}{failed?` · ${failed} 未完成`:''}
+    </button>
+    {open&&<ol id={id} className="main-trace" aria-label="main 本次工具调用">{trace.map((step,index)=><li key={index}>
+      <span className="trace-mark" aria-hidden="true">{mark[step.state]}</span><span className="trace-name" title={step.name} dir="auto">{step.name}</span>
+      <span className="trace-state">{word[step.state]}</span><span className="trace-time">{clock(step.started_at)}</span></li>)}</ol>}
+  </>;
+}
 function timeLabel(value: string) {
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return '';
@@ -71,10 +86,9 @@ function ExecutionTrace({ activity }: { activity: ExecutionRecord }) {
   </div>;
 }
 
-type HandoffChoice={request_id:string;index:number;name:string};
-function Message({ message, client, allowRetry, selectAttachment, openArtifact, openDocument, selectRange, rangeSelected }: {
+function Message({ message, client, allowRetry, openArtifact, openDocument, selectRange, rangeSelected }: {
   message: ChatMessage; client: ChatClient; allowRetry: boolean;
-  selectAttachment?: (choice:HandoffChoice)=>void; openArtifact: (id: string, revision?: number) => void;openDocument:(id:string,revision:number)=>void;
+  openArtifact: (id: string, revision?: number) => void;openDocument:(id:string,revision:number)=>void;
   selectRange?:()=>void;rangeSelected?:boolean;
 }) {
   const isUser = message.role === 'user';
@@ -89,8 +103,6 @@ function Message({ message, client, allowRetry, selectAttachment, openArtifact, 
       {message.truncated && <p className="window-note">内容过长，当前显示前段</p>}
     </div>}
     {isUser&&message.attachments?.length&&message.requestId?<SentAttachments requestId={message.requestId} files={message.attachments}/>:null}
-    {isUser&&message.requestId&&selectAttachment&&message.attachments?.map(file=><button type="button" className="text-button" key={file.index}
-      onClick={()=>selectAttachment({request_id:message.requestId!,index:file.index,name:file.name})}>选作随单附件：{file.name}</button>)}
     {isUser && message.readingContext && <button className="message-reading-context" title="打开发送时的固定阅读版本"
       onClick={() => {const context=message.readingContext!;if(context.kind==='document')openDocument(context.documentId,context.revision);else openArtifact(context.artifactId,context.revision);}}>
       <Icon name="doc" />{message.readingContext.title || (message.readingContext.kind==='artifact'?'方案':'文档')} · {message.readingContext.kind==='artifact'?'v':'r'}{message.readingContext.revision}
@@ -160,10 +172,7 @@ export function Chat({ state, client }: { state: ChatState; client: ChatClient }
   const backendReady = state.connection?.connected !== false
     && !['unavailable', 'reconnecting'].includes(String(state.connection?.status ?? ''));
   const hasFiles=state.attachmentFiles.length>0,privatePending=state.pending.some(item=>item.privateInput);
-  const [handoff,setHandoff]=useState<HandoffChoice[]>([]);
-  useEffect(()=>{setHandoff([]);},[state.attachmentScope,state.instanceId]);
-  const wantsHandoff=handoff.length>0||hasFiles;
-  const canSend = ((hasFiles||wantsHandoff)?state.attachmentsEnabled&&!state.pending.length&&(!wantsHandoff||!!state.draft.trim()):Boolean(state.draft.trim())) && !state.posting && online && backendReady && !state.restoreBlocked
+  const canSend = (hasFiles?state.attachmentsEnabled&&!state.pending.length:Boolean(state.draft.trim())) && !state.posting && online && backendReady && !state.restoreBlocked
     && !unknown && !privatePending && !state.unsettledSend && (!state.documentReceipt||['committed','rejected'].includes(state.documentReceipt.status)) && state.draft.trim().length <= MAX_INPUT_LENGTH;
   useEffect(() => {
     if (libraryOpen) return;
@@ -240,15 +249,15 @@ export function Chat({ state, client }: { state: ChatState; client: ChatClient }
   async function send(event?: FormEvent) {
     event?.preventDefault();
     if (!canSend) return;
-    const submission = wantsHandoff?client.submitAttachments(handoff.map(({request_id,index})=>({request_id,index}))):client.submit();
+    const submission = hasFiles?client.submitAttachments():client.submit();
     await latest();
-    if(await submission)setHandoff([]);
+    await submission;
     input.current?.focus();
   }
   const networkLabel = state.network === 'offline' ? '网络已断开'
     : state.network === 'disconnected' ? '正在重新连接'
       : !backendReady ? 'Bernard 暂未连接' : '';
-  const sendTitle=!backendReady?'Bernard 暂未连接，连接恢复后可发送。':wantsHandoff&&!state.draft.trim()?'请先说明要交办的工作。':undefined;
+  const sendTitle=!backendReady?'Bernard 暂未连接，连接恢复后可发送。':undefined;
   const constrainSplit = (value: number) => setSplit(Math.max(30, Math.min(55, value)));
   const planToggleLabel = state.readerOpen ? '收起文档工作区' : '打开文档工作区';
 
@@ -258,7 +267,7 @@ export function Chat({ state, client }: { state: ChatState; client: ChatClient }
       <header className="chat-header">
         <div className="identity"><img className="wordmark small" src="/assets/bernard-mark.svg" alt="" /><h1>Bernard</h1><span className="main-label" dir="auto">{state.instanceName || DEFAULT_INSTANCE_NAME}</span></div>
         <div className="header-tools">
-          <BranchActivity open={branchOpen} onOpenChange={setBranchOpen} />
+          <BranchActivity open={branchOpen} onOpenChange={setBranchOpen} tick={state.branchTick} live={!!state.stream.epoch} />
           <button className="toolbar-button plan-button" ref={planToggle} type="button" data-library-toggle data-state={state.readerOpen?'active':'idle'}
             aria-label={planToggleLabel} title={planToggleLabel} aria-controls="artifact-reader" aria-expanded={state.readerOpen}
             onClick={toggleReader}><Icon name="books" /></button>
@@ -291,8 +300,7 @@ export function Chat({ state, client }: { state: ChatState; client: ChatClient }
                   return source ? <Message message={source} client={client} openArtifact={openArtifact} openDocument={openDocument}
                     allowRetry={online && backendReady && !state.posting && (!running || phase === 'background_processing')}
                     selectRange={range!==null&&selectableIndex>=0?()=>setRange(current=>!current||!current.startId?{startId:source.id,endId:source.id}:{startId:current.startId,endId:source.id}):undefined}
-                    rangeSelected={!!normalizedRange&&selectableIndex>=normalizedRange.start&&selectableIndex<=normalizedRange.end}
-                    selectAttachment={state.attachmentsEnabled&&!privatePending?choice=>setHandoff(previous=>previous.length>=4||previous.some(item=>item.request_id===choice.request_id&&item.index===choice.index)?previous:[...previous,choice]):undefined} /> : null;
+                    rangeSelected={!!normalizedRange&&selectableIndex>=normalizedRange.start&&selectableIndex<=normalizedRange.end} /> : null;
                 }}</ThreadPrimitive.Messages>
                 {state.messages.length >= MAX_MESSAGES && <p className="window-note">当前显示 {MAX_MESSAGES} 条消息</p>}
                 <div aria-hidden="true" data-last-message={messages.at(-1)?.id} />
@@ -307,12 +315,11 @@ export function Chat({ state, client }: { state: ChatState; client: ChatClient }
               {state.stream.current?.activity&&<span className="main-activity-line" tabIndex={0} title={state.stream.current.activity.display_text}
                 aria-label={`当前活动：${state.stream.current.activity.display_text}`}>{state.stream.current.activity.display_text}</span>}
               {running && state.stream.current && <PhaseAge since={state.stream.current.created_at} />}
+              {state.stream.current?.trace&&<MainTrace trace={state.stream.current.trace}/>}
             </div>}
             <form className="composer" onSubmit={event => { void send(event); }}>
               {state.draftSnapshotCandidate?<div className="composer-reading draft" role="group" aria-label="下一条消息的一次性草稿快照"><Icon name="doc"/><span className="reading-title">草稿快照 · 仅下一条</span><span>{state.unsettledSend?'frozen':'armed'}</span><button className="reading-remove" type="button" disabled={!!state.unsettledSend} aria-label="移除草稿快照" onClick={client.disarmDraftSnapshot}>×</button></div>:context&&state.readingReferenceEnabled?<div className="composer-reading" role="group" aria-label="本条消息的固定阅读版本"><Icon name="doc"/><span className="reading-title" title={context.title}>{context.title}</span><span>{state.document?'r':'v'}{state.activeSelection?.exactRevision??context.revision}</span><button className="reading-remove" type="button" aria-label="移除本条消息的固定阅读版本" onClick={client.removeReadingSelection}>×</button></div>:context?<button className="reading-restore" type="button" onClick={client.includeReadingSelection}>添加当前 exact {state.document?'revision':'artifact version'}</button>:null}
               <DraftAttachments files={state.attachmentFiles} locked={privatePending} onRemove={client.removeAttachment}/>
-              {handoff.map(item=><button className="text-button" type="button" key={`${item.request_id}:${item.index}`} disabled={privatePending}
-                onClick={()=>setHandoff(previous=>previous.filter(choice=>choice!==item))}>移除随单选择：{item.name}</button>)}
               <div className="composer-input-row">
                 <input ref={chooser} type="file" multiple accept={WEB_INPUT_ACCEPT} hidden onChange={event=>{
                   addFiles(Array.from(event.currentTarget.files??[]));event.currentTarget.value='';

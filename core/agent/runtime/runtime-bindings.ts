@@ -1,7 +1,7 @@
 import {existsSync,lstatSync,readFileSync,realpathSync} from 'node:fs';
 import {join,resolve} from 'node:path';
 import type {TaskStore,Job} from '../src/store.ts';
-import {parseProjectedRuntimeCatalog,parseRuntimeSnapshot,resolveRuntimeSnapshot,validateRuntimeRequest,type RuntimeRequest,type RuntimeSnapshot} from './runtime-profiles.ts';
+import {parseProjectedRuntimeCatalog,parseRuntimeSnapshot,resolveRemoteRuntimeSnapshot,resolveRuntimeSnapshot,validateRuntimeRequest,type RuntimeRequest,type RuntimeSnapshot} from './runtime-profiles.ts';
 
 function install(store:TaskStore){
  store.db.exec(`CREATE TABLE IF NOT EXISTS runtime_admission_snapshots(
@@ -19,6 +19,10 @@ function projectedCatalog(root:string){
  return parseProjectedRuntimeCatalog(value);
 }
 export function resolveRequestedRuntime(store:TaskStore,operationId:string,executor:string,request:RuntimeRequest|undefined,bindingRevision:number):RuntimeSnapshot|undefined{
+ if(executor.startsWith('remote:')){
+  if(request===undefined)return undefined;
+  return resolveRemoteRuntimeSnapshot(request,executor,{binding_revision:bindingRevision,operation_revision:operationId});
+ }
  let catalog;
  try{catalog=projectedCatalog(store.projectCwd);}
  catch(error){if(request===undefined&&(error as Error).message==='runtime_catalog_missing')return undefined;throw error;}

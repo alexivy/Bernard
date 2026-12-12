@@ -52,8 +52,8 @@ test('the actual chat renders through assistant-ui provider/message contexts and
     const withUpload = renderToString(createElement(Chat, { state: { ...state,
       attachmentFiles: [new File(['synthetic'], 'upload.md', { type: 'text/markdown' })], attachmentsEnabled: true }, client }));
     assert.match(withUpload, /aria-label="待发送附件"/);
-    assert.doesNotMatch(withUpload, /允许将本次上传件随明确交办转交|发送后，图片和必要的文档文本|请说明要交办的工作|type="checkbox"/);
-    assert.match(withUpload, /<button class="send-button"[^>]*disabled=""[^>]*title="请先说明要交办的工作。"/);
+    assert.doesNotMatch(withUpload, /选作随单附件|允许将本次上传件随明确交办转交|发送后，图片和必要的文档文本|请说明要交办的工作|type="checkbox"/);
+    assert.match(withUpload, /<button class="send-button" type="submit" aria-label="发送消息">/);
     const current = { request_id: 'synthetic-user', execution_id: 'synthetic-user', message_id: 'assistant:synthetic-user',
       state: 'background_processing', activity_visible: true, created_at: '2026-01-01T00:00:00Z', input_version: 1, body_version: 0,
       draft: 'UNPUBLISHED', tools: [{ name: 'PRIVATE-TOOL' }], progress: { text: 'RAW-PROGRESS' } };
@@ -95,12 +95,12 @@ test('the actual chat renders through assistant-ui provider/message contexts and
 test('active Branch rows render latest A and B with frozen runtime metadata and safe empty states',async()=>{
   const vite=await createServer({configFile:false,root:fileURLToPath(new URL('.',import.meta.url)),server:{middlewareMode:true,hmr:false,ws:false,watch:null},appType:'custom',optimizeDeps:{noDiscovery:true}});
   try{
-    const {BranchActivityList,branchWatchKeys}=await vite.ssrLoadModule('/branch-activity.tsx');
+    const {BranchActivityList}=await vite.ssrLoadModule('/branch-activity.tsx');
     const event=(category,text,id,order)=>({category,visibility:'current_user',event_id:id,order,revision:3,branch_id:'00000000-0000-4000-8000-000000000003',instance_id:'synthetic-instance',display_text:text,created_at:'2026-01-01T00:00:00Z',...(category==='activity'?{action:'progress'}:{})});
-    const rows=[{key:'00000000-0000-4000-8000-000000000003.3.ABCDEFGHIJKLMNOPQRSTUV',title:'Synthetic Branch',status:'running',runtime:{executor:'claude-code',model:'claude-opus-synthetic',reasoning:'high',reasoning_semantics:'frozen_configured'},latest:{activity:event('activity','正在核对实现','activity:1',7),human_text:event('human_text','已批准的人类正文','human:1',9)}},
-      {key:'00000000-0000-4000-8000-000000000004.1.ABCDEFGHIJKLMNOPQRSTUV',title:'Unknown runtime',status:'running',runtime:{executor:'unknown',model:'not reported',reasoning:'not reported',reasoning_semantics:'not_reported'},latest:{activity:null,human_text:null}}];
-    assert.equal(branchWatchKeys(Array.from({length:30},(_,index)=>({...rows[0],key:`00000000-0000-4000-8000-${String(index).padStart(12,'0')}.3.ABCDEFGHIJKLMNOPQRSTUV`}))).split(',').length,24);
-    const html=renderToString(createElement(BranchActivityList,{rows})).replaceAll('<!-- -->','');
+    const rows=[{key:'00000000-0000-4000-8000-000000000003.3.ABCDEFGHIJKLMNOPQRSTUV',title:'Synthetic Branch',display_state:'running',started_at:'2026-01-01T00:00:00Z',ended_at:null,domain_phase:null,runtime:{executor:'claude-code',model:'claude-opus-synthetic',reasoning:'high',reasoning_semantics:'frozen_configured'},latest:{activity:event('activity','正在核对实现','activity:1',7),human_text:event('human_text','已批准的人类正文','human:1',9)}},
+      {key:'00000000-0000-4000-8000-000000000004.1.ABCDEFGHIJKLMNOPQRSTUV',title:'Unknown runtime',display_state:'running',started_at:null,ended_at:null,domain_phase:null,runtime:{executor:'unknown',model:'not reported',reasoning:'not reported',reasoning_semantics:'not_reported'},latest:{activity:null,human_text:null}}];
+    const html=renderToString(createElement(BranchActivityList,{rows,now:Date.parse('2026-01-01T00:01:05Z')})).replaceAll('<!-- -->','');
+    assert.match(html,/已运行 1分05秒/);assert.match(html,/已运行 —|—/);
     assert.match(html,/Synthetic Branch/);assert.match(html,/claude-code/);assert.match(html,/claude-opus-synthetic/);assert.match(html,/high · frozen configured/);
     assert.match(html,/class="branch-summary activity-summary"[^>]*tabindex="0"[^>]*title="正在核对实现"[^>]*aria-label="最新活动：正在核对实现"[^>]*>正在核对实现<\/span>/);
     assert.match(html,/class="branch-summary human-summary"[^>]*tabindex="0"[^>]*title="已批准的人类正文"[^>]*aria-label="最新回复：已批准的人类正文"[^>]*>已批准的人类正文<\/span>/);

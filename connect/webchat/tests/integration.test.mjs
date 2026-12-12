@@ -84,12 +84,17 @@ test('branch activity reports explicit unknown and not reported runtime fields w
   const root=mkdtempSync(join(tmpdir(),'bernard-webchat-runtime-missing-')),store=new TaskStore(join(root,'tasks.sqlite'),root,root),{db}=store;
   try{
     db.exec(`CREATE TABLE main_turns(id TEXT PRIMARY KEY,route TEXT,kind TEXT,payload TEXT,status TEXT,created INTEGER,approved INTEGER DEFAULT 0);
-      CREATE TABLE execution_contexts(id TEXT PRIMARY KEY,ended INTEGER,mode TEXT,run_status TEXT,origin TEXT);`);
+      CREATE TABLE execution_contexts(id TEXT PRIMARY KEY,ended INTEGER,mode TEXT,run_status TEXT,origin TEXT);
+      CREATE TABLE IF NOT EXISTS execution_tasks(context_id TEXT,task_id TEXT,revision INTEGER,PRIMARY KEY(context_id,task_id,revision));`);
     const [task]=store.dispatch([{op:'start',title:'Missing runtime',instruction:'Synthetic requirement'}]);
-    db.prepare('INSERT INTO task_origins VALUES(?,?)').run(task.id,JSON.stringify({role:'front',project:'bernard',channel:'webchat:bernard'}));
+    const front={role:'front',project:'bernard',channel:'webchat:bernard'},subject='c'.repeat(64);
+    db.prepare('INSERT INTO task_origins VALUES(?,?)').run(task.id,JSON.stringify(front));
+    db.prepare("INSERT INTO execution_contexts(id,mode,origin) VALUES('ctx-missing','user',?)").run(JSON.stringify(front));
+    db.prepare("INSERT INTO main_turns(id,route,kind,payload,status,created) VALUES('ctx-missing','webchat:bernard','prompt',?,'delivered',1)").run(JSON.stringify({webSubject:subject}));
+    db.prepare('INSERT INTO execution_tasks VALUES(?,?,?)').run('ctx-missing',task.id,task.revision);
     assert(store.claim(task.id,task.revision));
-    const read=createBranchActivity(db,()=>[{id:task.id,revision:task.revision}],()=>false);
-    const row=read({project:'bernard',channel:'webchat:bernard',session:'synthetic-session'},true,[]).rows[0];
+    const read=createBranchActivity(db,()=>false);
+    const row=read({project:'bernard',channel:'webchat:bernard',session:'synthetic-session',subject},true,[]).rows[0];
     assert.deepEqual(row.runtime,{executor:'unknown',model:'not reported',reasoning:'not reported',reasoning_semantics:'not_reported'});
   }finally{store.close();}
 });
@@ -105,7 +110,7 @@ test('branch activity uses live work and separately approved same-source text, w
   const runner={async state(){return {};},async control(){return {};},async close(){},async run(){if(turnInfo.mode==='user')return mockMainPublication(ingress,binding,'Task accepted');reviewStarted=true;await review.promise;return mockMainPublication(ingress,binding,'Approved task update');}};
   const ingress=new MainIngress({root,db,token,project:owner.project,routes:[{channel:owner.channel,origin:owner.channel,delivery:'catalog'}],webInput:{authority:()=>({subject})},runner,prepare(_r,_p,turn){turnInfo=turn;binding=turn.execution;ingress.executionContexts.assembled(binding.id,'fixture-main',binding.id,true);},async deliver(){throw Error('not a catalog delivery');}});
   const controller=new Controller(store,()=>worker.promise,1);
-  ingress.setBranchActivity(createBranchActivity(db,()=>controller.executingTasks(),()=>waiting));
+  ingress.setBranchActivity(createBranchActivity(db,()=>waiting));
   const native=createServer(socket=>{socket.on('error',()=>{});const first=createInterface({input:socket});first.once('line',line=>{first.close();ingress.attach(socket,JSON.parse(line));});});
   await new Promise(resolve=>native.listen(path,resolve));
   let config={project:owner.project,channel:owner.channel,broker_socket:path,ingress_token:token};
@@ -139,18 +144,18 @@ test('branch activity uses live work and separately approved same-source text, w
     // Mark the visible task as the oldest so it claims the only slot.
     db.prepare('UPDATE tasks SET created=0 WHERE id=?').run(task.id);
     controller.kick();
-    assert.equal(store.get(task.id).status,'running');assert.equal((await get(cookie)).count,0);
+    assert.equal(store.get(task.id).status,'running');assert.equal((await get(cookie)).count,1);assert.deepEqual((await get(cookie)).rows,[]);
     worker.resolve({sessionFile:'synthetic-session',appliedRevision:0,run:()=>completed.promise,async abort(){},dispose(){}});
     await wait(()=>[...controller.executingTasks()].some(row=>row.id===claimed.id));
     assert.deepEqual((await get(cookie)).rows,[]);assert.equal((await get(cookie)).count,1);
-    const {rows:[row]}=await get(cookie,'?panel=open');
+    const {rows:[row]}=await get(cookie,'?panel=open');assert.equal(row.display_state,'running');
     assert.equal(row.title,'Visible title');assert.equal(row.status,'running');
     assert.deepEqual(row.runtime,{executor:'claude-code',model:'claude-opus-synthetic',reasoning:'high',reasoning_semantics:'frozen_configured'});
     assert.equal(row.latest.activity.category,'activity');assert.equal(row.latest.activity.visibility,'current_user');assert.equal(row.latest.activity.revision,task.revision);
     assert.equal(row.latest.activity.branch_id,task.id);assert.equal(row.latest.activity.instance_id,'synthetic-activity');assert.equal(row.latest.activity.display_text,'Branch 正在执行任务');
     assert.equal(row.latest.human_text,null);
     const watch='?panel=open&watch='+row.key;
-    waiting=true;assert.equal((await get(cookie,watch)).count,0);assert.deepEqual((await get(cookie,watch)).rows,[]);waiting=false;
+    waiting=true;{const w=await get(cookie,watch);assert.equal(w.count,0);assert.equal(w.counts.attention,1);assert.equal(w.rows[0].display_state,'waiting_confirm');}waiting=false;
     ingress.enqueue({notification_id:'synthetic-task-update',project:owner.project,session_key:owner.channel,kind:'progress',task_id:task.id,task_revision:task.revision,message:'Raw branch report to exclude'});
     await wait(()=>reviewStarted);
     const pendingReview=(await get(cookie,watch)).rows[0].latest;
@@ -182,18 +187,62 @@ test('branch activity uses live work and separately approved same-source text, w
     const terminal=(await get(cookie,watch)).rows[0];assert.equal(terminal.status,'completed');
     assert.equal(terminal.latest.activity.display_text,'Branch 已完成执行，等待 main 审阅');assert.deepEqual(terminal.latest.human_text,approved);
     assert.doesNotMatch(JSON.stringify(terminal),/Private result file body|Raw branch report to exclude/);
-    assert.deepEqual((await get(cookie,'?panel=open')).rows,[]);
+    // Terminal rows now come from the server-side recent window, with no client watch key needed, and survive closing and reopening.
+    assert.equal((await get(cookie,'?panel=open')).rows.find(item=>item.key===terminal.key).display_state,'completed');
     store.dispatch([{op:'cancel',task_id:task.id}]);
     const cancelled=(await get(cookie,watch)).rows[0];assert.equal(cancelled.status,'cancelled');assert.equal(cancelled.latest.activity.action,'cancelled');assert.equal(cancelled.latest.activity.display_text,'Branch 已停止');assert.deepEqual(cancelled.latest.human_text,approved);
     store.dispatch([{op:'update',task_id:task.id,instruction:'Synthetic next revision'}]);
-    assert.deepEqual((await get(cookie,watch)).rows,[]);
-    assert.deepEqual((await get(otherSession,watch)).rows,[]);
+    // The next revision is queued and carries no linked evidence of its own: the newest linked revision still proves the audience.
+    assert.equal((await get(cookie,'?panel=open')).rows.filter(item=>item.key.startsWith(task.id)).map(item=>item.display_state).join(),'queued');
     db.prepare('UPDATE task_origins SET origin=? WHERE task_id=?').run(JSON.stringify({...owner,channel:'feishu:synthetic'}),task.id);
-    assert.deepEqual((await get(cookie,watch)).rows,[]);
+    assert.equal((await get(cookie,'?panel=open')).rows.filter(item=>item.key.startsWith(task.id)).length,0);
+    // Query validation: legacy panel/watch stay valid, detail/limit need a well-formed key, nothing else is accepted.
+    store.dispatch([{op:'update',task_id:task.id,instruction:'Synthetic detail revision'}]);
+    db.prepare('UPDATE task_origins SET origin=? WHERE task_id=?').run(JSON.stringify(owner),task.id);
+    const open=(await get(cookie,'?panel=open')),mine=open.rows.find(item=>item.key.startsWith(task.id));
+    assert.ok(mine);assert.deepEqual(Object.keys(open).sort(),['count','counts','epoch','rows','version']);
+    const detailUrl=(key,extra='')=>'?panel=open&detail='+encodeURIComponent(key)+extra;
+    const detail=await get(cookie,detailUrl(mine.key,'&limit=20'));
+    assert.equal(detail.key,mine.key);assert.ok(Array.isArray(detail.events));assert.ok(detail.events.length<=20);
+    for(const event of detail.events)assert.deepEqual(Object.keys(event).sort(),['action','created_at','display_text','event_id','order']);
+    assert.doesNotMatch(JSON.stringify(detail),/Private result file body|Raw branch report to exclude|Synthetic detail revision|task_id/);
+    const forged=mine.key.slice(0,-1)+(mine.key.endsWith('A')?'B':'A'),unknown='00000000-0000-4000-8000-000000000000.1.AAAAAAAAAAAAAAAAAAAAAA';
+    const bodies=new Set();
+    for(const query of [detailUrl(forged),detailUrl(unknown)]){const response=await request(cookie,query);assert.equal(response.status,503);bodies.add(await response.text());}
+    assert.equal(bodies.size,1);
+    assert.equal((await request(otherSession,detailUrl(mine.key))).status,503);
+    for(const query of ['?detail='+encodeURIComponent(mine.key),detailUrl('nope'),detailUrl(mine.key,'&limit=21'),detailUrl(mine.key,'&limit=0'),detailUrl(mine.key,'&limit=1&limit=2'),'?panel=open&limit=5','?panel=open&bogus=1',detailUrl(mine.key,'&watch='+mine.key)])
+      assert.equal((await request(cookie,query)).status,400,query);
     config={...config,ingress_token:'rotated-synthetic-capability'};
     assert.equal((await request(cookie,watch)).status,503);
   }finally{
     review.resolve();worker.resolve({sessionFile:'synthetic-session',appliedRevision:0,run:()=>completed.promise,async abort(){},dispose(){}});completed.resolve('Synthetic result');
     await app.close();await ingress.close();await new Promise(resolve=>native.close(resolve));await controller.close();
   }
+});
+
+test('a branch change signal reaches Webchat subscribers as one coalesced catalog.changed frame with branch:true and no identity',async()=>{
+  const root=mkdtempSync('/tmp/bwb-');
+  mkdirSync(join(root,'.bernard/agent'),{recursive:true});
+  const store=new TaskStore(join(root,'.bernard/agent/tasks.sqlite'),root,root),{db:handle}=store;
+  const path=join(root,'.bernard/agent/broker.sock'),token='synthetic-branch-signal-capability',owner={role:'front',project:'bernard',channel:'webchat:bernard'};
+  const subject='e'.repeat(64);
+  const runner={async state(){return {};},async control(){return {};},async close(){},async run(){return {};}};
+  const ingress=new MainIngress({root,db:handle,token,project:owner.project,routes:[{channel:owner.channel,origin:owner.channel,delivery:'catalog'}],webInput:{authority:()=>({subject})},runner,prepare(){},async deliver(){return {}}});
+  const native=createServer(socket=>{socket.on('error',()=>{});const first=createInterface({input:socket});first.once('line',line=>{first.close();ingress.attach(socket,JSON.parse(line));});});
+  await new Promise(resolve=>native.listen(path,resolve));
+  const sender=createBrokerClient({loadConfig:()=>({project:owner.project,channel:owner.channel,broker_socket:path,ingress_token:token}),retryMs:10});
+  const frames=[];
+  try{
+    await wait(()=>sender.status().connected);
+    const off=sender.subscribe(frame=>frames.push(frame));
+    const baseline=frames.at(-1).seq;
+    for(let index=0;index<20;index++)ingress.branchChanged();
+    await wait(()=>frames.some(frame=>frame.event==='catalog.changed'));
+    await new Promise(resolve=>setTimeout(resolve,350));
+    const changed=frames.filter(frame=>frame.event==='catalog.changed');
+    assert.equal(changed.length,1);assert.equal(changed[0].branch,true);assert.equal(changed[0].seq,baseline+1);
+    assert.deepEqual(Object.keys(changed[0]).sort(),['branch','event','runtime_epoch','seq']);
+    off();
+  }finally{await sender.close();await ingress.close();await new Promise(resolve=>native.close(resolve));store.close();}
 });

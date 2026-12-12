@@ -18,16 +18,16 @@ import { preparePlanAuthorization } from './authorization.ts';
 import { toolkitWebSocketPath } from '../../dependencies/toolkit-package.ts';
 import {roleModel} from './model-roles.ts';
 import {createMainService} from './main-service.ts';
+import {createProfileController,PROFILE_SWITCH_EXIT_CODE} from './profile-switch.ts';
+import {createGoogleLoginController} from './google-login.ts';
 import {createBranchActivity} from './branch-activity.ts';
+import {onBranchActivityInserted} from './display-events.ts';
 import {ExecutionContexts} from './execution-context.ts';
 import {TeamRuntime} from './team-runtime.ts';
 import {eventKey,transaction} from './team-messages.ts';
 import {ExecutorRegistry,lazyExecutor} from './executors.ts';
 import {BranchReportHost} from './branch-reports.ts';
 import {NativeInteractions} from './native-interactions.ts';
-import {WebchatHandoffs} from './webchat-handoff.ts';
-import {createAttachmentSubject} from '../../../connect/webchat/lib/config.mjs';
-import {approvedHandoffDestinations} from '../../../connect/codex/plugins/bernard-codex/lib/web-handoff.mjs';
 import {ResultHandoffs} from './result-handoff.ts';
 import {parseWorkOrder} from './work-orders.ts';
 import {WorkDispatcher} from './work-dispatch.ts';
@@ -35,6 +35,8 @@ import {BernardConfigReadOnly} from './bernard-config.ts';
 import {instanceIdForRoot,loadBranchInstancesConfig,validatePathRefs} from './branch-instance-protocol.ts';
 import {UpstreamIngress} from './upstream-ingress.ts';
 import {createBernardBranchExecutor} from './bernard-branch-executor.ts';
+import {PHASE1_SUPPORTED_EXECUTORS,formatRemoteExecutorId,loadRemoteRunnersConfig} from '../../../connect/remote-branch/lib/protocol.mjs';
+import {createRemoteBranchExecutor} from '../../../connect/remote-branch/lib/remote-branch-executor.mjs';
 
 process.umask(0o077);
 const home=homedir();const cwd=process.env.BERNARD_WORKSPACE||process.env.BERNARD_RUN_ROOT||process.cwd();
@@ -85,7 +87,11 @@ for(const row of store.db.prepare("SELECT id,response FROM receipts WHERE id LIK
 }
 let stopping=false;
 const reportHost=new BranchReportHost(store,config);
+// Late-bound: the controller and interactions are built before mainIngress exists, and recover()/kick() can fire first.
+let branchSignal:()=>void=()=>{};
 const interactions=new NativeInteractions(store,state);
+interactions.setChangeSignal(()=>branchSignal());
+onBranchActivityInserted(store.db,()=>branchSignal());
 const piExecutor=new SubagentExecutor(store,config,context,extensionApi,reportHost);await piExecutor.initialize();
 const policyFile=join(state,'execution-policy.json');
 const executionPolicy=existsSync(policyFile)?JSON.parse(readFileSync(policyFile,'utf8')):{default_executor:'pi-subagents-sdk',allowed_branch_executors:['pi-subagents-sdk','codex-cli']};
@@ -102,9 +108,21 @@ for(const entry of branchInstances){
 for(const entry of branchInstances){
  if(!executionPolicy.allowed_branch_executors.includes(entry.executor_id))executionPolicy.allowed_branch_executors.push(entry.executor_id);
 }
+const remoteRunners=loadRemoteRunnersConfig(cwd,state).filter(entry=>entry.enabled);
+const remoteRunnerTokens:NodeJS.ProcessEnv={};
+for(const entry of remoteRunners){
+ const key=entry.auth_token_env;
+ if(key&&process.env[key]){
+  remoteRunnerTokens[key]=process.env[key];
+  delete process.env[key];
+ }
+ for(const target of entry.executors){
+  if(!PHASE1_SUPPORTED_EXECUTORS.includes(target))continue;
+  const execId=formatRemoteExecutorId(entry.id,target);
+  if(!executionPolicy.allowed_branch_executors.includes(execId))executionPolicy.allowed_branch_executors.push(execId);
+ }
+}
 const codexRoot=process.env.BERNARD_CODEX_ROOT||join(home,'connect/codex/plugins/bernard-codex');
-const webSubject=(()=>{try{if(process.env.BERNARD_MAIN_CONFIG)return createAttachmentSubject(cwd);}catch{}return ()=>undefined;})();
-const webHandoffs=new WebchatHandoffs(store.db,cwd,webSubject,Date.now,()=>approvedHandoffDestinations(process.env.BERNARD_WEBCHAT_HANDOFF_DESTINATIONS));
 const claudeRoot=join(process.env.BERNARD_SOURCE_ROOT||join(home,'Bernard'),'connect/claude-code');
 const agyRoot=process.env.BERNARD_AGY_ROOT||join(process.env.BERNARD_SOURCE_ROOT||join(home,'Bernard'),'connect/antigravity-cli');
 async function nativeMetadata(root:string){
@@ -117,7 +135,7 @@ const executor=new ExecutorRegistry(store,executionPolicy)
  .register('pi-subagents-sdk',piExecutor)
  .register('codex-cli',lazyExecutor(async()=>{
   const adapter=await import(join(codexRoot,'lib/codex-executor.mjs'));
-  return adapter.createCodexExecutor({store,config,state,reportHost,interactions,webHandoffs});
+  return adapter.createCodexExecutor({store,config,state,reportHost,interactions});
  },await nativeMetadata(codexRoot)))
  .register('claude-code',lazyExecutor(async()=>{
   const adapter=await import(join(claudeRoot,'lib/claude-executor.mjs'));
@@ -131,7 +149,7 @@ const executor=new ExecutorRegistry(store,executionPolicy)
 for(const entry of branchInstances){
  const peerDomains=branchInstances.filter(peer=>peer.enabled&&peer.id!==entry.id).map(peer=>({id:peer.id,responsibility:peer.responsibility}));
  executor.register(entry.executor_id,createBernardBranchExecutor({
-  entry,store,config,reportHost,parentInstanceId:instanceId,parentSocket:socket,memoryRoot,upstream,webHandoffs,env:branchInstanceTokens,peerDomains,
+  entry,store,config,reportHost,parentInstanceId:instanceId,parentSocket:socket,memoryRoot,upstream,env:branchInstanceTokens,peerDomains,
   onPeerRequest:(job,event)=>{
    const source=store.db.prepare('SELECT origin FROM task_origins WHERE task_id=?').get(job.id);
    if(!source)return;
@@ -153,6 +171,15 @@ for(const entry of branchInstances){
   },
  }));
 }
+for(const entry of remoteRunners){
+ for(const target of entry.executors){
+  if(!PHASE1_SUPPORTED_EXECUTORS.includes(target))continue;
+  const execId=formatRemoteExecutorId(entry.id,target);
+  executor.register(execId,createRemoteBranchExecutor({
+   entry,targetExecutor:target,store,config,reportHost,interactions,parentInstanceId:instanceId,env:remoteRunnerTokens,
+  }));
+ }
+}
 executor.validatePolicy();
 reportHost.setContextResolver(job=>executor.messageContext(job));
 interactions.setContextResolver(job=>executor.messageContext(job));
@@ -165,12 +192,11 @@ const controller=new BranchController(store,activityWorker(activity,'branch',exe
  specialists:()=>executor.specialists(),
  consumesLocalSlot:id=>executor.consumesLocalSlot(id),
  taskConsumesLocalSlot:taskId=>executor.taskConsumesLocalSlot(taskId),
-});
+},()=>branchSignal());
 const resultHandoffs=new ResultHandoffs(store,executionContexts);
 controller.setResultHandoff((job,runId,signal)=>resultHandoffs.wait(job,runId,signal));
 await executor.recover();
 const dispatcher=new WorkDispatcher(controller,{
- privateTask:id=>webHandoffs.hasTask(id),
  beforeDispatch:async(id,actions,origin)=>preparePlanAuthorization(store,id,actions,origin),
 });
 if(existsSync(socket))unlinkSync(socket);
@@ -180,20 +206,40 @@ const mainIngress=createMainService(store.db,state,(notice,approved)=>{
  const job=store.get(notice.task_id);
  return !!job&&(notice.task_revision===undefined||job.revision===notice.task_revision)&&job.status!=='cancelled'&&
   (notice.kind!=='progress'||job.status==='running')&&(notice.kind!=='question'||job.status==='paused'||approved===true);
-},activity,webHandoffs,{
+},activity,{
  onApproved:(turnId,routeChannel,finalText,isReview)=>upstream.onMainTurnApproved(turnId,routeChannel,finalText,isReview),
  onReview:(turnId,routeChannel,taskId)=>upstream.bindReviewTurn(turnId,routeChannel,taskId),
  onFailed:(turnId,routeChannel,error)=>upstream.onMainTurnFailed(turnId,routeChannel,error),
 });
 upstream.bind({controller,main:mainIngress,artifacts:mainIngress?.artifacts});
-teamRuntime=new TeamRuntime(store,controller,executor,mainIngress,activity,webHandoffs);
+teamRuntime=new TeamRuntime(store,controller,executor,mainIngress,activity);
 if(mainIngress){
- mainIngress.setBranchActivity(createBranchActivity(store.db,()=>controller.executingTasks(),(id,revision)=>interactions.isWaiting(id,revision)));
+ mainIngress.setBranchActivity(createBranchActivity(store.db,(id,revision)=>interactions.isWaiting(id,revision),{stopping:(id,revision)=>controller.isStopping(id,revision)}));
+ branchSignal=()=>mainIngress.branchChanged();
  mainIngress.setTeamMessageValidator((origin,messages)=>teamRuntime.validateMainTeamMessages(origin,messages));
  interactions.setNotifier(notice=>mainIngress.enqueue(notice),origin=>{
   const route=mainIngress.route(origin.channel);
   return origin.role==='front'&&mainIngress.accepts(origin.project,origin.channel)&&route&&route.channel!=='internal:main'?{...origin,channel:route.origin}:undefined;
  });
+}
+const profileController=mainIngress?createProfileController({
+ root:cwd,
+ state,
+ activeBranches:()=>[...controller.executingTasks()].map(task=>task.id),
+ activeMainTurn:()=>mainIngress.isBusy(),
+ onReload:()=>{void close(PROFILE_SWITCH_EXIT_CODE);},
+}):undefined;
+if(mainIngress&&profileController)mainIngress.setProfileController(profileController);
+const googleLoginController=mainIngress?createGoogleLoginController({
+ root:cwd,
+ state,
+ onAsyncOutcome:notice=>{if(!stopping)mainIngress.publishGoogleLoginOutcome(notice);},
+}):undefined;
+if(mainIngress&&googleLoginController)mainIngress.setGoogleLoginController(googleLoginController);
+function deliverProfileOutcome(){
+ if(stopping||!mainIngress||!profileController)return;
+ const outcome=profileController.consumeSwitchResult();
+ if(outcome)mainIngress.publishProfileOutcome(outcome);
 }
 
 function linkUpstreamSubtasks(){
@@ -246,7 +292,6 @@ async function api(data:any){
    // Allow child main on an upstream-bound review turn to submit follow-up subtasks? No, review turns use bernard_main_actions.team_messages as before.
    throw Error('review_cannot_submit_tasks');
   }
-  if(['submit','executor_submit'].includes(data.op)&&bound.origin.role==='front'&&store.db.prepare("SELECT 1 FROM main_turns WHERE id=? AND json_type(payload,'$.webHandoff')='array'").get(bound.id))throw Error('web_handoff_requires_main_actions');
   if(data.origin&&(data.origin.channel!==bound.origin.channel||data.origin.project!==bound.origin.project||data.origin.role!==bound.origin.role))throw Error('execution_origin_mismatch');
  }
  if(data.op==='execution_begin'){
@@ -313,7 +358,7 @@ async function api(data:any){
  }
  if(data.op==='execution_tool_finished'){executionContexts.toolFinished(data.execution,String(data.receipt));return {recorded:true};}
  if(data.op==='dispatch_policy')return {...controller.executionPolicy(),specialists:controller.specialists(),native_options:controller.nativeOptionDescriptions()};
- if(data.op==='health')return {ready:true,instance_id:instanceId,upstream_enabled:upstream.enabled(),host_activity:activity.status(),pi:'1.8.0',model:`${provider}/${modelId}`,tasks:store.count(),
+ if(data.op==='health')return {ready:true,instance_id:instanceId,upstream_enabled:upstream.enabled(),host_activity:activity.status(),pi:'1.9.1',model:`${provider}/${modelId}`,tasks:store.count(),
   executor:executionPolicy.default_executor,optional_executors:executionPolicy.allowed_branch_executors.filter((x:string)=>x!==executionPolicy.default_executor),
   branch_instances:executor.specialists(),max_active_branches:config.maxConcurrent,occupied_slots:controller.occupiedSlots,
   waiting_new_branches:controller.waitingNewBranches,waiting_admission_operations:controller.pendingOperations};
@@ -453,15 +498,19 @@ async function deliverNotices(){
  }catch{}
  finally{try{teamRuntime.kick();}finally{resultHandoffs.refresh();delivering=false;}}
 }
-controller.kick();const timer=setInterval(()=>{interactions.sweep();controller.kick();dispatcher.refreshAdmissions();mainIngress?.kick();void deliverNotices();},500);
+controller.kick();deliverProfileOutcome();const timer=setInterval(()=>{interactions.sweep();controller.kick();dispatcher.refreshAdmissions();mainIngress?.kick();deliverProfileOutcome();void deliverNotices();},500);
 const recoveryTimer=setInterval(()=>void recoverReports(),30000),receiptTimer=setInterval(()=>void reconcileReceipts(),30000);recoveryTimer.unref();receiptTimer.unref();
 console.log(JSON.stringify({ready:true,socket,instance_id:instanceId}));
 releaseStartup();
-async function close(){
+async function close(exitCode=0){
  if(stopping)return;stopping=true;clearInterval(timer);clearInterval(recoveryTimer);clearInterval(receiptTimer);server.close();
  const release=await activity.acquire('shutdown').catch(()=>()=>{});
- try{interactions.close();await teamRuntime.close();await mainIngress?.close();await dispatcher.close();await controller.close();await executor.close();session.dispose();if(existsSync(socket))unlinkSync(socket);}
+ try{
+  if(exitCode===PROFILE_SWITCH_EXIT_CODE)mainIngress?.notifyReloading();
+  await googleLoginController?.close();
+  interactions.close();await teamRuntime.close();await mainIngress?.close();await dispatcher.close();await controller.close();await executor.close();session.dispose();if(existsSync(socket))unlinkSync(socket);
+ }
  finally{release();await activity.close();}
- process.exit(0);
+ process.exit(exitCode);
 }
-process.on('SIGINT',close);process.on('SIGTERM',close);
+process.on('SIGINT',()=>void close(0));process.on('SIGTERM',()=>void close(0));

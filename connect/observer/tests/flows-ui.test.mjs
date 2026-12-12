@@ -34,8 +34,9 @@ function fixture(handler,{hash='',autoStart=false,origin=endpoint.advertisedOrig
   const timeline=readFileSync(new URL('timeline.js',publicRoot),'utf8').replace('export function createTimeline','function createTimeline');
   const memory=readFileSync(new URL('memory.js',publicRoot),'utf8').replace(/^import .*;\s*$/gm,'').replace('export function createMemoryView','function createMemoryView');
   const flows=readFileSync(new URL('flows.js',publicRoot),'utf8').replace(/^import .*;\s*$/gm,'').replace('export function createFlowsView','function createFlowsView');
+  const health=readFileSync(new URL('main-health.js',publicRoot),'utf8').replace('export function createMainHealthView','function createMainHealthView');
   const app=readFileSync(new URL('app.js',publicRoot),'utf8').replace(/^import .*;\s*$/gm,'');
-  vm.runInNewContext(`const createTimeline=(()=>{${timeline};return createTimeline;})();\nconst createMemoryView=(()=>{${memory};return createMemoryView;})();\nconst createFlowsView=(()=>{${flows};return createFlowsView;})();\n${autoStart?app:app.replace(/\nconnect\(\);\s*$/,'')}\nglobalThis.testApp={state,connect,activateView,disconnect,navigateFlow};`,context);
+  vm.runInNewContext(`const createTimeline=(()=>{${timeline};return createTimeline;})();\nconst createMemoryView=(()=>{${memory};return createMemoryView;})();\nconst createFlowsView=(()=>{${flows};return createFlowsView;})();\nconst createMainHealthView=(()=>{${health};return createMainHealthView;})();\n${autoStart?app:app.replace(/\nconnect\(\);\s*$/,'')}\nglobalThis.testApp={state,connect,activateView,disconnect,navigateFlow};`,context);
   return {elements,intervals,calls,document,documentListeners,location,app:context.testApp};
 }
 const records=Array.from({length:24},(_,i)=>({id:'synthetic-route:'+i,kind:'route',title:'Synthetic route '+i,status:'pending',preview:'summary'}));

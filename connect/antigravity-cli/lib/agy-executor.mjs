@@ -3,6 +3,7 @@ import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {AgyClient} from './agy-client.mjs';
 import {nativeEnvironment} from '../../../core/agent/runtime/native-environment.mjs';
+import {resolveBranchBridgeMcpServers} from '../../../core/agent/runtime/native-branch-mcp.mjs';
 import {createBranchTools} from '../../codex/plugins/bernard-codex/lib/branch-tools.mjs';
 import {createToolBridge} from '../../codex/plugins/bernard-codex/lib/tool-bridge.mjs';
 import {sanitize} from '../../codex/plugins/bernard-codex/lib/context.mjs';
@@ -402,10 +403,11 @@ export function createAgyExecutor({store,config,state=join(config.stateRoot,'..'
           checkActive();
           const frozen=job.runtime_snapshot,reasoning=frozen?.resolved_native_reasoning;
           const runtime=frozen?{model:frozen.resolved_model,...(reasoning&&typeof reasoning==='object'?reasoning:{})}:undefined;
+          const extraMcpServers=resolveBranchBridgeMcpServers(config.cwd,{environment:resolvedEnv,cwd:job.cwd});
           const started=await untilStopped(Promise.race([entry.client.request('start',{
             cwd:job.cwd,
             ...(job.session_file?{resume:entry.sessionId}:{}),
-            mode:'branch',mcpServer,approvedTools:approved,nativeOptions:entry.nativeOptions,instructions,
+            mode:'branch',mcpServer,...(extraMcpServers.length?{extraMcpServers}:{}),approvedTools:approved,nativeOptions:entry.nativeOptions,instructions,
             ...(runtime?{runtime}:{}),
           }),result]));
           checkActive();
@@ -475,8 +477,9 @@ export function createAgyExecutor({store,config,state=join(config.stateRoot,'..'
           const reviewInstructions='你正在执行 Bernard 隔离只读复盘。仅允许使用 bernard_branch 提供的知识与已验证工具管理接口；如需查阅本次业务对话记录，可调用 bernard_review_read(path="@transcript") 分页读取。禁止调用任何其他原生文件、终端或联网工具。';
           // Live agy acp does not implement session/fork (-32601); run an isolated
           // read-only ACP session bound only to review MCP tools.
+          const reviewNativeOptions=entry.nativeOptions?.allowSharedOsKeyring===true?{allowSharedOsKeyring:true}:{};
           const started=await untilStopped(Promise.race([reviewClient.request('start',{
-            cwd:job.cwd,mode:'review',mcpServer,approvedTools:reviewApproved,nativeOptions:{},instructions:reviewInstructions,
+            cwd:job.cwd,mode:'review',mcpServer,approvedTools:reviewApproved,nativeOptions:reviewNativeOptions,instructions:reviewInstructions,
           }),reviewed]),signal);checkReview();
           entry.reviewSession=assertUuid(started.sessionId);entry.review.session_id=entry.reviewSession;saveContext(entry);
           await untilStopped(tools.recordPrompt?.({sessionId:entry.reviewSession,event:'native_review'}),signal);checkReview();

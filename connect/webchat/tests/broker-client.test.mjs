@@ -11,7 +11,7 @@ import {createConfigLoader} from '../lib/config.mjs';
 
 const delay=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 async function until(check){const deadline=Date.now()+4000;while(!check()){if(Date.now()>deadline)throw Error('synthetic broker deadline');await delay(10);}}
-async function fixture(t,{onSubmit,onCancel,onDocuments,handshake,clientTimeout=1000,loadDelayCall=0}={}){
+async function fixture(t,{onSubmit,onCancel,onDocuments,onBranch,handshake,clientTimeout=1000,loadDelayCall=0}={}){
   const root=realpathSync(mkdtempSync('/private/tmp/webchat-broker-'));
   mkdirSync(join(root,'.bernard/agent'),{recursive:true});mkdirSync(join(root,'.bernard/config'));
   const database=new DatabaseSync(join(root,'.bernard/agent/tasks.sqlite'));
@@ -40,6 +40,7 @@ async function fixture(t,{onSubmit,onCancel,onDocuments,handshake,clientTimeout=
         if(frame.method==='submit'){if(onSubmit)onSubmit(socket,frame,{database,accepted});else accepted(socket,frame);}
         if(frame.method==='documents')onDocuments?.(socket,frame);
         if(frame.method==='cancel')onCancel?.(socket,frame);
+        if(frame.method==='branch_activity')onBranch?.(socket,frame);
       });
     });
     await new Promise((resolve,reject)=>{server.once('error',reject);server.listen(config.broker_socket,resolve);});
@@ -142,4 +143,60 @@ test('malformed handshakes are never treated as ready and can recover on a clean
   const before=f.connections;[...f.sockets][0].write('null\n');
   await until(()=>f.connections>before&&f.client.status().connected);
   assert.equal((await f.client.submit(randomUUID(),'valid retry')).request_id.length,36);
+});
+
+const TASK='00000000-0000-4000-8000-000000000001',KEY=TASK+'.1.AAAAAAAAAAAAAAAAAAAAAA',EPOCH='00000000-0000-4000-8000-0000000000ee';
+const goodRow=(extra={})=>({key:KEY,title:'Visible',display_state:'running',status:'running',started_at:'2026-01-01T00:00:00.000Z',ended_at:null,
+  runtime:{executor:'codex-cli',model:'m',reasoning:'high',reasoning_semantics:'frozen_configured'},latest:{activity:null,human_text:null},domain_phase:null,...extra});
+const snapshotOf=(rows,extra={})=>({epoch:EPOCH,version:4,count:1,counts:{running:1,attention:0,queued:0},rows,...extra});
+const ready=async f=>{await until(()=>f.client.status().connected);};
+const reply=(socket,frame,data,ok=true)=>socket.write(JSON.stringify({kind:'response',id:frame.id,ok,data})+'\n');
+
+test('branch snapshots are re-projected field by field: unknown and internal fields never reach the browser',async t=>{
+  const f=await fixture(t,{onBranch(socket,frame){reply(socket,frame,snapshotOf([goodRow({path_refs:['/secret'],work_id:'W',requester_domain:'d',delegation_chain:[],cwd:'/private'})],{path_refs:['/secret'],internal:true}));}});
+  await ready(f);
+  const out=await f.client.branchActivity({scope:'a'.repeat(64),open:true,watch:[]});
+  const text=JSON.stringify(out);
+  for(const leaked of ['path_refs','work_id','requester_domain','delegation_chain','/private','internal'])assert.equal(text.includes(leaked),false,leaked);
+  assert.deepEqual(Object.keys(out).sort(),['count','counts','epoch','rows','version']);
+  assert.deepEqual(Object.keys(out.rows[0]).sort(),['display_state','domain_phase','ended_at','key','latest','runtime','started_at','status','title']);
+  assert.equal(out.rows[0].domain_phase,null);
+});
+
+test('malformed branch snapshots are rejected as unavailable',async t=>{
+  const cases=[snapshotOf([goodRow({display_state:'exploding'})]),snapshotOf([goodRow({domain_phase:'secret'})]),snapshotOf([goodRow({started_at:'nope'})]),
+    snapshotOf([goodRow({key:'bad'})]),snapshotOf([goodRow()],{counts:{running:-1,attention:0,queued:0}}),snapshotOf([goodRow()],{version:'x'}),
+    snapshotOf(Array.from({length:51},()=>goodRow())),{...snapshotOf([goodRow()]),epoch:'nope'}];
+  let index=0;
+  const f=await fixture(t,{onBranch(socket,frame){reply(socket,frame,cases[index++]);}});
+  await ready(f);
+  for(const bad of cases)await assert.rejects(f.client.branchActivity({scope:'a'.repeat(64),open:true,watch:[]}),{code:'WEBCHAT_BRANCH_ACTIVITY_UNAVAILABLE'});
+});
+
+test('a legacy-shaped snapshot without the new fields is refused, and detail requests carry detail and limit through',async t=>{
+  const seen=[];
+  const f=await fixture(t,{onBranch(socket,frame){seen.push(frame.params);
+    if(frame.params.detail===undefined)reply(socket,frame,{epoch:EPOCH,count:0,rows:[]});
+    else reply(socket,frame,{epoch:EPOCH,key:KEY,events:[{event_id:'e',order:1,display_text:'step',created_at:'2026-01-01T00:00:00.000Z',action:'running',task_id:'leak'}]});}});
+  await ready(f);
+  await assert.rejects(f.client.branchActivity({scope:'a'.repeat(64),open:true,watch:[]}),{code:'WEBCHAT_BRANCH_ACTIVITY_UNAVAILABLE'});
+  const detail=await f.client.branchActivity({scope:'a'.repeat(64),open:true,watch:[],detail:KEY,limit:20});
+  assert.deepEqual(seen.at(-1),{scope:'a'.repeat(64),open:true,watch:[],detail:KEY,limit:20});
+  assert.deepEqual(detail.events,[{event_id:'e',order:1,display_text:'step',created_at:'2026-01-01T00:00:00.000Z',action:'running'}]);
+  assert.equal(JSON.stringify(detail).includes('leak'),false);
+});
+
+test('catalog.changed with branch:true is forwarded by the bridge and a pre-branch cleaner still accepts the same frame',async t=>{
+  const f=await fixture(t,{});
+  const frames=[];const off=f.client.subscribe(frame=>frames.push(frame));
+  void off;
+  // The bridge-side cleaner is shared by the SSE server and the broker client.
+  const {cleanStreamFrame,reduceStream,emptyStream}=await import('../frontend/stream.mjs');
+  const common={runtime_epoch:'e',seq:1};
+  assert.equal(cleanStreamFrame({...common,event:'catalog.changed',branch:true}).branch,true);
+  // An older client only knows {event,runtime_epoch,seq}; it must treat the new frame as an ordinary sequenced frame.
+  const legacyClean=frame=>({runtime_epoch:frame.runtime_epoch,seq:frame.seq,event:frame.event});
+  let state=reduceStream(emptyStream(),{event:'stream.snapshot',runtime_epoch:'e',seq:0,current:null});
+  state=reduceStream(state,legacyClean({...common,event:'catalog.changed',branch:true}));
+  assert.equal(state.seq,1);assert.equal(state.epoch,'e');
 });

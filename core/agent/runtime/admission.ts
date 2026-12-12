@@ -27,8 +27,9 @@ export class BranchController extends OriginController {
  private draining=false;
  private execution?:ExecutionAdmission;
  override serializeCwd=false;
- constructor(store:TaskStore,factory:WorkerFactory,max=3,execution?:ExecutionAdmission){
-  super(store,factory,max);this.execution=execution;installAdmissions(store);
+ constructor(store:TaskStore,factory:WorkerFactory,max=3,execution?:ExecutionAdmission,onChange?:()=>void){
+  // The fifth argument is optional so four-argument construction keeps working. A failing signal never reaches scheduling.
+  super(store,factory,max,onChange?()=>{try{onChange();}catch{/* display signal only */}}:undefined);this.execution=execution;installAdmissions(store);
   store.db.exec(`CREATE TABLE IF NOT EXISTS branch_controls(id TEXT PRIMARY KEY,task_id TEXT NOT NULL,expected_revision INTEGER NOT NULL DEFAULT 0,
    operation TEXT NOT NULL,origin TEXT NOT NULL,turn_id TEXT NOT NULL,result_revision INTEGER NOT NULL DEFAULT 0,state TEXT NOT NULL,
    created INTEGER NOT NULL DEFAULT 0,updated INTEGER NOT NULL DEFAULT 0);
@@ -37,6 +38,8 @@ export class BranchController extends OriginController {
    store.db.prepare("UPDATE branch_controls SET state='unverified',updated=? WHERE state='stopping'").run(Date.now());
   });
  }
+ /** True while this exact revision is being aborted; the panel treats such a run as neither running nor finished. */
+ isStopping(id:string,revision:number):boolean{const entry=this.active.get(id);return !!entry&&entry.revision===revision&&entry.abortRequested;}
  override taskConsumesLocalSlot(taskId:string):boolean{
   return this.execution?.taskConsumesLocalSlot?this.execution.taskConsumesLocalSlot(taskId):true;
  }
@@ -99,6 +102,8 @@ export class BranchController extends OriginController {
    else settle('unverified');
   }
   const {record,duplicate}=result,current=this.store.get(task_id)!;
+  // control() calls store.dispatch directly, so a pause (which writes no display event) is only visible through this signal.
+  if(!duplicate)this.onChange();
   return {...record,receipt,duplicate,accepted:record.state!=='already_terminal',current_revision:current.revision,current_status:current.status};
  }
  override executionPolicy(){return this.execution?.policy?.();}

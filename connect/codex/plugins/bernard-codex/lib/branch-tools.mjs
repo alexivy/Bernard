@@ -12,11 +12,11 @@ import {HTML_LIMITS,HTML_BASE64_LIMIT} from '../../../../../core/agent/runtime/a
 const object=(properties,required=[])=>({type:'object',properties,required,additionalProperties:false});
 const string={type:'string'},integer={type:'integer',minimum:0};
 const extra=[
-  {name:'bernard_branch_status',description:'报告重要进展、提问或附件，背景和内容交Bernard路由；不选择收件人。kind=artifact的candidate用title、summary及Markdown content；format=html时可用单页content或files:[{path,content或base64}]，entry默认index.html。更新带artifact_id和expected_revision，仅main审阅批准后公开；公开不等于联网执行许可。正常完成直接最终答复。',inputSchema:object({
+  {name:'bernard_branch_status',description:'报告重要进展、提问或附件，背景和内容交Bernard路由；不选择收件人。普通progress仅记状态不唤醒main。kind=artifact的candidate用title、summary及Markdown content或本地绝对路径source_path；format=html时可用单页content/source_path或files:[{path,content或base64或source_path}]，entry默认index.html。更新带artifact_id和expected_revision，仅main审阅批准后公开；公开不等于联网执行许可。正常完成直接最终答复。',inputSchema:object({
     kind:{enum:['progress','question','artifact']},background:string,message:string,phase:string,
-    candidate:object({artifact_id:string,expected_revision:integer,title:{type:'string',maxLength:160},summary:{type:'string',maxLength:1000},content:{type:'string',maxLength:128000},
+    candidate:object({artifact_id:string,expected_revision:integer,title:{type:'string',maxLength:160},summary:{type:'string',maxLength:1000},content:{type:'string',maxLength:128000},source_path:{type:'string',maxLength:4096},
       format:{type:'string',enum:['markdown','html']},entry:{type:'string',maxLength:HTML_LIMITS.path},files:{type:'array',maxItems:HTML_LIMITS.files,
-        items:object({path:{type:'string',maxLength:HTML_LIMITS.path},content:{type:'string',maxLength:HTML_LIMITS.bytes},base64:{type:'string',maxLength:HTML_BASE64_LIMIT}},['path'])}},['title','summary']),
+        items:object({path:{type:'string',maxLength:HTML_LIMITS.path},content:{type:'string',maxLength:HTML_LIMITS.bytes},base64:{type:'string',maxLength:HTML_BASE64_LIMIT},source_path:{type:'string',maxLength:4096}},['path'])}},['title','summary']),
     attachments:{type:'array',maxItems:8,items:object({kind:{enum:['image','file']},path:string,name:string},['kind','path'])}},['kind','background','message'])},
   {name:'bernard_review_read',description:'读取复盘所需的本地原文件；按offset分页，不执行文件。',inputSchema:object({path:string,offset:integer,limit:{type:'integer',minimum:1,maximum:20000}},['path'])},
   {name:'bernard_verified_tool',description:'把已有成功证据且已读取核对的脚本或模板原样保存到实例工具目录；不执行或改写原件，不能保存推测工具。',inputSchema:object({source_path:string,relative_path:string},['source_path','relative_path'])},
@@ -81,7 +81,7 @@ export function createBranchTools({bernardRoot=resolve(ROOT,'../../../../core/ag
         let args=params.arguments??params.input??{};
         if(typeof args==='string')args=JSON.parse(args);
         if(name==='bernard_mem_memory'||name==='bernard_mem_context'){
-          if(review&&name==='bernard_mem_memory'&&args?.op==='restore')throw new ToolFailure('BRANCH_TOOL_FORBIDDEN','内部复盘不恢复历史修订。',{effect:'none'});
+          if(review&&name==='bernard_mem_memory'&&['restore','delete','delete_topic','replace_topic'].includes(args?.op))throw new ToolFailure('BRANCH_TOOL_FORBIDDEN','内部复盘不执行历史恢复、删除或 Topic 替换维护操作。',{effect:'none'});
           const session=sessionPrefix+sessionId;
           const value=await callTool(config,name,args,callId,context.signal,{client:executor,session,turn:context.turnId||params.turnId,
             requestId:JSON.stringify([executor,session,callId]),requestIdentityScope:context.requestIdentityScope,

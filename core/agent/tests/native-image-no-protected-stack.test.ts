@@ -14,7 +14,7 @@ test('native Webchat images have no protected execution stack',()=>{
  const sources=[
   join(runtime,'main-ingress.ts'),join(runtime,'main-service.ts'),join(runtime,'broker.ts'),join(runtime,'extension.ts'),
   join(runtime,'turn-context.ts'),join(runtime,'main-activity.ts'),join(agent,'src/bernard-mem/index.ts'),
-  join(agent,'../dependencies/llm-proxy.mjs'),join(webchat,'lib/catalog.mjs'),
+  join(agent,'../dependencies/model-proxy.mjs'),join(webchat,'lib/catalog.mjs'),
  ].map(path=>[path,readFileSync(path,'utf8')] as const);
  const forbidden=/BERNARD_MAIN_VISION|MAIN_IMAGE_|main_vision|webMainVision|webMainReceipt|webMainProtected|webModelScope|webNativeHistory|PRIVATE_MAIN_TURN|visionProtected|privateToolIds/;
  for(const [path,source] of sources)assert.doesNotMatch(source,forbidden,path);

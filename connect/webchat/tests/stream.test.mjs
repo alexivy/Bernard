@@ -323,3 +323,80 @@ test('SSE heartbeat expires authentication and per-session limits bound multi-ta
   assert.equal((await fetch(origin+'/api/events',{headers:{cookie}})).status,401);
  }finally{controllers.forEach(c=>c.abort());await app.close();t.mock.timers.reset();}
 });
+
+test('cleanStreamFrame keeps branch:true only on catalog.changed and strips unknown fields everywhere else',()=>{
+ const common={runtime_epoch:'synthetic-epoch',seq:3};
+ assert.deepEqual(cleanStreamFrame({...common,event:'catalog.changed',branch:true,text:'never',task_id:'x'}),{...common,event:'catalog.changed',branch:true});
+ assert.deepEqual(cleanStreamFrame({...common,event:'catalog.changed'}),{...common,event:'catalog.changed'});
+ for(const value of [false,'true',1,null,{}])assert.deepEqual(cleanStreamFrame({...common,event:'catalog.changed',branch:value}),{...common,event:'catalog.changed'});
+ assert.equal('branch' in cleanStreamFrame({...snapshot(3),branch:true}),false);
+ assert.equal('branch' in cleanStreamFrame(event(3,'run.state',{branch:true})),false);
+ // The reducer treats it as a plain sequenced frame.
+ let s=reduceStream(emptyStream(),snapshot());s=reduceStream(s,{...common,seq:1,event:'catalog.changed',branch:true});
+ assert.equal(s.seq,1);assert.equal(s.current.state,'processing');
+});
+
+test('Main trace on current is allow-listed and bounded to 12 steps; a malformed trace is dropped without invalidating the frame',()=>{
+ const step=(index,extra={})=>({name:'tool'+index,state:'succeeded',started_at:'2026-01-01T00:00:00Z',ended_at:'2026-01-01T00:00:01Z',...extra});
+ const good=Array.from({length:12},(_,index)=>step(index));
+ const clean=cleanStreamFrame(snapshot(1,{...base,trace:good,secret:'x'})).current;
+ assert.equal(clean.trace.length,12);assert.equal('secret' in clean,false);
+ assert.deepEqual(Object.keys(clean.trace[0]).sort(),['ended_at','name','started_at','state']);
+ assert.equal(cleanStreamFrame(snapshot(1,{...base,trace:[...good,step(13)]})).current.state,base.state);
+ assert.equal('trace' in cleanStreamFrame(snapshot(1,{...base,trace:[...good,step(13)]})).current,false);
+ for(const bad of [step(1,{state:'cancelled'}),step(1,{name:''}),step(1,{name:'a‮b'}),step(1,{started_at:'nope'}),step(1,{name:'x'.repeat(65)}),null,'text'])
+  {const frame=cleanStreamFrame(snapshot(1,{...base,trace:[bad]}));assert.ok(frame);assert.equal(frame.current.state,base.state);assert.equal('trace' in frame.current,false);}
+ {const frame=cleanStreamFrame(snapshot(1,{...base,trace:'text'}));assert.ok(frame);assert.equal('trace' in frame.current,false);}
+ const stripped=cleanStreamFrame(snapshot(1,{...base,trace:[{...step(1),args:{k:'SECRET'},text:'SECRET'}]})).current;
+ assert.equal(JSON.stringify(stripped).includes('SECRET'),false);
+ assert.equal('trace' in cleanStreamFrame(snapshot(1,{...base,trace:[]})).current,false);
+});
+
+test('a branch-only frame advances branchTick without reading the message catalog, while other frames behave as before',async()=>{
+ let source,reads=0;
+ const client=createChatClient({eventSource:()=>source={close(){},addEventListener(name,fn){this[name]=fn;}},pollMs:60000,
+  fetch:async url=>{if(url==='/api/session')return Response.json({authenticated:true,instanceId:'fake'});reads++;return Response.json({messages:[],cursor:'c',hasMore:false});}});
+ try{
+  await client.start();source.main({data:JSON.stringify(snapshot())});
+  await wait(()=>reads>=1);const baseline=reads,tick=client.getSnapshot().branchTick;
+  source.main({data:JSON.stringify({event:'catalog.changed',runtime_epoch:'synthetic-epoch',seq:1,branch:true})});
+  assert.equal(client.getSnapshot().branchTick,tick+1);assert.equal(client.getSnapshot().stream.seq,1);
+  await new Promise(resolve=>setTimeout(resolve,40));assert.equal(reads,baseline);
+  source.main({data:JSON.stringify({event:'catalog.changed',runtime_epoch:'synthetic-epoch',seq:2})});
+  await wait(()=>reads>baseline);assert.equal(client.getSnapshot().branchTick,tick+1);
+ }finally{client.stop();}
+});
+
+const emoji=count=>'😀'.repeat(count);
+test('a trace with an over-long astral tool name only loses its trace: the frame, run state and activity survive',()=>{
+ const step=name=>({name,state:'running',started_at:'2026-01-01T00:00:00Z'});
+ // 40 emoji = 80 UTF-16 units but only 40 code points: legal for the server, so it must also pass here.
+ const legal=cleanStreamFrame(snapshot(2,{...base,trace:[step(emoji(40))]}));
+ assert.equal(legal.current.trace[0].name,emoji(40));
+ // 65 code points exceeds the server limit: only the trace is dropped, never the frame.
+ for(const frame of [snapshot(2,{...base,trace:[step(emoji(65))]}),event(2,'run.state',{trace:[step(emoji(65))]})]){
+  const clean=cleanStreamFrame(frame);
+  assert.ok(clean,'frame must stay valid');assert.equal('trace' in (clean.current??clean),false);
+  assert.equal((clean.current??clean).state,'processing');assert.equal((clean.current??clean).request_id,'synthetic-request');
+ }
+ // The reducer keeps the stream alive instead of resetting it.
+ let s=reduceStream(emptyStream(),snapshot());
+ s=reduceStream(s,event(1,'run.state',{trace:[step(emoji(65))]}));
+ assert.equal(s.epoch,'synthetic-epoch');assert.equal(s.seq,1);assert.equal('trace' in s.current,false);
+ // One bad step drops the whole decorative trace, not the frame.
+ const mixed=cleanStreamFrame(snapshot(2,{...base,trace:[step('ok'),step(emoji(65))]}));
+ assert.ok(mixed);assert.equal('trace' in mixed.current,false);
+});
+
+test('tool name limits count code points like the server and still refuse control and Bidi characters everywhere',()=>{
+ const activity=name=>({category:'activity',visibility:'current_user',event_id:'e1',order:1,revision:1,execution_id:'synthetic-request',display_text:'正在调用工具',action:'tool',created_at:'2026-01-01T00:00:00Z',tool:{name,state:'running'}});
+ const withActivity=name=>cleanStreamFrame(snapshot(1,{...base,activity:activity(name)}));
+ assert.ok(withActivity(emoji(64)));assert.equal(withActivity(emoji(64)).current.activity.tool.name,emoji(64));
+ assert.equal(withActivity(emoji(65)),null);
+ assert.ok(withActivity('a'.repeat(64)));assert.equal(withActivity('a'.repeat(65)),null);
+ const bads=['a\u0007b','a\u202eb','a\u2066b','a\u061cb','a\nb',''];
+ for(const bad of bads)assert.equal(withActivity(bad),null,JSON.stringify(bad));
+ const traceOf=name=>cleanStreamFrame(snapshot(1,{...base,trace:[{name,state:'running',started_at:'2026-01-01T00:00:00Z'}]})).current;
+ for(const bad of bads)assert.equal('trace' in traceOf(bad),false,JSON.stringify(bad));
+ assert.equal(traceOf(emoji(64)).trace[0].name,emoji(64));assert.equal('trace' in traceOf(emoji(65)),false);
+});

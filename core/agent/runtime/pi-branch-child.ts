@@ -1,5 +1,6 @@
 // No Pi import before choosing evidence-only mode. Large native history never
 // enters the broker, even during cold receipt recovery.
+import {captureNodeEnvProxy,restoreNodeEnvProxy} from '../../dependencies/model-proxy.mjs';
 import {Socket} from 'node:net';
 import {readFileSync} from 'node:fs';
 import {join} from 'node:path';
@@ -60,7 +61,9 @@ async function handle(op:string,data:any):Promise<any>{
  if(op==='initialize'){
   if(initialized)throw Error('pi_child_already_initialized');initialized=true;init=data;
   if(data.oldFile){const {legacyImageInspector,ImageBudget,imageLimits}=await import('./pi-image-budget.ts');const images=legacyImageInspector();let sessionId='';preflightSession(sessionPath(data.oldFile),entry=>{if(entry.type==='session'){if(typeof entry.id!=='string'||!/^[a-zA-Z0-9-]{1,128}$/.test(entry.id))throw Error('pi_session_header_invalid');sessionId=entry.id;}images.visit(entry);});if(!sessionId)throw Error('pi_session_header_invalid');new ImageBudget(join(data.oldFile,'..','image-assets',sessionId),imageLimits(),images.bytes());(globalThis as any)[Symbol.for('bernard.pi.legacy.image.bytes')]=images.bytes();init.oldVersion=nativeFileVersion(data.oldFile);}
+  captureNodeEnvProxy();
   const {createAgentSession,DefaultResourceLoader,ModelRuntime,SessionManager,SettingsManager}=await import('@earendil-works/pi-coding-agent');
+  restoreNodeEnvProxy();
   const {roleModel}=await import('./model-roles.ts');
   const {resolveSubagentsRoot}=await import('./subagent-package.ts');
   const {toolkitWebSocketPath}=await import('../../dependencies/toolkit-package.ts');
@@ -79,7 +82,7 @@ async function handle(op:string,data:any):Promise<any>{
   const paths=['./extension.ts','../../extensions/mcp-sdk-loader.ts','./subagent-status.ts','../../extensions/instance-context.ts',
    '../../extensions/outbound-policy.ts','./pi-owned-shell.ts','../../extensions/loop-guard.ts','../../extensions/pi-guard.ts','../../extensions/bernard-mem.ts'];
   types.registerAgents(new Map([['bernard-worker',{name:'bernard-worker',description:'Bernard持久执行分支',builtinToolNames:types.BUILTIN_TOOL_NAMES,
-   extensions:[...paths.map(p=>fileURLToPath(new URL(p,import.meta.url))),toolkitWebSocketPath(),fileURLToPath(new URL('./pi-image-budget.ts',import.meta.url))],
+   extensions:[...paths.map(p=>fileURLToPath(new URL(p,import.meta.url))),toolkitWebSocketPath(),fileURLToPath(new URL('./pi-image-budget.ts',import.meta.url)),fileURLToPath(new URL('./pi-semantic-batch.ts',import.meta.url))],
    skills:false,disallowedTools:['tada_tasks','bernard_chat_history'],persistSession:true,outputTranscript:false,
    sessionDir:data.sessionDir,systemPrompt:data.workerPrompt,promptMode:'append',isolation:'off',allowedSubagents:undefined}]]));
   manager=new AgentManager(undefined,1);manager.setMaxConcurrentForeground(1);

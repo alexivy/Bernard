@@ -34,6 +34,14 @@ so both desktop and Android Termux instances use the exact same local adapter.
   - Sharing the machine OS keyring is disabled by default and requires explicit
     opt-in via `config/native-executors.json`:
     `"antigravity-cli": { "allowSharedOsKeyring": true }`.
+  - On macOS, when `allowSharedOsKeyring: true` is enabled, `antigravity-cli`
+    and `start.sh --native agy` run with a dedicated `HOME`
+    (`<instance>/.bernard/agy-keyring-home`) that symlinks only `.gemini` to
+    `<instance>/.bernard/home/.gemini` and `Library/Keychains` to the OS user's
+    `~/Library/Keychains`. Local `~/.gemini` plugins/skills/MCP/hooks/settings
+    remain isolated, and sibling `codex-cli` / `claude-code` executors never see
+    the host `Library/Keychains`. Disabling the flag removes the managed
+    `Library/Keychains` symlink.
 - Proxy configuration lives exclusively in `config/native-executors.json` under
   `antigravity-cli.proxy` (file mode `0600`) and automatically preserves
   `127.0.0.1,localhost,::1` in `NO_PROXY`/`no_proxy`.

@@ -8,7 +8,7 @@ if(args.includes('-p')||args.includes('--print')||(mode>=0&&args[mode+1]!=='rpc'
 const socketPath=process.env.BERNARD_AGENT_STATE&&process.env.BERNARD_AGENT_STATE+'/broker.sock';
 const project=process.env.CC_PROJECT,channel=process.env.CC_SESSION_KEY;
 if(!socketPath||!project||!channel){process.stderr.write('pi-connect-adapter: missing broker route\n');process.exit(1);}
-const socket=createConnection(socketPath),pending=new Map();let ready=false,serial=0;
+const socket=createConnection(socketPath),pending=new Map();let ready=false,reloading=false,serial=0,reloadHold;
 const emit=frame=>{if(!process.stdout.write(JSON.stringify(frame)+'\n'))socket.pause();};
 process.stdout.on('drain',()=>socket.resume());
 const timer=setTimeout(()=>{process.stderr.write('pi-connect-adapter: broker handshake timed out\n');socket.destroy();process.exitCode=1;},10000);
@@ -28,6 +28,7 @@ lines.on('line',line=>{
  try{
   if(Buffer.byteLength(line)>52*1024*1024)throw Error();const frame=JSON.parse(line);
   if(!ready){if(frame.kind!=='ready')throw Error();ready=true;clearTimeout(timer);input.resume();return;}
+  if(frame.kind==='reloading'){reloading=true;return;}
   if(frame.kind==='response'){
    const command=pending.get(String(frame.id));if(!command)return;pending.delete(String(frame.id));
    const data=command.command==='get_state'?{sessionId:frame.data?.conversation_id,isStreaming:frame.data?.busy,model:frame.data?.model,thinkingLevel:frame.data?.thinking_level}:frame.data;
@@ -43,6 +44,14 @@ lines.on('line',line=>{
  }catch{socket.destroy();process.exitCode=1;}
 });
 socket.on('error',()=>{clearTimeout(timer);process.stderr.write('pi-connect-adapter: broker connection failed\n');process.exitCode=1;});
-socket.on('close',()=>{clearTimeout(timer);input.close();process.stdin.destroy();if(pending.size)process.exitCode=1;});
-input.on('close',()=>socket.end());
-process.on('SIGTERM',()=>socket.destroy());process.on('SIGINT',()=>socket.destroy());
+socket.on('close',()=>{
+ clearTimeout(timer);
+ if(reloading&&!pending.size){
+  reloadHold=setTimeout(()=>{input.close();process.stdin.destroy();},15000);
+  return;
+ }
+ input.close();process.stdin.destroy();if(pending.size)process.exitCode=1;
+});
+input.on('close',()=>{clearTimeout(reloadHold);socket.end();});
+process.on('SIGTERM',()=>{clearTimeout(reloadHold);socket.destroy();input.close();process.stdin.destroy();});
+process.on('SIGINT',()=>{clearTimeout(reloadHold);socket.destroy();input.close();process.stdin.destroy();});

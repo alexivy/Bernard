@@ -61,7 +61,7 @@ export function createBernardMem(overrides:Partial<BernardMemConfig>={},options:
         if(!manager)throw new Error('Bernard-mem缺少宿主会话上下文');
         const session=manager.getSessionId();
         const turn=[...manager.getBranch()].reverse().find(entry=>entry.type==='message'&&entry.message.role==='user')?.id;
-        if(options.authorizeWrite&&tool.name==='bernard_mem_memory'&&['save_topic','remember','restore'].includes(String(p.op)))
+        if(options.authorizeWrite&&tool.name==='bernard_mem_memory'&&['save_topic','remember','restore','delete','delete_topic','replace_topic'].includes(String(p.op)))
           await options.authorizeWrite(Object.fromEntries(Object.entries(p).filter(([,value])=>value!==null)),signal);
         const value=await dispatch(required(),tool.name,p,{actor:'ai',client:'pi',session,turn,requestId:`pi:${session}:${callId}`,signal});
         return reply(tool.name==='bernard_mem_context'&&p.op==='status'?{...value as object,role:currentConfig?.role,...(review?{review:review.status}:{})}:value);

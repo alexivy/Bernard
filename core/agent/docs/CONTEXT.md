@@ -6,7 +6,7 @@ broker 唯一 main 的 Bernard 系统提示由 `src/main-prompt.ts` 统一装配
 
 `--prepare` 还会把源码 `docs/BERNARD.md`、版本化兼容清单和规范化实例显示名原子投影到实例 `.bernard/`。`bernard_instance` 每轮注入清晰的实例显示名事实，并明确它不等同于 SOUL 身份或内部稳定 ID；同时只注入固定路径、版本、digest、schema 版本、只读控制面状态和兼容门禁，不注入完整手册正文。main 在用户询问安装、配置、维护、模型选择或排障时再按需读取匹配版本的手册。投影不匹配仍允许只读诊断，但 `mutation_allowed` 固定为 false；本版 `bernard_config` 仅向唯一 main 暴露 describe/get/list_profiles/explain/validate/plan，不提供配置写入、绑定、回滚、热切或重启。Runtime Profile 只决定模型与推理，始终与权限承载的 `native_options` 分离。
 
-使用 Pi 1.8.0 公开 `systemPromptOptions.customPrompt`、`sections` 和 `skills`，以简洁的 Bernard main 开场白替换 Pi 原生 coding assistant preamble 并省略原生 `<tools>`/`<rules>`/`<docs>` 段，同时保留结构化命名段、`<cwd>` 和角色技能目录；不再用正则裁剪原生段或 `forceSystemPrompt` 整段覆盖 main 系统提示。角色 Skill 目录按配置选择，正文按需读取；Router 配置了 Skill 时提供原生 read，避免 Pi 因缺少读取工具而省略目录。VISION 保留为设计文档，main 不再加载 voice 或运行副本 BERNARD_ENTRY，风格由 SOUL 承载。记忆规则由公共包提供完整 charter 原则、evolution-policy 原文和独立 bindings 映射，不再加载或校验实例的旧 AGENTS/charter/WORKSHOP/BERNARD_ENTRY；旧文件保留但不作为本轮规则下发证据。Codex 和 Claude Code 通过适配器附加同一公共规则，不因 MCP 连通就推定 Hook 已注入或模型已遵守。
+使用 Pi 1.9.1 公开 `systemPromptOptions.customPrompt`、`sections` 和 `skills`，以简洁的 Bernard main 开场白替换 Pi 原生 coding assistant preamble 并省略原生 `<tools>`/`<rules>`/`<docs>` 段，同时保留结构化命名段、`<cwd>` 和角色技能目录；不再用正则裁剪原生段或 `forceSystemPrompt` 整段覆盖 main 系统提示。角色 Skill 目录按配置选择，正文按需读取；Router 配置了 Skill 时提供原生 read，避免 Pi 因缺少读取工具而省略目录。VISION 保留为设计文档，main 不再加载 voice 或运行副本 BERNARD_ENTRY，风格由 SOUL 承载。记忆规则由公共包提供完整 charter 原则、evolution-policy 原文和独立 bindings 映射，不再加载或校验实例的旧 AGENTS/charter/WORKSHOP/BERNARD_ENTRY；旧文件保留但不作为本轮规则下发证据。Codex 和 Claude Code 通过适配器附加同一公共规则，不因 MCP 连通就推定 Hook 已注入或模型已遵守。
 
 装配失败会阻止工具。broker 另核对本轮来源与装配回执，成功写入原生会话/轮次关联后才允许受信工具操作；无工具调用的回合也必须通过同样校验才能保存最终决定。实例文件恢复后下一轮可恢复。空 SOUL/USER 合法，现有路径、32KiB 和环境非空约束保持。
 

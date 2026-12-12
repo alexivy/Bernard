@@ -6,7 +6,6 @@ import type {Config} from '../src/config.ts';
 import type {BranchExecutor,DeliveryEvidence} from './executors.ts';
 import type {BranchReportHost,MessageContext} from './branch-reports.ts';
 import type {UpstreamIngress} from './upstream-ingress.ts';
-import type {WebchatHandoffs} from './webchat-handoff.ts';
 import {TeamMessages,eventKey} from './team-messages.ts';
 import {pendingBranchDeliveries,resumeWaitingReply} from './branch-delivery.ts';
 import {deliveryText} from './team-receiver.ts';
@@ -59,7 +58,6 @@ export type BernardBranchExecutorOptions={
  parentSocket:string;
  memoryRoot:string;
  upstream?:UpstreamIngress;
- webHandoffs?:WebchatHandoffs;
  env?:NodeJS.ProcessEnv;
  pollMs?:number;
  peerDomains?:readonly BranchPeerDomain[]|(()=>readonly BranchPeerDomain[]);
@@ -67,7 +65,7 @@ export type BernardBranchExecutorOptions={
 };
 
 export function createBernardBranchExecutor(options:BernardBranchExecutorOptions):BranchExecutor{
- const {entry,store,config,reportHost,parentInstanceId,parentSocket,memoryRoot,upstream,webHandoffs,env=process.env,pollMs=120,peerDomains,onPeerRequest}=options;
+ const {entry,store,config,reportHost,parentInstanceId,parentSocket,memoryRoot,upstream,env=process.env,pollMs=120,peerDomains,onPeerRequest}=options;
  const executorId=entry.executor_id;
  const live=new Map<string,LiveRun>();
  let closing=false;
@@ -158,14 +156,6 @@ export function createBernardBranchExecutor(options:BernardBranchExecutorOptions
      grantMaterials.push({id:String(a.id),name:String(a.name||a.id),mime:String(a.mime||'application/octet-stream'),sha256:String(a.sha256),bytes:()=>readFileSync(String(a.path))});
     }
    }
-  }
-  if(webHandoffs){
-   try{
-    for(const item of webHandoffs.materialsForInstance(job)){
-     materials.push({id:item.id,name:item.name,mime:item.mime,size:item.size,sha256:item.sha256,expires_at:item.expires_at,...(item.main_read_hint?{main_read_hint:item.main_read_hint}:{})});
-     grantMaterials.push({id:item.id,name:item.name,mime:item.mime,sha256:item.sha256,bytes:item.bytes});
-    }
-   }catch{/* Webchat handoff unavailable or expired */}
   }
 
   // Gather frozen ReadingContext document/artifact if bound to originating main turn.

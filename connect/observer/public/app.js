@@ -1,5 +1,6 @@
 import {createMemoryView} from './memory.js';
 import {createFlowsView} from './flows.js';
+import {createMainHealthView} from './main-health.js';
 import {createTimeline} from './timeline.js';
 
 const $ = id => document.getElementById(id);
@@ -19,7 +20,7 @@ const executors = { 'pi-subagents-sdk': 'Pi', 'codex-cli': 'Codex', 'claude-code
 const statuses = { running: '执行中', queued: '排队中', paused: '已暂停', completed: '已完成', failed: '失败', cancelled: '已取消', interrupted: '已中断', inProgress: '执行中', pending: '待处理', succeeded: '成功', success: '成功', declined: '已拒绝', errored: '错误', unknown: '未知' };
 const kinds = { user: '输入', assistant: '助手', thinking: '思考', tool: '工具', system: '系统' };
 const state = { connected: false, view:'main', embeddedTask:false, eventPending:null, eventHasNew:false, task: null, tasks: [], taskGeneration: 0, viewGeneration: 0, taskController: null, eventController: null, detailInFlight: null, authController: null, taskPager: pager(), eventPager: pager(), details: new Map(), eventItems: [], filters: { query: '', executor: '', status: '' } };
-let searchTimer,memoryView,flowsView,navigationController,branchTimeline;
+let searchTimer,memoryView,flowsView,mainHealthView,navigationController,branchTimeline;
 let taskRows=new Map(),eventRows=new Map();
 
 function pager() { return { cursor: null, previous: [], next: null, page: 1 }; }
@@ -89,7 +90,7 @@ async function connect(token) {
     setConnection(result.demo ? '合成数据' : '已连接', 'connected');
     $('access-token').value = '';
     activateView(state.view);
-  } catch (error) { if (state.authController===controller&&error.name !== 'AbortError') { state.connected = false; setConnection('未连接', 'error'); show('auth-panel', true); show('workspace', false);show('memory-workspace',false);show('flows-workspace',false);show('view-navigation',false); notice('auth-error', errorText(error)); } }
+  } catch (error) { if (state.authController===controller&&error.name !== 'AbortError') { state.connected = false; setConnection('未连接', 'error'); show('auth-panel', true); show('workspace', false);show('memory-workspace',false);show('flows-workspace',false);show('main-health-workspace',false);show('view-navigation',false); notice('auth-error', errorText(error)); } }
   finally { if (state.authController === controller) $('connect-button').disabled = false; }
 }
 
@@ -303,10 +304,10 @@ function clearBranchView(){
 }
 function activateView(view,{kind,id}={}){
   if(!state.connected)return;
-  clearBranchView();memoryView?.deactivate();flowsView?.deactivate();state.view=['memory','broker','main'].includes(view)?view:'branches';
-  const memory=state.view==='memory',flows=['broker','main'].includes(state.view);show('workspace',state.view==='branches');show('memory-workspace',memory);show('flows-workspace',flows);
-  for(const [name,tabId] of [['branches','view-branches'],['broker','view-broker'],['main','view-main'],['memory','view-memory']]){$(tabId).classList.toggle('is-active',state.view===name);$(tabId).setAttribute('aria-pressed',String(state.view===name));}
-  if(memory)memoryView.activate();else if(flows)flowsView.activate(state.view==='main'?'main':kind||'router',id);else loadTasks();
+  clearBranchView();memoryView?.deactivate();flowsView?.deactivate();mainHealthView?.deactivate();state.view=['memory','broker','main','main-health'].includes(view)?view:'branches';
+  const memory=state.view==='memory',flows=['broker','main'].includes(state.view);show('workspace',state.view==='branches');show('memory-workspace',memory);show('flows-workspace',flows);show('main-health-workspace',state.view==='main-health');
+  for(const [name,tabId] of [['branches','view-branches'],['broker','view-broker'],['main','view-main'],['main-health','view-main-health'],['memory','view-memory']]){$(tabId).classList.toggle('is-active',state.view===name);$(tabId).setAttribute('aria-pressed',String(state.view===name));}
+  if(state.view==='main-health')mainHealthView.activate();else if(memory)memoryView.activate();else if(flows)flowsView.activate(state.view==='main'?'main':kind||'router',id);else loadTasks();
 }
 async function navigateFlow(target){
   if(!state.connected||typeof target?.id!=='string')return;
@@ -337,13 +338,15 @@ async function inspectTask(target){
 }
 
 function disconnect({label='已断开',invalid=false}={}){
-  state.authController?.abort();state.authController=null;state.connected=false;clearBranchView();memoryView?.reset();flowsView?.reset();$('connect-button').disabled=false;
-  show('auth-panel',true);show('workspace',false);show('memory-workspace',false);show('flows-workspace',false);show('view-navigation',false);show('disconnect',false);show('demo-badge',false);setConnection(label,invalid?'error':'');notice('auth-error',invalid?'会话已失效，请手动重新连接。':'');
+  state.authController?.abort();state.authController=null;state.connected=false;clearBranchView();memoryView?.reset();flowsView?.reset();mainHealthView?.reset();$('connect-button').disabled=false;
+  show('auth-panel',true);show('workspace',false);show('memory-workspace',false);show('flows-workspace',false);show('main-health-workspace',false);show('view-navigation',false);show('disconnect',false);show('demo-badge',false);setConnection(label,invalid?'error':'');notice('auth-error',invalid?'会话已失效，请手动重新连接。':'');
 }
 memoryView=createMemoryView({api,isActive:()=>state.connected&&state.view==='memory',announce});
+mainHealthView=createMainHealthView({api,isActive:()=>state.connected&&state.view==='main-health',announce});
 flowsView=createFlowsView({api,isActive:()=>state.connected&&['broker','main'].includes(state.view),announce,onNavigate:navigateFlow,onTaskInspect:inspectTask,onInspectorReset:resetTaskInspector});
 $('view-branches').addEventListener('click',()=>{if(state.view!=='branches')activateView('branches');});
 $('view-memory').addEventListener('click',()=>{if(state.view!=='memory')activateView('memory');});
+$('view-main-health').addEventListener('click',()=>{if(state.view!=='main-health')activateView('main-health');});
 for(const view of ['broker','main'])$('view-'+view).addEventListener('click',()=>{if(state.view!==view)activateView(view);});
 $('auth-form').addEventListener('submit', event => {
   event.preventDefault(); if ($('connect-button').disabled) return;

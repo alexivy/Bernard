@@ -1,3 +1,4 @@
+import {restoreNodeEnvProxy} from "../../dependencies/model-proxy.mjs";
 import { mkdirSync, existsSync } from "node:fs";
 import { join } from "node:path";
 import {
@@ -14,6 +15,8 @@ import {roleCapabilities,type CapabilityRole} from './capabilities.ts';
 import {roleCapabilitiesExtension,roleMcpTools,roleMcpToolPatterns} from './capabilities-extension.ts';
 import {activityWorker,type HostActivity} from '../runtime/host-activity.ts';
 import {bernardMemReview,type BernardMemPreparedReview} from './bernard-mem/index.ts';
+
+restoreNodeEnvProxy();
 
 export const NATIVE_TOOLS = ["read", "write", "edit", "bash", "grep", "find", "ls"];
 
@@ -57,8 +60,8 @@ export async function workerFactory(config: Config, context: ExtensionContext,
         if(!allowed)return {block:true,reason:'broker_tools_only'};
        });
       }
-      pi.on("before_provider_request", event => {
-        const payload = responsesPayload(event.payload, config.workerMaxTokens) as Record<string, unknown> | undefined;
+      pi.on("before_provider_request", (event, ctx) => {
+        const payload = responsesPayload(event.payload, config.workerMaxTokens, ctx.model?.api) as Record<string, unknown> | undefined;
         return payload && options.cacheKey && "prompt_cache_key" in payload && payload.prompt_cache_key !== undefined ? { ...payload, prompt_cache_key: options.cacheKey } : payload;
       });
     };

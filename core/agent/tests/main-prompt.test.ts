@@ -90,6 +90,10 @@ test('main dispatch and review prompts guard against scope creep and broken hand
  assert(review.includes('由用户决定先走最小路径还是顺手改造'));
  assert(review.includes('broker 确定性故障反馈'));
  assert(review.includes('禁止静默忽略'));
+ assert(review.includes('禁止静默留空'));
  assert(review.includes('续办填work.task_id'));
  assert(review.includes('一次性runtime直接写model/reasoning_level并省略profile'));
+ assert(tasks.includes('单一真源与整洁修订原则'));
+ assert(tasks.includes('定时任务入口只保留触发时机'));
+ assert(review.includes('核查是否保持单一真源与薄入口'));
 });

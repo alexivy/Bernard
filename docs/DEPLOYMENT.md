@@ -108,7 +108,7 @@ Bernard 配置在运行根 `config/`：`.env`、`agents.json`、`mcp.json`、`ex
 
 Webchat 经 broker 的本机 ACP v1 受限接口接入唯一 main，使用独立的 `webchat:bernard` 来源，启动器配置可信路由 `delivery: catalog`。普通输入和来源已绑定的后台审阅中，main 的普通中间文字在继续执行时投递，最终原生文本在结算后投递。无需选择模式、另调通知工具或重写。只向下交办时使用工具，允许空正文。中间正文只作具备来源绑定的独立消息，不批准产物或最终动作，不增加配置项。没有外部收件人的 `internal:main` 回合仍可结算已授权的内部动作，但不会把文本或产物发给任意其它渠道。普通回复、后台通知和系统失败说明的正文保存后即完成本渠道交付，不经过 pcon；该状态表示页面可恢复读取，不表示本人已读。输入携带发送方 UUID 作为可选 `request_id`：纯文字既有接口重复编号返回原受理号且不重复执行；图文输入还冻结正文、阅读引用、附件顺序与摘要，完全相同的重试返回原记录，任一项变化则冲突拒绝。既有来源权限继续校验；不带编号的旧客户端行为保持。浏览器只用短请求及双水位游标读取 Webchat 和已有 Web 历史，独立服务重启或页面离线后的消息可补读。阅读较早历史时仍刷新连接健康，恢复后发送按钮重新启用；回到最新后丢弃过期历史响应。main 读流断线错误只关闭对应连接，已受理业务保留。
 
-Webchat 不是新的调度器或历史主库，页面服务不写源账本、不展示原始工具/思考/后台输入，不自动重跑业务或审批。图文输入经 Webchat 做格式、预算、来源和幂等校验后，以普通 main 消息和 Pi 原生图片块执行；工具、MCP、记忆、派单、方案、stream、steer、重试和批准规则与纯文字一致。每份文档原件最多 4 MiB，图片原件合计最多 4 MiB，整条附件合计最多 8 MiB；所有文档共同分享 12 KiB 的模型可见前缀预算。原件接收额度不是完整文档问答承诺。唯一 main 的原生历史按可信来源分片：同一 Webchat subject 复用同一 Pi 会话，subject 轮换及其他 route 不接收旧图或旧上下文。用户主动加入本轮消息的附件会自动进入本轮 `webHandoff` 候选，不再由复选框控制；无附件消息不产生该授权，删除全部待发送附件也会回到普通文字消息。候选不会随普通 `tada_tasks` 自动转交，main 仍须依据明确委办选择相关附件并核对版本和已配置目的地；它不自动外发到 IM、外部服务或所有 branch。新来源可凭真实本人确认关联已有任务，原生本人交互继续严格校验冻结来源；旧历史和交互来源不自动迁移。原版 Pi compaction 仍是有损普通历史，已被压缩移出的图片需重新附上，不恢复图片专属选择/重注入机制，也不从 Webchat backing store 或原生 JSONL 隐式重装图片。原版 Web 与 IM 投递保持各自路由，Webchat 中可见的批准正文不能作为 IM 已送达的证据。更新后正常重启 Bernard，再重启 Webchat 读取新路由配置。完整启动、鉴权和恢复边界见 [Webchat 说明](../connect/webchat/README.md)。
+Webchat 不是新的调度器或历史主库，页面服务不写源账本、不展示原始工具/思考/后台输入，不自动重跑业务或审批。图文输入经 Webchat 做格式、预算、来源和幂等校验后，以普通 main 消息和 Pi 原生图片块执行；工具、MCP、记忆、派单、方案、stream、steer、重试和批准规则与纯文字一致。每份文档原件最多 4 MiB，图片原件合计最多 4 MiB，整条附件合计最多 8 MiB；所有文档共同分享 12 KiB 的模型可见前缀预算。原件接收额度不是完整文档问答承诺。唯一 main 的原生历史按可信来源分片：同一 Webchat subject 复用同一 Pi 会话，subject 轮换及其他 route 不接收旧图或旧上下文。新来源可凭真实本人确认关联已有任务，原生本人交互继续严格校验冻结来源；旧历史和交互来源不自动迁移。原版 Pi compaction 仍是有损普通历史，已被压缩移出的图片需重新附上，不恢复图片专属选择/重注入机制，也不从 Webchat backing store 或原生 JSONL 隐式重装图片。原版 Web 与 IM 投递保持各自路由，Webchat 中可见的批准正文不能作为 IM 已送达的证据。更新后正常重启 Bernard，再重启 Webchat 读取新路由配置。完整启动、鉴权和恢复边界见 [Webchat 说明](../connect/webchat/README.md)。
 
 `tada_tasks` 只搜索和读取现行 broker 任务/回执，不再混入或续接旧代 J/C 任务；旧映射表和 `bernard-runtime:` 会话引用不再使用，也不自动迁移或删除已有数据。旧 Core 服务及其扩展已删除，A2A 来源直接保存原生 session_id/turn_id 到 broker 现有来源字段，不创建 C/J 或新来源账本。
 
@@ -391,7 +391,7 @@ main 与 Pi branch 各用独立 provider，可配置不同地址、模型、协�
 | main 对话与通知审阅 | BERNARD_MAIN_BASE_URL | BERNARD_MAIN_MODEL | BERNARD_MAIN_API | BERNARD_MAIN_API_KEY |
 | Pi branch 执行 | `config/pi-branch.json` 的 base_url | model | api | api_key |
 
-`.env` 中 `BERNARD_MAIN_*` 留空时使用公共 BERNARD_BASE_URL、BERNARD_MODEL、BERNARD_API、BERNARD_API_KEY。API 可选 `openai-responses`、`openai-completions`、`anthropic-messages` 或 `google-generative-ai`，各组可以混用。也可设置 BERNARD_MAIN_THINKING、_CONTEXT_WINDOW、_MAX_OUTPUT_TOKENS，留空继承对应公共设置。Pi branch 只从 `config/pi-branch.json` 读取，生成后不再继承 `.env`；Codex 与 Claude Code 使用各自实例原生配置；领域 Bernard 实例（`bernard:<id>`）使用其自身实例配置。配置变更后重新启动实例生效；已有 `config/.env` 不自动插入新字段，按模板补充即可。
+`.env` 中 `BERNARD_MAIN_*` 留空时使用公共 BERNARD_BASE_URL、BERNARD_MODEL、BERNARD_API、BERNARD_API_KEY。API 可选 `openai-responses`、`openai-completions`、`anthropic-messages`、`google-generative-ai` 或 `google-interactions`（Pi 1.9.1 Google AI Ultra 同款 Interactions 协议，使用 `POST <baseUrl>/interactions:createPerUserQuota` 并自动开启 `authHeader: true` 以 `Authorization: Bearer` 鉴权），各组可以混用。也可设置 `BERNARD_PROVIDER=google-ai-ultra` / `BERNARD_MAIN_PROVIDER=google-ai-ultra`（以及 `config/pi-branch.json` 的 `"provider": "google-ai-ultra"`）直接使用 Pi 1.9.1 内置 Google AI Ultra OAuth 登录（免填 `base_url` 与 `api_key`，可通过命令行 `start.sh [--profile <名>] --native pi -- auth login google-ai-ultra` 或在已认证的 Webchat/IM 会话内发送 `/login-google [profile]` 远程登录与续签；异地浏览器授权后复制最终 `http://127.0.0.1:<端口>/oauth2callback?...` 链接发送 `/login-google <回调链接>` 即可免重启即时生效，回调链接不会以明文保存在对话账本中；支持 `/login-google status [profile]` 与 `/login-google cancel`；所有 profile（含默认 `base`）的 Pi 运行配置与 OAuth 凭据均统一隔离在 `.bernard/pi/profiles/<名>/`，而对话会话 `.bernard/pi/sessions/`、任务库与共享记忆仍保持实例级共享；在 `config/profiles/<名>/` 中覆盖为 `google-ai-ultra` 时无需清空基础 `.env` 的 URL/Key，切回自定义提供方可留空或显式设 `custom`）。也可设置 BERNARD_MAIN_THINKING、_CONTEXT_WINDOW、_MAX_OUTPUT_TOKENS，留空继承对应公共设置。Pi branch 只从 `config/pi-branch.json` 读取，生成后不再继承 `.env`；Codex 与 Claude Code 使用各自实例原生配置；领域 Bernard 实例（`bernard:<id>`）使用其自身实例配置。配置变更后重新启动实例生效；已有 `config/.env` 不自动插入新字段，按模板补充即可。
 
 生成的 Pi 配置仅保存环境变量引用，API Key 留在进程环境，不把密钥正文写入 models.json。Pi 1.4 使用 `$变量名` 解析环境引用，普通变量名字符串会被当作密钥字面量。每组独立 provider 也允许使用相同模型名而连接不同服务。选定模型不存在时直接报错，不回退到其他角色模型。
 
@@ -401,9 +401,11 @@ main 与 Pi branch 各用独立 provider，可配置不同地址、模型、协�
 
 ## 模型专用代理
 
-在运行目录 `config/.env` 设置 `BERNARD_LLM_PROXY=http://127.0.0.1:7897`，随后重新启动实例。支持外部 HTTP/HTTPS 代理地址（可含用户名和密码），不支持 SOCKS/PAC；Bernard 不提供通用代理服务。Pi 两组模型留空时显式直连，不使用继承的通用环境代理；设置后 MAIN、BRANCH 的 Pi 模型使用该代理，失败不绕过直连并保留 TLS 校验。Codex 与 Claude 不消费该变量；需要代理时，分别在 `config/native-executors.json` 的 `codex-cli.proxy` 与原生 Claude `settings.json.env` 配置标准 HTTP_PROXY、HTTPS_PROXY、ALL_PROXY、NO_PROXY，由各自原生运行时解释。不要将含代理凭据的实例配置提交到源码。
+在运行目录 `config/.env`（或对应 `config/profiles/<名称>/.env`）设置 `BERNARD_LLM_PROXY=http://127.0.0.1:7897`，随后重新启动实例。支持外部 HTTP/HTTPS 代理地址（可含用户名和密码），不支持 SOCKS/PAC；Bernard 不提供通用代理服务。
 
-Pi 实现通过自有扩展调用公开 provider 注册和请求级 fetch 接口；WebSocket 与不接受自定义 `options.fetch` 的协议（如 `google-generative-ai`）按模型请求异步上下文选择 agent/fetch，上下文之外的非模型请求仍直通原进程 `fetch`/WebSocket，不修改全局 dispatcher。传输是否启用 WebSocket 仍由原版决定，发生 HTTP 回退时仍使用同一代理。此 Pi 专用配置不改 IM、MCP、普通工具联网和本地 broker 通信的代理设置；原生执行器的标准代理可能被其工具继承。修改后不需要重建 Web；更新依赖仍使用 `install.sh`。
+Pi 侧（`MainPi`、`pi-branch` 子进程、`/login-google` 令牌交换进程与 `start.sh --native pi`）不再在 JS 代码内劫持 `fetch` / `WebSocket` 或覆写 provider，而是统一通过 Node.js 原生环境变量代理（`NODE_USE_ENV_PROXY=1`、`HTTP_PROXY`、`HTTPS_PROXY`、`http_proxy`、`https_proxy` 与回环直连 `NO_PROXY=127.0.0.1,localhost,::1`）生效，覆盖全部 Pi 协议（含 WebSocket、Google API 与内置 `google-ai-ultra` OAuth 刷新），并保留 TLS 校验、代理故障不绕过直连。
+
+当 `BERNARD_LLM_PROXY` 留空时：若启动进程显式设置了 `NODE_USE_ENV_PROXY=1` 及标准 `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`，Pi 子进程将直接沿用该 Node 原生环境变量代理（并保证回环地址在 `NO_PROXY` 中）；否则会清理继承的代理变量并显式直连。该代理只注入 Pi LLM/OAuth 子进程，不改写 `pi-connect`（IM）、`broker` 自身通信或原生执行器；Codex、Claude Code 与 Antigravity CLI 仍使用各自原生代理配置（且不继承 `NODE_USE_ENV_PROXY`）。修改后不需要重建 Web；不要将含代理凭据的实例配置提交到源码。
 
 ## 按角色配置 Skill 与 MCP
 

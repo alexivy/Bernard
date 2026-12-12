@@ -3,7 +3,7 @@ import { resolve } from "node:path";
 import { parseEnv } from "node:util";
 
 export type Thinking = "off" | "minimal" | "low" | "medium" | "high" | "xhigh";
-export type ModelApi = "openai-responses" | "openai-completions" | "anthropic-messages" | "google-generative-ai";
+export type ModelApi = "openai-responses" | "openai-completions" | "anthropic-messages" | "google-generative-ai" | "google-interactions";
 export interface Config {
   cwd: string; stateRoot: string; workspaceRoot: string; maxConcurrent: number;
   mainThinking: Thinking; workerThinking: Thinking; mainModel?: string; workerModel?: string;
@@ -34,9 +34,10 @@ export function readConfig(cwd: string): Config {
     "openai-completions": "openai-completions",
     "anthropic-messages": "anthropic-messages",
     "google-generative-ai": "google-generative-ai",
+    "google-interactions": "google-interactions",
   };
   const api = apiMap[mode];
-  if (!api) throw new Error("TADA_API_MODE必须是responses、chat_completions、anthropic-messages或google-generative-ai");
+  if (!api) throw new Error("TADA_API_MODE必须是responses、chat_completions、anthropic-messages、google-generative-ai或google-interactions");
   return {
     cwd, stateRoot: resolve(cwd, env.BERNARD_STATE_ROOT || env.TADA_PI_STATE_ROOT || ".bernard/pi"),
     workspaceRoot: resolve(cwd, env.BERNARD_WORKSPACE_ROOT || env.TADA_PI_WORKSPACE_ROOT || "branch"),
@@ -55,6 +56,7 @@ export function providerConfig(config: Config) {
   if (!ids.length) return undefined;
   return {
     baseUrl: config.baseUrl, apiKey: config.apiKey, api: config.api,
+    ...(config.api === "google-interactions" ? { authHeader: true } : {}),
     models: ids.map(id => ({ id, name: id, reasoning: true, input: ["text", "image"] as ("text" | "image")[],
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
       contextWindow: config.contextWindow, maxTokens: Math.max(config.workerMaxTokens, config.mainMaxTokens) })),
@@ -64,9 +66,11 @@ export function splitModel(value: string, defaultProvider: string): [string, str
   const slash = value.indexOf("/");
   return slash < 0 ? [defaultProvider, value] : [value.slice(0, slash), value.slice(slash + 1)];
 }
-export function responsesPayload(payload: unknown, maxTokens: number): unknown {
+export function responsesPayload(payload: unknown, maxTokens: number, api?: string): unknown {
+  if (api && api !== "openai-responses" && api !== "azure-openai-responses" && api !== "openai-codex-responses") return undefined;
   if (!payload || typeof payload !== "object" || !("input" in payload) || !("model" in payload)) return undefined;
   const p = payload as Record<string, unknown>;
+  if ("generation_config" in p || "system_instruction" in p) return undefined;
   return { ...p, store: false, max_output_tokens: maxTokens,
     include: [...new Set([...(Array.isArray(p.include) ? p.include : []), "reasoning.encrypted_content"])] };
 }

@@ -6,7 +6,8 @@ import {MainPi,type MainPiObservation} from './main-pi.ts';
 import {MainIngress,connectDelivery,type MainNotice} from './main-ingress.ts';
 import type {HostActivity} from './host-activity.ts';
 import {createAttachmentAuthority} from '../../../connect/webchat/lib/config.mjs';
-import type {WebchatHandoffs} from './webchat-handoff.ts';
+import {createMainTelemetry} from './main-telemetry.ts';
+import {applyNodeLLMProxyEnv} from '../../dependencies/model-proxy.mjs';
 
 /** Adopt only the exact main referenced by Connect's persisted owner binding.
  * Never choose a session by modification time or read conversation bodies. */
@@ -55,7 +56,7 @@ export type UpstreamMainHooks={
  onFailed?:(turnId:string,routeChannel:string,error:string)=>void;
 };
 /** Only process assembly lives here; Router and branch policy are unchanged. */
-export function createMainService(db:DatabaseSync,state:string,current:(notice:MainNotice,approved?:boolean)=>boolean,hostActivity?:HostActivity,webHandoffs?:WebchatHandoffs,upstreamHooks?:UpstreamMainHooks){
+export function createMainService(db:DatabaseSync,state:string,current:(notice:MainNotice,approved?:boolean)=>boolean,hostActivity?:HostActivity,upstreamHooks?:UpstreamMainHooks){
  const filename=process.env.BERNARD_MAIN_CONFIG;if(!filename)return;
  const token=process.env.BERNARD_MAIN_INGRESS_TOKEN;
  delete process.env.BERNARD_MAIN_INGRESS_TOKEN;
@@ -63,12 +64,14 @@ export function createMainService(db:DatabaseSync,state:string,current:(notice:M
  const config=JSON.parse(readFileSync(filename,'utf8'));
  const directory=join(state,'main');mkdirSync(directory,{recursive:true,mode:0o700});chmodSync(directory,0o700);
  const turn=join(directory,'turn.json'),conversation='unique-main:'+config.project;
- const env:NodeJS.ProcessEnv={...process.env,...config.env,BERNARD_ROLE:'front',BERNARD_MAIN_HOST:'broker',CC_PROJECT:config.project,CC_SESSION_KEY:config.routes[0]?.origin||'internal:main',
+ const baseEnv:NodeJS.ProcessEnv={...process.env,...config.env,BERNARD_ROLE:'front',BERNARD_MAIN_HOST:'broker',CC_PROJECT:config.project,CC_SESSION_KEY:config.routes[0]?.origin||'internal:main',
   BERNARD_CONNECT_TURN_CONTEXT:turn,BERNARD_CONNECT_CONVERSATION_KEY:conversation,BERNARD_CONNECT_TURN_HELPER:config.turn_helper,
   BERNARD_RUN_ROOT:config.cwd};
- for(const name of ['BERNARD_BRANCH_ID','BERNARD_MAIN_HISTORY_TOKEN','BERNARD_MAIN_VISIBLE_HISTORY','BERNARD_MAIN_HISTORY_SCOPE'])delete env[name];
+ for(const name of ['BERNARD_BRANCH_ID','BERNARD_MAIN_HISTORY_TOKEN','BERNARD_MAIN_VISIBLE_HISTORY','BERNARD_MAIN_HISTORY_SCOPE'])delete baseEnv[name];
+ const env=applyNodeLLMProxyEnv(baseEnv);
  const routeScope=(origin:string)=>'route:'+createHash('sha256').update(origin).digest('hex');
- const runner=new MainPi({command:config.command,cwd:config.cwd,env,activity:hostActivity,observe:writeMainObservation,
+ const telemetry=createMainTelemetry(join(state));
+ const runner=new MainPi({command:config.command,cwd:config.cwd,env:telemetry?{...env,BERNARD_MAIN_TELEMETRY:'1'}:env,activity:hostActivity,observe:writeMainObservation,...(telemetry?{telemetryLine:(line:string)=>telemetry.childLine(line)}:{}),
   resume:scope=>{
    const found=db.prepare('SELECT session_file FROM main_sessions WHERE scope=?').get(scope);if(found?.session_file)return String(found.session_file);
    if(scope!==routeScope(config.previous_owner_route||'')||config.previous_owner_route==='webchat:bernard')return;
@@ -87,7 +90,7 @@ export function createMainService(db:DatabaseSync,state:string,current:(notice:M
  });
  const webInput=config.routes.some((route:any)=>route.channel==='webchat:bernard'&&route.delivery==='catalog')
   ?{authority:createAttachmentAuthority(config.cwd)}:undefined;
- const ingress=new MainIngress({hostActivity,db,token,activity:process.env.BERNARD_WEBCHAT_ACTIVITY!=='0',root:config.cwd,attachmentRoot:join(directory,'attachments'),project:config.project,routes:config.routes,runner,current,webInput,webHandoffs,onUpstreamApproved:upstreamHooks?.onApproved,onUpstreamReview:upstreamHooks?.onReview,onUpstreamFailed:upstreamHooks?.onFailed,steer:process.env.BERNARD_MAIN_STEER!=='0',
+ const ingress=new MainIngress({telemetry,hostActivity,db,token,activity:process.env.BERNARD_WEBCHAT_ACTIVITY!=='0',root:config.cwd,attachmentRoot:join(directory,'attachments'),project:config.project,routes:config.routes,runner,current,webInput,onUpstreamApproved:upstreamHooks?.onApproved,onUpstreamReview:upstreamHooks?.onReview,onUpstreamFailed:upstreamHooks?.onFailed,steer:process.env.BERNARD_MAIN_STEER!=='0',
   validatePrompt:id=>{
    const control=JSON.parse(readFileSync(turn,'utf8')),ack=JSON.parse(readFileSync(turn+'.prompt.ack','utf8')),source=JSON.parse(readFileSync(turn+'.bernard.ack','utf8'));
    return {ok:ack.ok===true&&!!ack.session_id&&!!ack.native_turn_id&&control.execution.id===id&&ack.context_id===id&&ack.turn_id===control.turn_id&&source.turn_id===id&&source.conversation===conversation&&source.channel===control.channel,session_id:ack.session_id,turn_id:ack.native_turn_id};

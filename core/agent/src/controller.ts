@@ -121,7 +121,7 @@ export class Controller {
     for (const job of this.store.queued()) {
       const needsSlot = this.taskConsumesLocalSlot(job.id);
       if (needsSlot && this.activeLocalSlots() >= this.maxConcurrent) continue;
-      if (this.serializeCwd && [...this.active.values()].some(entry => entry.cwd === job.cwd)) continue;
+      if (this.serializeCwd && needsSlot && [...this.active.values()].some(entry => entry.cwd === job.cwd)) continue;
       if (job.status !== "queued" || this.active.has(job.id) || !this.store.claim(job.id, job.revision)) continue;
       const entry: Running = { revision: job.revision, cwd: job.cwd, runId:randomUUID(),abort:new AbortController(),abortRequested: false };
       this.active.set(job.id, entry);

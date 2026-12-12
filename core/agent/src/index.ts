@@ -160,7 +160,7 @@ export default function tada(pi: ExtensionAPI, options: {smart?:boolean} = {}) {
     startedAt = Date.now();
     return { systemPrompt: event.systemPrompt + "\n\n" + (options.smart?BERNARD_PROMPT:MAIN_PROMPT) };
   });
-  pi.on("before_provider_request", event => responsesPayload(event.payload, initial.mainMaxTokens));
+  pi.on("before_provider_request", (event, ctx) => responsesPayload(event.payload, initial.mainMaxTokens, ctx.model?.api));
   pi.on("context", event => controller && !options.smart ? { messages: [...event.messages.filter(m => !(m.role === "custom" && m.customType === "tada-status")), {
     role: "user" as const, content: [{ type: "text" as const, text: roster(controller.store.list()) }], timestamp: 0,
   }] } : undefined);

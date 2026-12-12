@@ -1,5 +1,5 @@
 import {existsSync,lstatSync,readFileSync,realpathSync} from 'node:fs';
-import {join,resolve} from 'node:path';
+import {dirname,isAbsolute,join,relative,resolve,sep} from 'node:path';
 
 const object=value=>value!==null&&typeof value==='object'&&!Array.isArray(value)&&[Object.prototype,null].includes(Object.getPrototypeOf(value));
 const copy=value=>JSON.parse(JSON.stringify(value));
@@ -28,11 +28,30 @@ export function validateNativeExecutorsConfig(value){
  return Object.fromEntries(Object.entries(value).map(([executor,options])=>[executor,validateNativeExecutorOptions(executor,options)]));
 }
 
+function withinPrivate(base,target){
+ const rel=relative(base,target);
+ return rel!==''&&rel!=='..'&&!rel.startsWith('..'+sep)&&!isAbsolute(rel);
+}
 function readNativeExecutorConfig(root,executor){
  if(!validExecutor(executor))fail('executor');
- const base=realpathSync(resolve(root)),directory=join(base,'config'),filename=join(directory,'native-executors.json');
- try{const directoryInfo=lstatSync(directory);if(directoryInfo.isSymbolicLink()||!directoryInfo.isDirectory()||realpathSync(directory)!==directory)fail('configuration directory must be private');}
- catch(error){if(error.code==='ENOENT')return {};throw error;}
+ const base=realpathSync(resolve(root));
+ const override=process.env.BERNARD_NATIVE_EXECUTORS_FILE?.trim();
+ let directory,filename;
+ if(override){
+  const resolved=resolve(override);
+  if(!withinPrivate(base,resolved))fail('configuration must be a private regular file');
+  directory=dirname(resolved);
+  filename=resolved;
+  try{
+   const directoryInfo=lstatSync(directory);
+   if(directoryInfo.isSymbolicLink()||!directoryInfo.isDirectory()||realpathSync(directory)!==directory)fail('configuration directory must be private');
+  }catch{fail('configuration directory must be private');}
+ }else{
+  directory=join(base,'config');
+  filename=join(directory,'native-executors.json');
+  try{const directoryInfo=lstatSync(directory);if(directoryInfo.isSymbolicLink()||!directoryInfo.isDirectory()||realpathSync(directory)!==directory)fail('configuration directory must be private');}
+  catch(error){if(error.code==='ENOENT')return {};throw error;}
+ }
  if(!existsSync(filename)){
   // A dangling link is an invalid explicit configuration, not a missing default.
   try{lstatSync(filename);fail('configuration is not a regular file');}catch(error){if(error.code!=='ENOENT')throw error;}

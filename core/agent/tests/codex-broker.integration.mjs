@@ -98,7 +98,8 @@ test('real broker routes Codex reports, main review and same-session question re
     assert.equal(db.prepare('SELECT executor FROM task_executors WHERE task_id=?').get(paused.id).executor,'codex-cli');
     const parts=relative(join(root,'branch'),paused.cwd).split(sep);assert.equal(parts.length,2);assert.match(parts[0],/^\d{8}$/);assert.equal(parts[1],paused.id.slice(-12));
     await until(()=>delivered.some(item=>item.message==='MAIN_REVIEWED_CODEX_QUESTION'),'main reviewed question');
-    assert.equal(db.prepare("SELECT d.status FROM team_deliveries d JOIN team_messages m ON m.message_id=d.message_id WHERE m.source_task_id=? AND m.kind='progress'").get(paused.id)?.status,'delivered');
+    assert.equal(db.prepare("SELECT route_status FROM team_messages WHERE source_task_id=? AND kind='progress'").get(paused.id)?.route_status,'no_delivery');
+    assert.equal(db.prepare("SELECT COUNT(*) n FROM team_deliveries d JOIN team_messages m ON m.message_id=d.message_id WHERE m.source_task_id=? AND m.kind='progress'").get(paused.id)?.n,0);
     assert.ok(delivered.every(item=>item.session_key==='feishu:synthetic-chat'));
     const question=db.prepare("SELECT * FROM team_messages WHERE source_task_id=? AND kind='question'").get(paused.id);
     assert.equal(paused.waiting_message_id,question.message_id);

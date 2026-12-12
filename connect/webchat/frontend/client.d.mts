@@ -21,7 +21,7 @@ export type ToolStep = {
 export type DisplayActivity={category:'activity';visibility:'current_user';event_id:string;order:number;revision:number;execution_id:string;display_text:string;action:'tool'|'retry'|'compaction'|'writing'|'terminal';tool?:{name:string;state:'running'|'succeeded'|'failed'};created_at:string};
 export type RunActivity = {
   request_id: string; execution_id: string; input_version: number; body_version: number;
-  message_id: string; state: string; created_at: string; activity_visible: boolean;activity?:DisplayActivity;
+  message_id: string; state: string; created_at: string; activity_visible: boolean;activity?:DisplayActivity;trace?:{name:string;state:'running'|'succeeded'|'failed';started_at:string;ended_at?:string}[];
 };
 export type ExecutionRecord = { id: string; runtimeEpoch: string; tools: ToolStep[]; state: string };
 export function mainStatus(state: ChatState): { phase: string; cancelId: string | null };
@@ -29,9 +29,11 @@ export type ChatMessage = {
   id: string; role: 'user' | 'assistant'; text: string; createdAt: string;
   status?: string; requestId?: string; truncated?: boolean; intermediate?: true;
   readingContext?: ReadingContext; execution?: ExecutionRecord;
-  privateInput?: boolean; handoffInput?: boolean; attachments?: InputAttachment[]; attachmentFailure?: string;
+  privateInput?: boolean; attachments?: InputAttachment[]; attachmentFailure?: string;
 };
 export type ChatState = {
+  /** Increments for every SSE frame that only concerns the Branch panel. */
+  branchTick: number;
   stream: { epoch: string | null; seq: number; current: RunActivity | null;instanceId:string|null };
   auth: 'checking' | 'required' | 'ready'; messages: ChatMessage[]; draft: string; attachmentScope: string | null;
   cursor: string | null; beforeCursor: string | null; hasMore: boolean;
@@ -75,7 +77,7 @@ export function createChatClient(options?: {
   sync(options?: {reset?: boolean}): Promise<void>;
   submit(text?: string, context?: ReadingContext|ReadingSelection|null): Promise<boolean>;
   addAttachments(files: File[]): void; removeAttachment(index: number): void;
-  submitAttachments(selection?: {request_id:string;index:number}[]): Promise<boolean>; retryInput(): Promise<boolean>; forgetUnconfirmedInput(): void;
+  submitAttachments(): Promise<boolean>; retryInput(): Promise<boolean>; forgetUnconfirmedInput(): void;
   login(token: string): Promise<boolean>; loadEarlier(): Promise<void>; latest(): Promise<void>;
   discardOtherInstanceOutbox(): void;
   loadArtifacts(options?: {query?: string; more?: boolean}): Promise<void>;

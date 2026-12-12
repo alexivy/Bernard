@@ -343,14 +343,13 @@ test('new text and image requests send the exact reading reference only while it
       const wire=posts.at(-1),wireId=wire.requestId??wire.id;
       if(mode==='visible')assert.deepEqual(wire.readingSelection,visibleSelection);
       else assert.ok(!Object.hasOwn(wire,'readingSelection'));
-      if(image)assert.deepEqual(wire.webHandoff,[{request_id:wire.id,index:0}]);
-      else assert.ok(!Object.hasOwn(wire,'webHandoff'));
+      assert.ok(!Object.hasOwn(wire,'webHandoff'));
       await until(()=>row(fixture,wireId)?.status==='delivered');
       if(mode==='visible'){assert.equal(sent,false);await client.queryMessageRequest(wireId);assert.equal(client.getSnapshot().unsettledSend,null);}else assert.equal(sent,true);
       const admitted=JSON.parse(row(fixture,wireId).payload);
       if(mode==='visible')assert.equal(admitted.readingContext?.revision,1);
       else assert.ok(!Object.hasOwn(admitted,'readingContext'));
-      if(image){assert.equal(admitted.webParts[0].mime,'image/png');assert.deepEqual(admitted.webHandoff,[{request_id:wire.id,index:0}]);}
+      if(image){assert.equal(admitted.webParts[0].mime,'image/png');assert.ok(!Object.hasOwn(admitted,'webHandoff'));}
     }
   }
   assert.equal(await client.submit(`/撤回方案 ${plan.id} 1`),true);
@@ -362,13 +361,13 @@ test('new text and image requests send the exact reading reference only while it
   assert.equal(row(fixture,id),undefined);assert.equal(fixture.providerCalls.length,providerCalls);
 });
 
-test('the client always authorizes every current upload and preserves multi-file order',async t=>{
+test('the client uploads multiple files in order without webHandoff metadata',async t=>{
   const id=randomUUID(),scope='b'.repeat(64),headers=[];
   const client=createChatClient({storage:null,uuid:()=>id,pollMs:100000,fetch:async(path,init={})=>{
     if(path==='/api/session')return Response.json({authenticated:true,instanceId:'fixture',attachmentsEnabled:true,attachmentScope:scope});
     if(init.method==='POST'){
       const header=await wireHeader(init.body);headers.push(header);
-      return Response.json({message:{id:header.id,text:header.text,createdAt:new Date().toISOString(),role:'user',status:'accepted',privateInput:true,handoffInput:true,
+      return Response.json({message:{id:header.id,text:header.text,createdAt:new Date().toISOString(),role:'user',status:'accepted',privateInput:true,
         attachments:header.files.map((file,index)=>({index,name:file.name,mime:'text/plain',size:file.size}))}});
     }
     return Response.json({messages:[],cursor:'cursor',hasMore:false});
@@ -376,7 +375,7 @@ test('the client always authorizes every current upload and preserves multi-file
   t.after(()=>client.stop());await client.start();client.setDraft('明确处理这两个附件');
   client.addAttachments([documentFile('first','first.txt'),documentFile('second','second.txt')]);
   assert.equal(await client.submitAttachments(),true);
-  assert.deepEqual(headers[0].webHandoff,[{request_id:id,index:0},{request_id:id,index:1}]);
+  assert.ok(!Object.hasOwn(headers[0],'webHandoff'));
   assert.deepEqual(headers[0].files.map(file=>file.name),['first.txt','second.txt']);
   assert.equal(client.getSnapshot().attachmentFiles.length,0);
 });
@@ -397,7 +396,7 @@ test('plain messages and drafts with every upload removed carry no attachment au
   assert.equal(payloads.length,2);assert(payloads.every(payload=>!Object.hasOwn(payload,'webHandoff')));
 });
 
-test('manual retry reuses the same upload authorization and request ID after an unknown result',async t=>{
+test('manual retry reuses the same upload payload and request ID after an unknown result',async t=>{
   const id=randomUUID(),scope='d'.repeat(64),headers=[];let posts=0;
   const client=createChatClient({storage:null,uuid:()=>id,pollMs:100000,fetch:async(path,init={})=>{
     if(path==='/api/session')return Response.json({authenticated:true,instanceId:'fixture',attachmentsEnabled:true,attachmentScope:scope});
@@ -405,7 +404,7 @@ test('manual retry reuses the same upload authorization and request ID after an 
     if(init.method==='POST'){
       const header=await wireHeader(init.body);headers.push(header);posts++;
       if(posts===1)throw new TypeError('synthetic lost acknowledgement');
-      return Response.json({message:{id,text:header.text,createdAt:new Date().toISOString(),role:'user',status:'accepted',privateInput:true,handoffInput:true,
+      return Response.json({message:{id,text:header.text,createdAt:new Date().toISOString(),role:'user',status:'accepted',privateInput:true,
         attachments:[{index:0,name:'retry.txt',mime:'text/plain',size:5}]}});
     }
     return Response.json({messages:[],cursor:'cursor',hasMore:false});
@@ -413,7 +412,7 @@ test('manual retry reuses the same upload authorization and request ID after an 
   t.after(()=>client.stop());await client.start();client.setDraft('重试同一附件');client.addAttachments([documentFile('retry','retry.txt')]);
   assert.equal(await client.submitAttachments(),false);await client.sync();assert.equal(client.getSnapshot().attachmentMissing,true);
   assert.equal(await client.retryInput(),true);assert.equal(posts,2);assert.deepEqual(headers[0],headers[1]);
-  assert.deepEqual(headers[1].webHandoff,[{request_id:id,index:0}]);
+  assert.ok(!Object.hasOwn(headers[1],'webHandoff'));
 });
 
 test('the client uploads only on send, then checks the same ID without replay after refresh',async t=>{
@@ -421,7 +420,7 @@ test('the client uploads only on send, then checks the same ID without replay af
   let saved,accepted=false;
   const storage={getItem:()=>saved,setItem:(_key,value)=>{saved=value;},removeItem:()=>{saved=undefined;}};
   const session={authenticated:true,instanceId:'fixture',attachmentsEnabled:true,attachmentScope:scope};
-  const message={id,text:'合成附件正文',createdAt,role:'user',status:'accepted',privateInput:true,handoffInput:true,attachments:[{index:0,name:'keep.txt',mime:'text/plain',size:4}]};
+  const message={id,text:'合成附件正文',createdAt,role:'user',status:'accepted',privateInput:true,attachments:[{index:0,name:'keep.txt',mime:'text/plain',size:4}]};
   const options={storage,uuid:()=>id,pollMs:100000,fetch:async(path,init)=>{
     calls.push({path,method:init.method??'GET',body:init.body});
     if(path==='/api/session')return Response.json(session);
@@ -439,7 +438,7 @@ test('the client uploads only on send, then checks the same ID without replay af
   await Promise.all([client.submitAttachments(),client.submitAttachments()]);
   const posted=calls.filter(call=>call.method==='POST');assert.equal(posted.length,1);
   const body=Buffer.from(await posted[0].body.arrayBuffer()),headerLength=body.readUInt32BE(0);
-  assert.deepEqual(JSON.parse(body.subarray(4,4+headerLength)),{id,text:message.text,webHandoff:[{request_id:id,index:0}],files:[{name:'keep.txt',size:4}]});
+  assert.deepEqual(JSON.parse(body.subarray(4,4+headerLength)),{id,text:message.text,files:[{name:'keep.txt',size:4}]});
   assert.equal(body.subarray(4+headerLength).toString(),'keep');
   assert.match(saved,new RegExp(id));assert.doesNotMatch(saved,/keep|合成附件正文/);
   await client.sync();assert.equal(calls.at(-1).path,`/api/requests/${id}`);

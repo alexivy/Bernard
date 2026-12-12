@@ -38,6 +38,8 @@ Codex App Server 和工具配置读取进程按当前宿主启动，保留显式
 
 独立 `sync-pi-mcp.py` 使用执行同步的 Python 解释器及脚本实际位置生成 stdio 配置，插件可放在任意源码路径；通过 `--home` 固定原 Pi 配置所属目录，不要求插件位于用户主目录。`pi-mcp-stdio.py` 沿用宿主环境并合并服务器显式 env，工作目录依次取服务器 cwd、BERNARD_WORKSPACE、BERNARD_RUN_ROOT、调用目录；相对命令和 PATH 项按该工作目录解析。只有 Android/Termux 走系统 env 入口。该同步工具仍使用 POSIX 文件锁；此项改动不表示整个部署入口已支持原生 Windows。
 
+`bin/instance-mcp-stdio.mjs` 为原生执行器提供面向实例 `config/mcp.json` 的 stdio 桥接（同时支持 Streamable HTTP + 实例 `.bernard/pi/mcp-auth.json` OAuth 凭据复用与 Stdio MCP，不复制 URL/凭据到执行器配置，并过滤隐藏工具与脱敏错误）。脚本默认按自身位置解析 Bernard 源码根，也可由 `BERNARD_SOURCE_ROOT` 显式指定；launcher 检查阶段会校验 Codex 配置中已启用 `mcp_servers` 引用的绝对脚本路径存在。
+
 内部工具范围、来源与外发检查由自有适配层和 Hook 执行，工作目录代码写入由原生权限管理；通用 Shell 仍受宿主权限约束，不构成系统网络沙箱。提示词按当前 Bernard 实例描述任务和记忆，不预设设备类型或与其他机器的关系。
 
 Bernard-mem 只查询显式记忆根的 `memory.sqlite`，SQLite 是记忆和索引的唯一真源，不再自动产生 Markdown 投影，Markdown 仅显式导出；已移除旧 Markdown、worklog.csv 和旧 Topic 分类目录的兼容查询，也不自动导入或删除这些文件。工具资产通过公共 `entity: "tool"` 保存实际 files（含 Skill 必需的 SKILL.md 与辅助文件），数据库保存索引，保存不自动执行。`entity: "matter"` 是事项记忆，不读取或驱动 broker 的任务台账。现有宿主的已验证工具原样复制入口保留，但不再默认写旧规则目录。记忆选根不代表文件读取权限完全隔离：`bernard_review_read` 当前未按实例或工作目录限制可读根，宿主有权限时仍可读取实例外普通文本。

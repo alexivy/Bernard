@@ -163,8 +163,7 @@ export function createCatalog(instanceRoot,{allowedRoutes=DEFAULT_WEB_ROUTES,att
       let attachments;
       if(raw)try{attachments=publicWebInputs(JSON.parse(raw));}catch{}
       const attachmentFailure=role==='user'&&attachmentError(row.error);
-      const handoffInput=role==='user'&&db.prepare(`SELECT 1 AS found FROM main_turns WHERE rowid=? AND ${jsonType('$.webHandoff')}='array'`).get(row.rid);
-      attachmentFields={privateInput:true,...(handoffInput?{handoffInput:true}:{}),...(attachments?.length?{attachments}:{}),...(attachmentFailure?{attachmentFailure}:{})};
+      attachmentFields={privateInput:true,...(attachments?.length?{attachments}:{}),...(attachmentFailure?{attachmentFailure}:{})};
     }
     if(role==='user'&&row.kind!=='web_attachment'&&attachmentError(row.error))attachmentFields={attachmentFailure:attachmentError(row.error)};
     return {id:role==='user'?row.id:'assistant:'+row.id,role,text:clipped.text,createdAt:new Date(row.created).toISOString(),status:statusFor(row.status),requestId:row.id,...(readingContext?{readingContext}:{}),...(execution?{execution}:{}),...(clipped.truncated?{truncated:true}:{}),...attachmentFields};

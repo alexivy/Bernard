@@ -9,7 +9,7 @@ import {transaction} from './team-messages.ts';
 
 export type DispatchRow={id:string;request:string;context:string;status:string;result:string|null;error:string|null;notified:number};
 export type ResolvedWorkAction={action:Action;basedOn:Record<string,number>;existing?:Job};
-export type ResolveWorkOptions={allowExisting?:boolean;allowSpecialists?:boolean;checkOrigin?:boolean;privateTask?:(id:string)=>boolean};
+export type ResolveWorkOptions={allowExisting?:boolean;allowSpecialists?:boolean;checkOrigin?:boolean};
 
 export function resolveWorkAction(controller:Controller,work:WorkOrder,origin?:Origin,options:ResolveWorkOptions={}):ResolvedWorkAction{
  const db=controller.store.db;
@@ -27,7 +27,6 @@ export function resolveWorkAction(controller:Controller,work:WorkOrder,origin?:O
  catch(error){throw new ToolFailure('WORK_ORDER_REJECTED',(error as Error).message,{effect:'none'});}
  const job=controller.store.get(taskId);
  if(!job)throw new ToolFailure('WORK_ORDER_REJECTED','任务ID不存在，请从任务列表选择。',{effect:'none'});
- if(options.privateTask?.(job.id))throw new ToolFailure('WORK_ORDER_REJECTED','任务不在通用交办可管理范围。',{effect:'none'});
  if(work.expected_revision!==undefined&&job.revision!==work.expected_revision)throw new ToolFailure('WORK_ORDER_REJECTED','事项版本已变化，请重新定位。',{effect:'none'});
  if(origin&&options.checkOrigin!==false){
   const row=db.prepare('SELECT origin FROM task_origins WHERE task_id=?').get(job.id);
@@ -70,11 +69,9 @@ export type SubmitWorkResult={
 export class WorkDispatcher {
  private closed=false;
  readonly controller:Controller;
- private readonly privateTask?:(id:string)=>boolean;
  private readonly beforeDispatch?:(id:string,actions:Action[],origin:Origin)=>Promise<void|(()=>void)>|void|(()=>void);
- constructor(controller:Controller,options:{privateTask?:(id:string)=>boolean;beforeDispatch?:(id:string,actions:Action[],origin:Origin)=>Promise<void|(()=>void)>|void|(()=>void)}={}){
+ constructor(controller:Controller,options:{beforeDispatch?:(id:string,actions:Action[],origin:Origin)=>Promise<void|(()=>void)>|void|(()=>void)}={}){
   this.controller=controller;
-  this.privateTask=options.privateTask;
   this.beforeDispatch=options.beforeDispatch;
   controller.store.db.exec(`CREATE TABLE IF NOT EXISTS routes(id TEXT PRIMARY KEY,request TEXT,context TEXT,status TEXT,result TEXT,error TEXT,notified INTEGER DEFAULT 0);`);
  }
@@ -102,7 +99,6 @@ export class WorkDispatcher {
    allowExisting:options.allowExisting??!origin.scheduled,
    allowSpecialists:options.allowSpecialists??!origin.scheduled,
    checkOrigin:options.checkOrigin??true,
-   privateTask:options.privateTask??this.privateTask,
   });
   try{
    validateAdmissionAction(action);
@@ -143,7 +139,6 @@ export class WorkDispatcher {
    allowExisting:!input.origin.scheduled,
    allowSpecialists:!input.origin.scheduled,
    checkOrigin:true,
-   privateTask:this.privateTask,
   });
   let selected:Action[];
   let authorize:void|(()=>void);

@@ -5,7 +5,7 @@ import type {TaskStore,Job} from '../src/store.ts';
 import type {Config} from '../src/config.ts';
 import {eventKey,digest,transaction} from './team-messages.ts';
 import {ExecutionContexts} from './execution-context.ts';
-import {Artifacts,type ArtifactCandidate} from './artifacts.ts';
+import {Artifacts,resolveArtifactCandidateSources,type ArtifactCandidate} from './artifacts.ts';
 import {enqueueBranchNotice} from './branch-notices.ts';
 import {NOTICE_TEXT_LIMIT,validateNoticeText,snapshotAttachments} from './notice-contract.ts';
 import {recordBranchActivity} from './display-events.ts';
@@ -45,9 +45,10 @@ export class BranchReportHost {
       if(!sessionRef||current.session_file!==sessionRef)throw Error('branch_report_session_mismatch');
       const created=Date.now(),saved=this.store.db.prepare('INSERT INTO branch_reports VALUES(?,?,?,?,?,?)').run(job.id,job.revision,report.kind,report.message,report.phase||'',created);
       new ExecutionContexts(this.store.db).recordReport(job.id,job.revision,Number(saved.lastInsertRowid));
-      const display=report.kind==='question'?{action:'waiting_input' as const,text:'Branch 正在等待输入'}:report.kind==='artifact'?{action:'artifact' as const,text:'Branch 提交了候选产物，等待 main 审阅'}:{action:'progress' as const,text:'Branch 提交了新的进展，等待 main 审阅'};
+      const display=report.kind==='question'?{action:'waiting_input' as const,text:'Branch 正在等待输入'}:report.kind==='artifact'?{action:'artifact' as const,text:'Branch 提交了候选产物，等待 main 审阅'}:report.attachments?.length?{action:'progress' as const,text:'Branch 提交了新的进展与附件，等待 main 审阅'}:{action:'progress' as const,text:'Branch 更新了阶段进展'};
       recordBranchActivity(this.store.db,{eventId:'branch:report:'+key,taskId:job.id,revision:job.revision,displayText:display.text,action:display.action,createdAt:new Date(created).toISOString()});
-      const artifact=report.candidate?this.artifacts.saveBranch(current,report.candidate,key):undefined;
+      const resolvedCandidate=report.candidate?resolveArtifactCandidateSources(report.candidate,{instanceRoot:this.config.cwd,extraRoots:[current.cwd],allowAttachments:false}) as ArtifactCandidate:undefined;
+      const artifact=resolvedCandidate?this.artifacts.saveBranch(current,resolvedCandidate,key):undefined;
       let notice=report;
       if(artifact){
         const reference='\n\n待main审阅的候选产物（尚未公开）：'+JSON.stringify(artifact);

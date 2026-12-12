@@ -92,7 +92,7 @@ async function lifecycleFixture(options={}){
     execute:async(_params,context)=>{f.toolCalls.push(context);return {success:true,contentItems:[]};},
     close:async()=>{f.closed.capabilities++;}};
   const businessThread=options.startThreadId||'business',native={
-    startThread:async params=>{f.startParams=params;return {thread:{id:businessThread},model:params.model||'synthetic-native',reasoningEffort:params.reasoningEffort};},
+    startThread:async params=>{f.startParams=params;return {thread:{id:businessThread},model:options.startModel!==undefined?options.startModel:(params.model||'synthetic-native'),reasoningEffort:options.startReasoning!==undefined?options.startReasoning:(params.config?.model_reasoning_effort??null)};},
     resumeThread:async params=>{f.resumeParams=params;return {thread:{id:'business'},model:options.resumeModel||'gpt-frozen',reasoningEffort:options.resumeReasoning||'high'};},
     forkThread:async params=>{f.forks.push(params);f.forkStarted.resolve();return options.fork?options.fork(f,params):{thread:{id:'review'}};},
     runTurn:async params=>{
@@ -150,9 +150,29 @@ test('Codex new threads use the frozen model and reasoning while retaining the n
   try{
     await f.create();const result=await f.worker.run([{revision:1,action:'start',text:'Synthetic business only.'}],1);
     assert.equal(result,'ORIGINAL_BUSINESS');
-    assert.equal(f.startParams.model,'gpt-frozen');assert.equal(f.startParams.modelProvider,'openai');assert.equal(f.startParams.reasoningEffort,'high');
+    assert.equal(f.startParams.model,'gpt-frozen');assert.equal(f.startParams.modelProvider,'openai');
+    assert.equal(f.startParams.reasoningEffort,undefined);assert.equal(f.startParams.config?.model_reasoning_effort,'high');
     assert.equal(f.turns[0].collaborationMode,undefined);
   }finally{await f.close();}
+});
+
+test('Codex falls back with a warning when reasoningEffort is not honored, while still rejecting model mismatch',{timeout:5000},async()=>{
+  const f=await lifecycleFixture({startReasoning:null,runtimeSnapshot:{executor:'codex-cli',resolved_model:'gpt-frozen',resolved_native_reasoning:{reasoningEffort:'medium'}}});
+  try{
+    await f.create();const result=await f.worker.run([{revision:1,action:'start',text:'Synthetic fallback check.'}],1);
+    assert.equal(result,'ORIGINAL_BUSINESS');
+    assert.equal(f.startParams.config?.model_reasoning_effort,'medium');
+    const lines=readFileSync(join(f.output,'events.jsonl'),'utf8').trim().split('\n').map(l=>JSON.parse(l));
+    const warn=lines.find(entry=>entry.type==='runtime/warning'&&entry.code==='codex_reasoning_effort_fallback');
+    assert.ok(warn,'Expected codex_reasoning_effort_fallback warning in events.jsonl');
+    assert.equal(warn.requested,'medium');assert.equal(warn.effective,null);
+  }finally{await f.close();}
+
+  const badModel=await lifecycleFixture({startModel:'gpt-other',runtimeSnapshot:{executor:'codex-cli',resolved_model:'gpt-frozen',resolved_native_reasoning:{reasoningEffort:'medium'}}});
+  try{
+    await badModel.create();
+    await assert.rejects(()=>badModel.worker.run([{revision:1,action:'start',text:'Model mismatch.'}],1),/codex_runtime_binding_mismatch/);
+  }finally{await badModel.close();}
 });
 
 test('Codex resume keeps the native thread binding and verifies it against the frozen snapshot',{timeout:5000},async()=>{
@@ -168,7 +188,7 @@ test('Codex starts a new native thread when a revision changes the frozen runtim
   try{
     await f.create();await f.worker.run([{revision:1,action:'resume',text:'Continue with the new runtime.'}],1);
     assert.equal(f.resumeParams.model,undefined);assert.equal(f.resumeParams.reasoningEffort,undefined);
-    assert.equal(f.startParams.model,'gpt-frozen');assert.equal(f.startParams.reasoningEffort,'high');
+    assert.equal(f.startParams.model,'gpt-frozen');assert.equal(f.startParams.config?.model_reasoning_effort,'high');
     assert.equal(f.turns[0].threadId,'business-v2');assert.equal(f.store.get(f.job.id).session_file,'codex-native://business-v2');
   }finally{await f.close();}
 });

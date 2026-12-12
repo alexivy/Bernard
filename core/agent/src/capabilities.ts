@@ -1,5 +1,5 @@
-import {existsSync,readFileSync,realpathSync,statSync} from 'node:fs';
-import {basename,isAbsolute,join,resolve} from 'node:path';
+import {existsSync,lstatSync,readFileSync,realpathSync,statSync} from 'node:fs';
+import {basename,isAbsolute,join,relative,resolve,sep} from 'node:path';
 import {loadSkills,type Skill,type McpExtensionOptions} from '@earendil-works/pi-coding-agent';
 type McpServerConfig=ReturnType<NonNullable<McpExtensionOptions['loadConfig']>>['servers'][number]['config'];
 
@@ -25,6 +25,15 @@ function skillReferences(value:unknown,field:string):string[]{
   return value;
 }
 function configJson(root:string,name:string,fallback:unknown):unknown{
+  const override=(name==='agents'?process.env.BERNARD_AGENTS_FILE:name==='mcp'?process.env.BERNARD_MCP_FILE:undefined)?.trim();
+  if(override){
+    const base=realpathSync(resolve(root)),target=resolve(override),rel=relative(base,target);
+    if(!rel||rel==='..'||rel.startsWith('..'+sep)||isAbsolute(rel))return fail(`${name}.json：覆盖路径必须在实例运行根内`);
+    if(!existsSync(target))return fallback;
+    const info=lstatSync(target);
+    if(info.isSymbolicLink()||!info.isFile())return fail(`${name}.json：覆盖路径必须是普通文件`);
+    return json(target,fallback);
+  }
   const filename=join(root,'config',name+'.json');
   if(!existsSync(filename)&&existsSync(join(root,'Bernard',name+'.json')))return fail(`请先执行 start.sh --init，将旧配置迁入 config/${name}.json`);
   return json(filename,fallback);

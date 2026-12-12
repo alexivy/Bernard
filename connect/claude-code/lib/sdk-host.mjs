@@ -59,7 +59,7 @@ export function branchToolGuard(mode,approvedTools=[],state={businessActive:true
     const internalMessage=input.tool_name==='SendMessage'&&!input.mcp_server;
     if(!internalMessage&&directMessageDelivery(name,args)||/(?:^|__)tada_tasks$/i.test(name)||/^(?:SendUserMessage|SendUserFile|PushNotification)$/.test(name))reason='分支只交内部结果，不直接外发Web/IM或递归创建Bernard任务。';
     if(mode==='review'&&!/^(?:ToolSearch|bernard_mem_memory|bernard_mem_context|bernard_review_read|bernard_verified_tool)$/.test(name))reason='隔离复盘只允许知识与已验证工具管理。';
-    if(mode==='review'&&name==='bernard_mem_memory'&&args.op==='restore')reason='隔离复盘不恢复历史修订。';
+    if(mode==='review'&&name==='bernard_mem_memory'&&['restore','delete','delete_topic','replace_topic'].includes(args.op))reason='隔离复盘不执行历史恢复、删除或 Topic 替换维护操作。';
     // Like Codex businessActive: once the business turn settles or pauses, a
     // still-running native subagent cannot keep acting on the task.
     if(mode!=='review'&&state.businessActive===false)reason='Bernard业务轮次已经结束或暂停；此工具调用未执行。';
@@ -84,6 +84,9 @@ export function claudeExecutable(environment=process.env){
 export function queryOptions(params,{environment=process.env,canUseTool,onElicitation,hooks}={}){
   const review=params.mode==='review',native=validateClaudeNativeOptions(params.nativeOptions||{});
   const executable=claudeExecutable(environment);
+  const extraMcp=!review&&params.extraMcpServers&&typeof params.extraMcpServers==='object'&&!Array.isArray(params.extraMcpServers)
+    ?Object.fromEntries(Object.entries(params.extraMcpServers).filter(([name,cfg])=>name&&name!=='bernard_branch'&&cfg&&typeof cfg==='object'))
+    :{};
   return {cwd:params.cwd,env:environment,systemPrompt:{type:'preset',preset:'claude_code',...(params.instructions?{append:params.instructions}:{})},
     // Review still needs the instance's native authentication/model settings.
     // File/plugin hooks are disabled there. The internal bridge independently
@@ -93,7 +96,7 @@ export function queryOptions(params,{environment=process.env,canUseTool,onElicit
     ...(params.runtime?{model:params.runtime.model,thinking:params.runtime.thinking,effort:params.runtime.effort}:{}),
     ...(executable?{pathToClaudeCodeExecutable:executable}:{}),
     ...(review?{tools:[],skills:[],plugins:[],strictMcpConfig:true,settings:{disableAllHooks:true},permissionMode:'default',allowDangerouslySkipPermissions:false}:native),
-    mcpServers:{bernard_branch:params.mcpServer},
+    mcpServers:{...extraMcp,bernard_branch:params.mcpServer},
     allowedTools:(params.approvedTools||[]).map(name=>'mcp__bernard_branch__'+name),hooks,canUseTool,onElicitation,
     // The CLI's stderr reaches the host's stderr, which the adapter keeps as a diagnostic tail.
     stderr:data=>{try{process.stderr.write(String(data));}catch{}},

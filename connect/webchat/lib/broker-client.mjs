@@ -5,27 +5,44 @@ import {createInterface} from 'node:readline';
 
 const failure=code=>Object.assign(new Error('Bernard 暂时无法受理消息；将使用原请求编号恢复。'),{code,status:503});
 const BRANCH_UNAVAILABLE='WEBCHAT_BRANCH_ACTIVITY_UNAVAILABLE';
+const DISPLAY_STATES=new Set(['queued','running','waiting_confirm','waiting_reply','paused_manual','paused_interrupted','completed','failed','cancelled']);
+const DOMAIN_PHASES=new Set(['progress','ask','peer']);
+const BRANCH_ROWS=50;
+const KEY=/^([0-9a-f-]{36})\.([1-9][0-9]{0,15})\.[A-Za-z0-9_-]{22}$/;
+const isoOrNull=value=>value===null||typeof value==='string'&&value.length<=40&&Number.isFinite(Date.parse(value));
+/** Re-validates and re-projects the broker reply field by field. Unknown fields (for example anything internal) are dropped. */
 function branchSnapshot(data){
-  if(typeof data?.epoch!=='string'||!/^[0-9a-f-]{36}$/.test(data.epoch)||!Number.isSafeInteger(data.count)||data.count<0||!Array.isArray(data.rows)||data.rows.length>48)throw failure(BRANCH_UNAVAILABLE);
+  if(typeof data?.epoch!=='string'||!/^[0-9a-f-]{36}$/.test(data.epoch)||!Number.isSafeInteger(data.count)||data.count<0||!Array.isArray(data.rows)||data.rows.length>BRANCH_ROWS)throw failure(BRANCH_UNAVAILABLE);
+  const counts=data.counts;
+  if(!Number.isSafeInteger(data.version)||data.version<0||!counts||!['running','attention','queued'].every(name=>Number.isSafeInteger(counts[name])&&counts[name]>=0))throw failure(BRANCH_UNAVAILABLE);
   const display=(value,category,branchId,revision)=>{
     if(value===null)return null;
     if(!value||value.category!==category||value.visibility!=='current_user'||typeof value.event_id!=='string'||!value.event_id||value.event_id.length>640||
-      !Number.isSafeInteger(value.order)||value.order<1||value.revision!==revision||value.branch_id!==branchId||typeof value.display_text!=='string'||!value.display_text||value.display_text.length>1200||
+      !Number.isSafeInteger(value.order)||value.order<1||!Number.isSafeInteger(value.revision)||value.revision<1||value.revision>revision||value.branch_id!==branchId||typeof value.display_text!=='string'||!value.display_text||value.display_text.length>1200||
       /[\p{Cc}\p{Bidi_Control}]/u.test(value.display_text)||typeof value.created_at!=='string'||!Number.isFinite(Date.parse(value.created_at)))throw failure(BRANCH_UNAVAILABLE);
     if(category==='activity'&&!['queued','running','progress','artifact','waiting_input','completed','failed','cancelled'].includes(value.action))throw failure(BRANCH_UNAVAILABLE);
-    return {category,visibility:'current_user',event_id:value.event_id,order:value.order,revision,branch_id:branchId,display_text:value.display_text,
+    return {category,visibility:'current_user',event_id:value.event_id,order:value.order,revision:value.revision,branch_id:branchId,display_text:value.display_text,
       ...(category==='activity'?{action:value.action}:{}),created_at:value.created_at};
   };
-  const rows=data.rows.map(({key,title,status,runtime,latest})=>{
-    const match=typeof key==='string'&&/^([0-9a-f-]{36})\.([1-9][0-9]{0,15})\.[A-Za-z0-9_-]{22}$/.exec(key);
-    if(!match||typeof title!=='string'||title.length>240||!['running','completed','failed','cancelled'].includes(status)||!runtime||
+  const rows=data.rows.map(({key,title,display_state,status,started_at,ended_at,runtime,latest,domain_phase})=>{
+    const match=typeof key==='string'&&KEY.exec(key);
+    if(!match||typeof title!=='string'||!title||title.length>240||!DISPLAY_STATES.has(display_state)||!isoOrNull(started_at??null)||!isoOrNull(ended_at??null)||!runtime||
       typeof runtime.executor!=='string'||!runtime.executor||typeof runtime.model!=='string'||!runtime.model||typeof runtime.reasoning!=='string'||!runtime.reasoning||
-      !['frozen_configured','not_reported'].includes(runtime.reasoning_semantics)||!latest)throw failure(BRANCH_UNAVAILABLE);
+      !['frozen_configured','not_reported'].includes(runtime.reasoning_semantics)||!latest||domain_phase!==null&&domain_phase!==undefined&&!DOMAIN_PHASES.has(domain_phase))throw failure(BRANCH_UNAVAILABLE);
     const branchId=match[1],revision=Number(match[2]);
-    return {key,title,status,runtime:{executor:runtime.executor,model:runtime.model,reasoning:runtime.reasoning,reasoning_semantics:runtime.reasoning_semantics},
-      latest:{activity:display(latest.activity,'activity',branchId,revision),human_text:display(latest.human_text,'human_text',branchId,revision)}};
+    return {key,title,display_state,...(typeof status==='string'?{status}:{}),started_at:started_at??null,ended_at:ended_at??null,
+      runtime:{executor:runtime.executor,model:runtime.model,reasoning:runtime.reasoning,reasoning_semantics:runtime.reasoning_semantics},
+      latest:{activity:display(latest.activity,'activity',branchId,revision),human_text:display(latest.human_text,'human_text',branchId,revision)},domain_phase:domain_phase??null};
   });
-  return {epoch:data.epoch,count:data.count,rows};
+  return {epoch:data.epoch,version:data.version,count:data.count,counts:{running:counts.running,attention:counts.attention,queued:counts.queued},rows};
+}
+function branchDetail(data){
+  if(typeof data?.epoch!=='string'||!/^[0-9a-f-]{36}$/.test(data.epoch)||typeof data.key!=='string'||!KEY.test(data.key)||!Array.isArray(data.events)||data.events.length>20)throw failure(BRANCH_UNAVAILABLE);
+  return {epoch:data.epoch,key:data.key,events:data.events.map(event=>{
+    if(!event||typeof event.event_id!=='string'||!event.event_id||event.event_id.length>640||!Number.isSafeInteger(event.order)||event.order<1||typeof event.display_text!=='string'||!event.display_text||
+      event.display_text.length>1200||/[\p{Cc}\p{Bidi_Control}]/u.test(event.display_text)||typeof event.created_at!=='string'||!Number.isFinite(Date.parse(event.created_at))||typeof event.action!=='string'||event.action.length>32)throw failure(BRANCH_UNAVAILABLE);
+    return {event_id:event.event_id,order:event.order,display_text:event.display_text,created_at:event.created_at,action:event.action};
+  })};
 }
 
 /** Browser connections never own a main turn. Legacy RPC remains available for attachments and targeted controls. */
@@ -97,7 +114,7 @@ export function createBrokerClient({loadConfig,connect=createConnection,timeout=
         const request=pending.get(frame.id);if(!request)return;
         pending.delete(frame.id);clearTimeout(request.timer);
         if(request.kind==='branch_activity'){
-          try{if(!frame.ok)throw failure(BRANCH_UNAVAILABLE);validateSource();request.resolve(branchSnapshot(frame.data));}
+          try{if(!frame.ok)throw failure(BRANCH_UNAVAILABLE);validateSource();request.resolve(request.detail?branchDetail(frame.data):branchSnapshot(frame.data));}
           catch{request.reject(failure(BRANCH_UNAVAILABLE));}
         }else if(request.kind==='documents'||request.kind==='message_request'){
           if(frame.ok)request.resolve(frame.data);
@@ -109,7 +126,6 @@ export function createBrokerClient({loadConfig,connect=createConnection,timeout=
         else if(frame.error==='web_input_model_destination')request.reject(Object.assign(new Error('无法核对当前模型目的地或授权范围，整条消息未受理。'),{code:'WEBCHAT_ATTACHMENT_DESTINATION',status:422}));
         else if(frame.error==='web_input_retry_busy')request.reject(Object.assign(new Error('带图问答队列已满，整条消息未受理。'),{code:'WEBCHAT_ATTACHMENT_BUSY',status:429}));
         else if(frame.error==='web_input_disabled')request.reject(Object.assign(new Error('Webchat 附件来源不可用，整条消息未受理。'),{code:'WEBCHAT_ATTACHMENT_DISABLED',status:403}));
-        else if(frame.error==='web_handoff_denied')request.reject(Object.assign(new Error('附件交办不可用，或选件不属于当前授权来源、已过期。整条消息未受理。'),{code:'WEBCHAT_HANDOFF_DENIED',status:403}));
         else if(['web_input_invalid','web_input_changed'].includes(frame.error))request.reject(Object.assign(new Error('附件暂存或内容校验失败，整条消息未受理。'),{code:'WEBCHAT_ATTACHMENT_INVALID',status:422}));
         else if(['artifact_invalid_reading_context','artifact_invalid_reference','artifact_not_found','artifact_reading_route_denied'].includes(frame.error))request.reject(Object.assign(new Error('阅读方案尚未公开或引用无效。'),{code:'WEBCHAT_INVALID_READING_CONTEXT',status:400}));
         else request.reject(Object.assign(failure('WEBCHAT_SUBMIT_REJECTED'),{status:frame.error==='invalid_main_request_id'?400:503}));
@@ -167,15 +183,15 @@ export function createBrokerClient({loadConfig,connect=createConnection,timeout=
     async messageRequest(action,requestId){
       if(!['query','retry'].includes(action)||typeof requestId!=='string')throw failure('DOCUMENT_INVALID_QUERY');const deadlineAt=Date.now()+timeout;await waitReady(deadlineAt);validateSource();return new Promise((resolve,reject)=>{const id='webchat-message-request-'+(++sequence),current=socket,timer=setTimeout(()=>{pending.delete(id);reject(failure('WEBCHAT_SUBMIT_UNCONFIRMED'));current?.destroy();},remaining(deadlineAt));pending.set(id,{kind:'message_request',resolve,reject,timer});current.write(JSON.stringify({id,method:'message_request',params:{action,request_id:requestId}})+'\n',error=>{if(error)current.destroy();});});
     },
-    async branchActivity({scope,open,watch}){
+    async branchActivity({scope,open,watch,detail,limit}){
       validateSource();
       const current=socket;
       if(!ready||!current||pending.size>=64)throw failure(BRANCH_UNAVAILABLE);
       const data=await new Promise((resolve,reject)=>{
         const id='webchat-branch-'+(++sequence);
         const timer=setTimeout(()=>{pending.delete(id);reject(failure(BRANCH_UNAVAILABLE));},Math.min(timeout,2000));
-        pending.set(id,{kind:'branch_activity',resolve,reject,timer});
-        current.write(JSON.stringify({id,method:'branch_activity',params:{scope,open,watch}})+'\n',error=>{
+        pending.set(id,{kind:'branch_activity',detail:detail!==undefined,resolve,reject,timer});
+        current.write(JSON.stringify({id,method:'branch_activity',params:{scope,open,watch,...(detail!==undefined?{detail,limit}:{})}})+'\n',error=>{
           if(error){clearTimeout(timer);pending.delete(id);reject(failure(BRANCH_UNAVAILABLE));}
         });
       });

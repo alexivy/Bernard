@@ -225,7 +225,7 @@ test('saved document selection is removable, restorable, and preserved for text 
   if(url.startsWith('/api/message-requests/'))return response({requestId:url.split('/').at(-1),receiptStatus:'committed',dispatchPhase:'terminal'});
   if(url.startsWith('/api/messages')&&init.method==='POST'){
    let header;if(typeof init.body==='string')header=JSON.parse(init.body);else{const bytes=Buffer.from(await init.body.arrayBuffer()),size=bytes.readUInt32BE(0);header=JSON.parse(bytes.subarray(4,4+size));}
-   const privateInput=!(typeof init.body==='string');posts.push(header);return response({message:{...message(header.requestId??header.id,header.text,'accepted'),...(privateInput?{privateInput:true,handoffInput:true,attachments:[{index:0,name:'note.txt',mime:'text/plain',size:1}]}:{})},...(privateInput?{requestId:header.id,receiptStatus:'unknown',dispatchPhase:'frozen'}:{requestId:header.requestId,receiptStatus:'committed',dispatchPhase:'terminal'})});
+   const privateInput=!(typeof init.body==='string');posts.push(header);return response({message:{...message(header.requestId??header.id,header.text,'accepted'),...(privateInput?{privateInput:true,attachments:[{index:0,name:'note.txt',mime:'text/plain',size:1}]}:{})},...(privateInput?{requestId:header.id,receiptStatus:'unknown',dispatchPhase:'frozen'}:{requestId:header.requestId,receiptStatus:'committed',dispatchPhase:'terminal'})});
   }
   return response({messages:[],cursor:'first',hasMore:false});
  });

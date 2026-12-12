@@ -42,6 +42,8 @@ test('scheduled requests are authenticated, deduplicated and routed by main befo
    if(last.includes(silentWork))return mainReply(payload,null);
    assert(last.includes(mainWork),'main sees the authenticated scheduled prompt');
    assert(last.includes('[BERNARD_SCHEDULED]'));
+   assert(last.includes('原样保留规范路径、动态参数、执行器与静默/审阅约束'));
+   assert(!last.includes('交 Router'));
    const submitted=payload.input.slice(payload.input.indexOf(user)+1).some(item=>item.type==='function_call'&&item.name==='tada_tasks');
    if(submitted)return mainReply(payload,premature);
    await mainGate;

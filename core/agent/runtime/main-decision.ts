@@ -4,8 +4,7 @@ import type {NotificationUpdate} from './main-notifications.ts';
 import type {MainPublicationResult} from './main-publication.ts';
 import type {ArtifactPublication} from './artifacts.ts';
 import {artifactReference} from './artifact-reader.mjs';
-import {webHandoffRefs,type WebHandoffRef} from './webchat-handoff.ts';
-export type MainTeamMessage={background:string;message:string;attachment_ids:string[];target_task_id?:string;reply_to_message_id?:string;work?:WorkOrder;web_handoff?:WebHandoffRef[]};
+export type MainTeamMessage={background:string;message:string;attachment_ids:string[];target_task_id?:string;reply_to_message_id?:string;work?:WorkOrder};
 export type MainActions={attachment_ids:string[];team_messages:MainTeamMessage[];artifact_publications?:ArtifactPublication[];artifact_withdrawal?:ArtifactPublication;notification_updates?:NotificationUpdate[];result_for?:string};
 export type MainDecision=MainActions&{send:boolean;message:string};
 /** Tool arguments select side effects; final assistant text is never parsed as control data. */
@@ -17,7 +16,7 @@ export function parseMainActions(value:any,attachments:readonly {id:string}[]=[]
  const selected=ids(value.attachment_ids);
  const team=value.team_messages===undefined?[]:value.team_messages;if(!Array.isArray(team)||team.length>50)return invalid();
  const messages=team.map((m:any)=>{
-  if(!m||Array.isArray(m)||Object.keys(m).some(k=>!['background','message','attachment_ids','target_task_id','reply_to_message_id','work','web_handoff'].includes(k))||typeof m.background!=='string'||!m.background.trim()||m.background.length>NOTICE_TEXT_LIMIT)return invalid();
+  if(!m||Array.isArray(m)||Object.keys(m).some(k=>!['background','message','attachment_ids','target_task_id','reply_to_message_id','work'].includes(k))||typeof m.background!=='string'||!m.background.trim()||m.background.length>NOTICE_TEXT_LIMIT)return invalid();
   validateNoticeText(m.message);let work:WorkOrder|undefined;
   const targetTaskId=m.target_task_id===undefined||m.target_task_id===null?undefined:typeof m.target_task_id==='string'&&m.target_task_id.trim()&&m.target_task_id.length<=128&&!m.target_task_id.includes('\0')?m.target_task_id.trim():invalid();
   const replyToMessageId=m.reply_to_message_id===undefined||m.reply_to_message_id===null?undefined:typeof m.reply_to_message_id==='string'&&m.reply_to_message_id.trim()&&m.reply_to_message_id.length<=512&&!m.reply_to_message_id.includes('\0')?m.reply_to_message_id.trim():invalid();
@@ -40,8 +39,7 @@ export function parseMainActions(value:any,attachments:readonly {id:string}[]=[]
    throw new NoticeError('invalid_main_decision: team_messages 必须显式指定 work（新建或续办任务）、target_task_id（向活跃任务补充消息）或 reply_to_message_id（答复待答问题）。');
   }
   const attachment_ids=ids(m.attachment_ids);
-  if(m.web_handoff!==undefined&&(!work||work.task_id||attachment_ids.length))return invalid();
-  return {background:m.background,message:m.message,attachment_ids,...(targetTaskId?{target_task_id:targetTaskId}:{}),...(replyToMessageId?{reply_to_message_id:replyToMessageId}:{}),...(work?{work}:{}),...(m.web_handoff!==undefined?{web_handoff:webHandoffRefs(m.web_handoff)}:{})};
+  return {background:m.background,message:m.message,attachment_ids,...(targetTaskId?{target_task_id:targetTaskId}:{}),...(replyToMessageId?{reply_to_message_id:replyToMessageId}:{}),...(work?{work}:{})};
  });
  const ref=(v:any)=>typeof v==='string'&&!!v.trim()&&v.length<=1024&&!v.includes('\0');
  let updates:NotificationUpdate[]|undefined;

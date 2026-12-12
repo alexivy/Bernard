@@ -5,6 +5,7 @@ import { mainContextConfig,mainContextBudget,type MainContextConfig } from './co
 import { Checkpoints } from './checkpoint.ts';
 import { CheckpointStore } from './store.ts';
 import { toolFailure } from '../tool-errors.ts';
+import { reportCheckpoint } from '../main-telemetry-bus.ts';
 
 export const MAIN_CONTEXT_TOOLS=['bernard_main_context'];
 
@@ -27,6 +28,7 @@ export function createMainContext(options:{stateRoot:string|((cwd:string)=>strin
       checkpoints.settled(context);
       // Spawn summarization without awaiting it on the user's response path.
       void checkpoints.prepare(context);
+      reportCheckpoint(checkpoints.status);
     });
     pi.on('agent_before_settle',(event,context)=>{
       if(event.entries.some(entry=>entry.type==='context_edit'||entry.type==='compaction'))return;

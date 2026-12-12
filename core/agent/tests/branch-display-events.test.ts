@@ -74,7 +74,8 @@ test('branch activity reads task_executors before snapshots table exists and ign
  const store=new TaskStore(join(root,'tasks.sqlite'),root,root),{db}=store;
  try{
   db.exec(`CREATE TABLE main_turns(id TEXT PRIMARY KEY,route TEXT,kind TEXT,payload TEXT,status TEXT,created INTEGER,approved INTEGER DEFAULT 0);
-   CREATE TABLE execution_contexts(id TEXT PRIMARY KEY,ended INTEGER,mode TEXT,run_status TEXT,origin TEXT);`);
+   CREATE TABLE execution_contexts(id TEXT PRIMARY KEY,ended INTEGER,mode TEXT,run_status TEXT,origin TEXT);
+      CREATE TABLE IF NOT EXISTS execution_tasks(context_id TEXT,task_id TEXT,revision INTEGER,PRIMARY KEY(context_id,task_id,revision));`);
   const [task]=store.dispatch([{op:'start',title:'Executor only',instruction:'Synthetic'}]);
   db.exec('DROP TABLE IF EXISTS task_runtime_snapshots');
   assert.equal(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_runtime_snapshots'").get(),undefined);
@@ -85,8 +86,12 @@ test('branch activity reads task_executors before snapshots table exists and ign
   db.prepare("INSERT INTO execution_contexts(id,ended,mode,run_status,origin) VALUES('rev-bidi',?,'review','completed',?)").run(Date.now(),JSON.stringify(owner));
   db.prepare("INSERT INTO main_turns(id,route,kind,payload,status,created,approved) VALUES('rev-bidi',?,'review',?,'delivered',?,1)").run(
    owner.channel,JSON.stringify({notice:{task_id:task.id,task_revision:task.revision,project:owner.project,session_key:owner.channel,kind:'progress'},decision:{send:true,message:'\u202e\u0007\u3000'}}),Date.now());
-  const read=createBranchActivity(db,()=>[{id:task.id,revision:task.revision}],()=>false);
-  const first=read({project:owner.project,channel:owner.channel,session:'synthetic-session'},true,[]).rows[0];
+  const subject='d'.repeat(64);
+  db.prepare("INSERT INTO execution_contexts(id,mode,origin) VALUES('ctx-edge','user',?)").run(JSON.stringify(owner));
+  db.prepare("INSERT INTO main_turns(id,route,kind,payload,status,created) VALUES('ctx-edge',?,'prompt',?,'delivered',1)").run(owner.channel,JSON.stringify({webSubject:subject}));
+  db.prepare('INSERT INTO execution_tasks VALUES(?,?,?)').run('ctx-edge',task.id,task.revision);
+  const read=createBranchActivity(db,()=>false);
+  const first=read({project:owner.project,channel:owner.channel,session:'synthetic-session',subject},true,[]).rows[0];
   assert.deepEqual(first.runtime,{executor:'claude-code',model:'not reported',reasoning:'not reported',reasoning_semantics:'not_reported'});
   assert.equal(first.latest.human_text,null);
 
@@ -94,7 +99,7 @@ test('branch activity reads task_executors before snapshots table exists and ign
   const snapshot=resolveRuntimeSnapshot({version:1,defaults:{},profiles:{},catalog_digest:'synthetic-digest'},
    {model:'synthetic-model',reasoning_level:'high'},'claude-code',{binding_revision:task.revision,operation_revision:'op-1'});
   db.prepare('INSERT INTO task_runtime_snapshots VALUES(?,?,?,?,?)').run(task.id,task.revision,'claude-code',JSON.stringify(snapshot),Date.now());
-  const second=read({project:owner.project,channel:owner.channel,session:'synthetic-session'},true,[]).rows[0];
+  const second=read({project:owner.project,channel:owner.channel,session:'synthetic-session',subject},true,[]).rows[0];
   assert.deepEqual(second.runtime,{executor:'claude-code',model:'synthetic-model',reasoning:'high',reasoning_semantics:'frozen_configured'});
  }finally{store.close();rmSync(root,{recursive:true,force:true});}
 });

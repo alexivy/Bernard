@@ -100,7 +100,7 @@ function cleanDocument(value){
 
 function cleanMessages(values) {
   if (!Array.isArray(values) || !values.every(validMessage)) throw new ChatApiError('消息响应格式无效');
-  return values.map(({ id, role, text, intermediate, createdAt, status, requestId, truncated, readingContext, execution, privateInput, handoffInput, attachments, attachmentFailure }) => ({
+  return values.map(({ id, role, text, intermediate, createdAt, status, requestId, truncated, readingContext, execution, privateInput, attachments, attachmentFailure }) => ({
     id, role, text, createdAt,...(role==='assistant'&&intermediate===true?{intermediate:true}:{}),
     ...(cleanExecution(execution) ? { execution: cleanExecution(execution) } : {}),
     ...(typeof status === 'string' ? { status } : {}),
@@ -108,7 +108,6 @@ function cleanMessages(values) {
     ...(truncated === true ? { truncated: true } : {}),
     ...(cleanReadingContext(readingContext) ? { readingContext: cleanReadingContext(readingContext) } : {}),
     ...(privateInput===true?{privateInput:true}:{}),
-    ...(privateInput===true&&handoffInput===true?{handoffInput:true}:{}),
     ...(privateInput===true&&role==='user'&&Array.isArray(attachments)&&attachments.length<=4?{attachments:attachments.flatMap((part,index)=>
       part?.index===index&&typeof part.name==='string'&&part.name.length<=240&&ATTACHMENT_MIMES.has(part.mime)&&Number.isSafeInteger(part.size)&&part.size>0
         ? [{index,name:part.name,mime:part.mime,size:part.size}] : [])}:{}),
@@ -193,6 +192,7 @@ export function createChatClient(options = {}) {
     readingReferenceEnabled:saved?.readingReferenceEnabled!==false, instanceName:'',
     stream:emptyStream(), auth: 'checking', messages: [], draft: saved?.draft ?? '', cursor: null, beforeCursor: null,
     hasMore: false, loading: false, loadingEarlier: false, posting: false,
+    branchTick: 0,
     connection: null, network: 'connecting', error: '', pending: saved?.pending ?? [],
     windowDirection: 'latest', instanceId: null, outboxInstanceId: saved?.instanceId ?? null,
     attachmentFiles:[],attachmentsEnabled:false,attachmentError:'',attachmentMissing:false,attachmentScope:null,
@@ -208,8 +208,10 @@ export function createChatClient(options = {}) {
       if(stopped||source!==current||runEpoch!==epoch)return;
       let frame;try{frame=JSON.parse(event.data);}catch{closeStream();emit({stream:emptyStream()});return;}
       const stream = reduceStream(state.stream, frame);
-      emit({ stream });
-      if((frame?.event==='reply.commit'||frame?.event==='catalog.changed')&&stream.epoch){
+      // A branch-only change never touches the message catalog: it just advances a tick the Branch panel reacts to.
+      const branchOnly=frame?.event==='catalog.changed'&&frame.branch===true&&!!stream.epoch;
+      emit(branchOnly?{stream,branchTick:state.branchTick+1}:{ stream });
+      if(!branchOnly&&(frame?.event==='reply.commit'||frame?.event==='catalog.changed')&&stream.epoch){
         if(!syncing)void sync();
         else if(!refreshQueued){refreshQueued=true;void syncing.then(()=>{refreshQueued=false;void sync();});}
       }
@@ -310,7 +312,7 @@ export function createChatClient(options = {}) {
   };
   const reconcile = (incoming) => {
     const ids = new Set(incoming.flatMap((message) => [message.id, message.requestId].filter(Boolean)));
-    const confirmed = state.pending.filter((item) => ids.has(item.id)&&(!item.privateInput||incoming.some(message=>message.id===item.id&&message.privateInput&&(message.handoffInput||message.attachments?.length))));
+    const confirmed = state.pending.filter((item) => ids.has(item.id)&&(!item.privateInput||incoming.some(message=>message.id===item.id&&message.privateInput&&message.attachments?.length)));
     const confirmedIds=new Set(confirmed.map(item=>item.id));
     const draft = confirmed.some((item) => item.draft === state.draft) ? '' : state.draft;
     for(const id of confirmedIds)inputAttempts.delete(id);
@@ -473,15 +475,15 @@ export function createChatClient(options = {}) {
         ...(item.readingSelection?.kind==='document'?{readingContext:{...item.readingSelection,title:state.document?.title}}:item.readingSelection?.kind==='artifact'?{readingContext:{...item.readingSelection,title:state.artifact?.title,workId:state.artifact?.workId}}:{}) }]) });
     try {
       const reference=item.readingContext&&(item.readingContext.kind===undefined||item.readingContext.kind==='artifact')?{artifactId:item.readingContext.artifactId,revision:item.readingContext.revision}:undefined;
-      const payload=item.v10?{requestId:item.id,text:item.text,messageAttachments:item.messageAttachments||[],readingSelection:item.draftSnapshotCandidate?null:item.readingSelection??null,draftSnapshotCandidate:item.draftSnapshotCandidate??null}:{id:item.id,text:item.text,...(item.readingSelection!==undefined?{readingSelection:item.readingSelection}:{}),...(reference?{readingContext:reference}:{}),webHandoff:item.webHandoff};
+      const payload=item.v10?{requestId:item.id,text:item.text,messageAttachments:item.messageAttachments||[],readingSelection:item.draftSnapshotCandidate?null:item.readingSelection??null,draftSnapshotCandidate:item.draftSnapshotCandidate??null}:{id:item.id,text:item.text,...(item.readingSelection!==undefined?{readingSelection:item.readingSelection}:{}),...(reference?{readingContext:reference}:{})};
       if(item.privateInput)inputAttempts.add(item.id);
       const data = await request('/api/messages', {
-        method: 'POST', ...(item.privateInput&&state.attachmentFiles.length?{headers:{...(item.v10?{'idempotency-key':item.id}: {})},body:webInputBody(payload,state.attachmentFiles)}:{headers:{'content-type':'application/json',...(item.v10?{'idempotency-key':item.id}:{})},body:JSON.stringify(payload)}),
+        method: 'POST', ...(item.privateInput?{headers:{...(item.v10?{'idempotency-key':item.id}: {})},body:webInputBody(payload,state.attachmentFiles)}:{headers:{'content-type':'application/json',...(item.v10?{'idempotency-key':item.id}:{})},body:JSON.stringify(payload)}),
       });
       if (stopped || epoch !== runEpoch) return false;
       if (!validMessage(data.message) || data.message.id !== item.id) throw new ChatApiError('服务未返回可核对的受理记录');
       const accepted = cleanMessages([data.message])[0];
-      if(item.privateInput&&(!accepted.privateInput||(item.webHandoff?!accepted.handoffInput:!accepted.attachments?.length)))throw new ChatApiError('服务未返回可核对的附件受理记录');
+      if(item.privateInput&&(!accepted.privateInput||!accepted.attachments?.length))throw new ChatApiError('服务未返回可核对的附件受理记录');
       if((item.v10||item.v10Attachment)&&!['committed','rejected'].includes(data.receiptStatus)){emit({unsettledSend:{requestId:item.id,receiptStatus:data.receiptStatus||'unknown',dispatchPhase:data.dispatchPhase||'frozen',readingContext:data.readingContext},pending:state.pending.map(entry=>entry.id===item.id?{...entry,status:'unknown',frozen:true}:entry),messages:mergeMessages(state.messages,[{...accepted,status:'unknown'}]),network:'connected'});return false;}
       if((item.v10||item.v10Attachment)&&data.receiptStatus==='rejected'){emit({unsettledSend:null,draftSnapshotCandidate:null,pending:state.pending.filter(entry=>entry.id!==item.id),messages:mergeMessages(state.messages,[{...accepted,status:'rejected'}])});return false;}
       inputAttempts.delete(item.id);
@@ -512,7 +514,7 @@ export function createChatClient(options = {}) {
       const data=await request(`/api/requests/${encodeURIComponent(item.id)}`);
       if(stopped||epoch!==runEpoch||!state.pending.some(entry=>entry.id===item.id))return false;
       const [message]=cleanMessages([data.message]);
-      if(message.id!==item.id||!message.privateInput||!(message.handoffInput||message.attachments?.length)||
+      if(message.id!==item.id||!message.privateInput||!message.attachments?.length||
         state.attachmentFiles.length&&(message.text!==item.text||contextKey(message.readingContext)!==contextKey(item.readingContext)))
         throw new ChatApiError('此编号的记录不能确认本条附件消息。');
       emit({...reconcile([message]),messages:mergeMessages(state.messages,[message])});return true;
@@ -578,16 +580,11 @@ export function createChatClient(options = {}) {
       additions.filter(imageFile).reduce((sum,file)=>sum+file.size,0)>4*MiB){emit({attachmentError:'最多 4 件，图片合计与单文档最多 4 MiB，整单不超过 8 MiB。'});return;}
     emit({attachmentFiles:additions,attachmentError:''});
   }
-  async function submitAttachments(handoffSelection=[]){
-    if(!state.attachmentsEnabled||!state.attachmentScope||state.auth!=='ready'||state.posting||state.restoreBlocked||!state.instanceId||(!state.attachmentFiles.length&&!handoffSelection.length)||state.pending.length||!isOnline())return false;
+  async function submitAttachments(){
+    if(!state.attachmentsEnabled||!state.attachmentScope||state.auth!=='ready'||state.posting||state.restoreBlocked||!state.instanceId||!state.attachmentFiles.length||state.pending.length||!isOnline())return false;
     const text=state.draft.trim();
     if(new TextEncoder().encode(text).length>8192){emit({attachmentError:'附件消息正文至多 8 KiB。'});return false;}
     const readingSelection=readingSnapshot(),item={id:uuid(),text,draft:state.draft,createdAt:now(),...(readingSelection?{readingSelection,v10Attachment:true}:{}),status:'unknown',privateInput:true,scope:state.attachmentScope};
-    const webHandoff=[...handoffSelection,...state.attachmentFiles.map((_,index)=>({request_id:item.id,index}))];
-    if(webHandoff.length){
-      if(!text||webHandoff.length>4){emit({attachmentError:'附件交办须有明确的正文，最多选择四件。'});return false;}
-      item.webHandoff=webHandoff;
-    }
     emit({pending:[item],outboxInstanceId:state.instanceId,attachmentError:'',attachmentMissing:false});
     await flushPending();schedule();return !state.pending.some(entry=>entry.id===item.id)&&state.messages.find(message=>message.id===item.id)?.status!=='rejected';
   }

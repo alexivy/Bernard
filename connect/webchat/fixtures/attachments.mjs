@@ -9,7 +9,6 @@ import {createWebchatServer} from '../lib/server.mjs';
 import {createCatalog} from '../lib/catalog.mjs';
 import {createBrokerClient} from '../lib/broker-client.mjs';
 import {MainIngress} from '../../../core/agent/runtime/main-ingress.ts';
-import {WebchatHandoffs} from '../../../core/agent/runtime/webchat-handoff.ts';
 import {installTeamMessaging} from '../../../core/agent/runtime/team-messages.ts';
 import {createWebInputStore,webInputSubject} from '../../../core/agent/runtime/webchat-attachments.mjs';
 
@@ -36,13 +35,11 @@ export async function attachmentFixture({enabled=true,onReceipt,onOrdinaryTurn,i
   const routes=[{channel:'webchat:bernard',origin:'webchat:bernard',delivery:'catalog'},
     {channel:'bridge:web:bernard',origin:'bridge:web:bernard'},{channel:'im:fixture',origin:'im:fixture'}];
   let binding;
-  const clock=now??Date.now;
-  const webHandoffs=new WebchatHandoffs(db,root,()=>authorized()?subject:undefined,clock);
   const invalid=(message,status,code)=>{throw Object.assign(Error(message),{status,code});};
   const sessionFile=join(directory,'fixture-main.jsonl');writeFileSync(sessionFile,JSON.stringify({type:'session',id:'fixture-main',version:3})+'\n',{mode:0o600});
   let aborted=false,nativeLeaf=null,nativeSerial=0;
   const appendNative=(type,fields)=>{const entry={id:'fixture-entry-'+(++nativeSerial),parentId:nativeLeaf,type,...fields};appendFileSync(sessionFile,JSON.stringify(entry)+'\n');nativeLeaf=entry.id;return entry;};
-  const ingressOptions={db,root,token:ingressToken,project:'bernard',routes,steer,now,webHandoffs,
+  const ingressOptions={db,root,token:ingressToken,project:'bernard',routes,steer,now,
     validatePrompt:id=>({ok:true,session_id:'fixture-main',turn_id:id}),
     ...(enabled?{webInput:{authority:()=>authorized()?{subject}:undefined}}:{}),
     runner:{async state(){return {};},async control(command){if(command.type==='abort')aborted=true;return {};},async close(){},async run(command,event){

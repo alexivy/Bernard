@@ -36,8 +36,8 @@
   },
   "dependencies": {
     "@bernard/mem": "file:../bernard-mem",
-    "@earendil-works/pi-ai": "1.8.0",
-    "@earendil-works/pi-coding-agent": "1.8.0",
+    "@earendil-works/pi-ai": "1.9.1",
+    "@earendil-works/pi-coding-agent": "1.9.1",
     "@silvia-odwyer/photon-node": "^0.3.4",
     "mdast-util-from-markdown": "^2.1.0",
     "typebox": "1.3.27"

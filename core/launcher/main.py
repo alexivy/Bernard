@@ -8,6 +8,10 @@ import http.client
 import json
 import os
 import platform
+try:
+    import pwd
+except ImportError:
+    pwd = None
 import re
 import shutil
 import signal
@@ -26,7 +30,7 @@ from urllib.parse import urlsplit
 
 SOURCE = Path(__file__).resolve().parents[2]
 PLUGIN_VERSIONS = {
-    '@earendil-works/pi-coding-agent': '1.8.0',
+    '@earendil-works/pi-coding-agent': '1.9.1',
     '@tintinweb/pi-subagents': '0.25.0',
     'pi-openai-toolkit': '0.25.2',
     'pi-death-loop-guard': '0.1.2',
@@ -34,6 +38,309 @@ PLUGIN_VERSIONS = {
 
 DEFAULT_INSTANCE_NAME = 'Hybrid Super Agent'
 INSTANCE_NAME_MAX_LENGTH = 80
+
+INSTANCE_PROFILE_NAME = re.compile(r'^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$')
+BASE_INSTANCE_PROFILE = 'base'
+PROFILE_SWITCH_EXIT_CODE = 75
+PROFILE_FORBIDDEN_ENV_KEYS = frozenset({
+    'BERNARD_WEB_HOST', 'BERNARD_WEB_PORT', 'BERNARD_BRIDGE_PORT', 'BERNARD_WEB_TOKEN',
+    'BERNARD_OBSERVER_PORT', 'BERNARD_OBSERVER_ORIGIN', 'BERNARD_OBSERVER_TOKEN',
+    'BERNARD_WEBCHAT_PORT', 'BERNARD_WEBCHAT_TOKEN',
+    'BERNARD_UPSTREAM_TOKEN', 'BERNARD_MEM_MEMORY_ROOT',
+    'BERNARD_CONNECT_BINARY', 'BERNARD_MAIN_HOST', 'BERNARD_EXECUTION_MODE',
+})
+PROFILE_FORBIDDEN_ENV_PREFIXES = ('BERNARD_FEISHU_', 'BERNARD_IM_')
+PROFILE_JSON_OVERLAYS = frozenset({
+    'execution-policy.json', 'pi-branch.json', 'model-profiles.json',
+    'native-executors.json', 'agents.json', 'mcp.json', 'branch-instances.json', 'remote-runners.json',
+})
+PROFILE_NATIVE_TARGETS = {
+    'codex/config.toml': ('.codex', 'config.toml'),
+    'codex/executor.env': ('.codex', 'executor.env'),
+    'claude/settings.json': ('.claude', 'settings.json'),
+    'claude/executor.env': ('.claude', 'executor.env'),
+    'agy/settings.json': ('.gemini', 'antigravity-cli', 'settings.json'),
+    'agy/executor.env': ('.gemini', 'executor.env'),
+    'agy/hooks.json': ('.gemini', 'config', 'hooks.json'),
+    'agy/mcp_config.json': ('.gemini', 'config', 'mcp_config.json'),
+}
+
+
+def validate_instance_profile_name(name):
+    if not isinstance(name, str) or not INSTANCE_PROFILE_NAME.fullmatch(name):
+        raise ValueError('profile 名称无效（仅允许字母、数字、点、下划线、连字符，1-64 字符）')
+    return name
+
+
+def instance_profiles_dir(root):
+    directory = local(root, 'config', 'profiles')
+    if directory.exists() or directory.is_symlink():
+        info = directory.lstat()
+        if not stat.S_ISDIR(info.st_mode) or directory.resolve() != directory:
+            raise ValueError('config/profiles 必须是实例内独立目录，不能使用符号链接')
+    return directory
+
+
+def instance_profile_dir(root, profile, *, must_exist=True):
+    if profile is None or profile == BASE_INSTANCE_PROFILE:
+        return None
+    validate_instance_profile_name(profile)
+    directory = instance_profiles_dir(root) / profile
+    if not directory.exists() and not directory.is_symlink():
+        if must_exist:
+            raise ValueError('未找到配置预设：' + profile)
+        return None
+    info = directory.lstat()
+    if not stat.S_ISDIR(info.st_mode) or directory.resolve() != directory:
+        raise ValueError('配置预设目录不能使用符号链接：' + profile)
+    return directory
+
+
+def read_active_profile(root):
+    filename = local(root, 'config', 'active-profile')
+    if not filename.exists() and not filename.is_symlink():
+        return BASE_INSTANCE_PROFILE
+    info = filename.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 256:
+        raise ValueError('config/active-profile 必须是普通文件')
+    raw = filename.read_text(encoding='utf-8').strip()
+    if not raw:
+        return BASE_INSTANCE_PROFILE
+    return validate_instance_profile_name(raw)
+
+
+def write_active_profile(root, profile):
+    name = validate_instance_profile_name(profile or BASE_INSTANCE_PROFILE)
+    filename = local(root, 'config', 'active-profile')
+    filename.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    tmp = filename.with_name(filename.name + '.new')
+    tmp.write_text(name + '\n', encoding='utf-8')
+    tmp.chmod(0o600)
+    tmp.replace(filename)
+    return name
+
+
+def list_instance_profiles(root):
+    names = [BASE_INSTANCE_PROFILE]
+    directory = instance_profiles_dir(root)
+    if directory.is_dir():
+        for entry in sorted(directory.iterdir(), key=lambda item: item.name):
+            if entry.name == BASE_INSTANCE_PROFILE or not INSTANCE_PROFILE_NAME.fullmatch(entry.name):
+                continue
+            try:
+                info = entry.lstat()
+            except OSError:
+                continue
+            if stat.S_ISDIR(info.st_mode):
+                names.append(entry.name)
+    return names
+
+
+def profile_overlay_file(root, filename, profile=None):
+    if filename not in PROFILE_JSON_OVERLAYS or not profile or profile == BASE_INSTANCE_PROFILE:
+        return None
+    directory = instance_profile_dir(root, profile)
+    candidate = directory / filename
+    if not candidate.exists() and not candidate.is_symlink():
+        return None
+    info = candidate.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise ValueError(f'profile {profile} 的 {filename} 必须是实例内独立普通文件')
+    return candidate
+
+
+def profile_config_path(root, filename, profile=None):
+    return profile_overlay_file(root, filename, profile) or local(root, 'config', filename)
+
+
+def load_profile_env(root, profile=None):
+    base_file = local(root, 'config', '.env')
+    base_values = read_env(base_file)
+    if not profile or profile == BASE_INSTANCE_PROFILE:
+        return base_values
+    directory = instance_profile_dir(root, profile)
+    overlay_file = directory / '.env'
+    if not overlay_file.exists() and not overlay_file.is_symlink():
+        return base_values
+    info = overlay_file.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 1024 * 1024:
+        raise ValueError(f'profile {profile} 的 .env 必须是至多 1MiB 的独立普通文件')
+    overlay_values = read_env(overlay_file)
+    for key in overlay_values:
+        if key in PROFILE_FORBIDDEN_ENV_KEYS or key.startswith(PROFILE_FORBIDDEN_ENV_PREFIXES):
+            raise ValueError(f'profile {profile} 的 .env 不允许覆盖基础设施配置：{key}')
+    return {**base_values, **overlay_values}
+
+
+def write_env_file(path, values):
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    lines = [f'{key}={json.dumps(value, ensure_ascii=False)}\n' for key, value in values.items()]
+    tmp = path.with_name(path.name + '.new')
+    tmp.write_text(''.join(lines), encoding='utf-8')
+    tmp.chmod(0o600)
+    tmp.replace(path)
+
+
+def collect_profile_native_overlays(root, profile=None):
+    """Validate optional config/profiles/<name>/native/ files without mutating runtime state."""
+    if not profile or profile == BASE_INSTANCE_PROFILE:
+        return {}
+    directory = instance_profile_dir(root, profile)
+    native_root = directory / 'native'
+    if not native_root.exists() and not native_root.is_symlink():
+        return {}
+    info = native_root.lstat()
+    if not stat.S_ISDIR(info.st_mode) or native_root.resolve() != native_root:
+        raise ValueError(f'profile {profile} 的 native 必须是普通目录')
+    overlays = {}
+    home = root / '.bernard/home'
+    fixed_claude = {
+        'HOME': home, 'USERPROFILE': home,
+        'CODEX_HOME': home / '.codex', 'CLAUDE_CONFIG_DIR': home / '.claude',
+        'CLAUDE_SECURESTORAGE_CONFIG_DIR': home / '.claude',
+        'XDG_CONFIG_HOME': home / '.config', 'XDG_CACHE_HOME': home / '.cache',
+        'XDG_DATA_HOME': home / '.local/share', 'XDG_STATE_HOME': home / '.local/state',
+        **{name: root / '.bernard/tmp' for name in ('TMPDIR', 'TMP', 'TEMP')},
+    }
+    for current, dirnames, filenames in os.walk(native_root, followlinks=False):
+        current_path = Path(current)
+        for dirname in dirnames:
+            sub = current_path / dirname
+            if sub.is_symlink():
+                raise ValueError(f'profile {profile} 的 native/ 不能包含符号链接：{sub.relative_to(native_root).as_posix()}')
+        for filename in filenames:
+            filepath = current_path / filename
+            rel = filepath.relative_to(native_root).as_posix()
+            if rel not in PROFILE_NATIVE_TARGETS:
+                raise ValueError(f'profile {profile} 的 native/ 不允许覆盖鉴权或未受管文件：{rel}')
+            finfo = filepath.lstat()
+            if not stat.S_ISREG(finfo.st_mode) or finfo.st_nlink != 1 or finfo.st_size > 262144:
+                raise ValueError(f'profile {profile} 的 native/{rel} 必须是至多 256KiB 的独立普通文件')
+            raw_bytes = filepath.read_bytes()
+            try:
+                text = raw_bytes.decode('utf-8')
+            except UnicodeDecodeError:
+                raise ValueError(f'profile {profile} 的 native/{rel} 必须是 UTF-8 文本') from None
+            executor = rel.split('/', 1)[0]
+            if rel.endswith('/executor.env'):
+                parsed = parse_env(text)
+                if any(not valid_native_env_key(key, executor) for key in parsed):
+                    raise ValueError(f'profile {profile} 的 native/{rel} 包含不允许的环境变量名')
+            elif rel == 'codex/config.toml':
+                try:
+                    import tomllib
+                    tomllib.loads(text)
+                except ImportError:
+                    pass
+                except ValueError:
+                    raise ValueError(f'profile {profile} 的 native/{rel} TOML 无效') from None
+            elif rel.endswith('.json'):
+                try:
+                    parsed = json.loads(text)
+                except ValueError:
+                    raise ValueError(f'profile {profile} 的 native/{rel} 不是有效 JSON') from None
+                if not isinstance(parsed, dict):
+                    raise ValueError(f'profile {profile} 的 native/{rel} 必须是 JSON 对象')
+                if rel == 'claude/settings.json' and isinstance(parsed.get('env'), dict):
+                    for key, expected in fixed_claude.items():
+                        if key in parsed['env'] and parsed['env'][key] != str(expected):
+                            raise ValueError(f'profile {profile} 的 native/{rel} 不能更改实例目录：{key}')
+            overlays[rel] = raw_bytes
+    return overlays
+
+
+def sync_profile_native_overlays(root, profile=None):
+    """Atomically apply profile native/ overlays and restore baseline for cleared targets."""
+    overlays = collect_profile_native_overlays(root, profile)
+    config_state = local(root, '.bernard', 'config')
+    applied_file = config_state / 'native-applied.json'
+    base_dir = config_state / 'native-base'
+    applied = set()
+    if applied_file.is_file() and not applied_file.is_symlink():
+        try:
+            saved = json.loads(applied_file.read_text(encoding='utf-8'))
+            if isinstance(saved, list):
+                applied = {item for item in saved if item in PROFILE_NATIVE_TARGETS}
+        except ValueError:
+            applied = set()
+    if not overlays and not applied:
+        return
+    base_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    next_applied = set()
+    for rel, target_parts in PROFILE_NATIVE_TARGETS.items():
+        target = local(root, '.bernard', 'home', *target_parts)
+        backup_key = rel.replace('/', '__')
+        backup_file = base_dir / backup_key
+        absent_marker = base_dir / (backup_key + '.absent')
+        if rel in overlays:
+            if rel not in applied and not backup_file.exists() and not absent_marker.exists():
+                if target.is_file() and not target.is_symlink():
+                    tmp = backup_file.with_name(backup_file.name + '.new')
+                    tmp.write_bytes(target.read_bytes())
+                    tmp.chmod(0o600)
+                    tmp.replace(backup_file)
+                else:
+                    absent_marker.write_text('absent\n', encoding='utf-8')
+                    absent_marker.chmod(0o600)
+            target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            tmp = target.with_name(target.name + '.new')
+            tmp.write_bytes(overlays[rel])
+            tmp.chmod(0o600)
+            tmp.replace(target)
+            next_applied.add(rel)
+        elif rel in applied:
+            if absent_marker.exists():
+                target.unlink(missing_ok=True)
+                absent_marker.unlink(missing_ok=True)
+            elif backup_file.is_file() and not backup_file.is_symlink():
+                target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                tmp = target.with_name(target.name + '.new')
+                tmp.write_bytes(backup_file.read_bytes())
+                tmp.chmod(0o600)
+                tmp.replace(target)
+                backup_file.unlink(missing_ok=True)
+    if next_applied:
+        save_json(applied_file, sorted(next_applied))
+    else:
+        applied_file.unlink(missing_ok=True)
+
+
+def summarize_instance_profile(root, profile, source=SOURCE):
+    try:
+        values = load_profile_env(root, profile)
+        branch_path = pi_branch_file(root, profile)
+        branch = read_pi_branch(root, profile) if branch_path.exists() or branch_path.is_symlink() else None
+        models = role_models(values, branch)
+        policy = execution_policy(root, source, profile)
+        main_provider = models['main'].get('PROVIDER', '')
+        return {
+            'name': profile,
+            'valid': True,
+            'main_model': models['main']['MODEL'],
+            'main_api': f'{main_provider}/oauth' if main_provider else models['main']['API'],
+            'main_thinking': models['main']['THINKING'],
+            'default_executor': policy['default_executor'],
+            'allowed_branch_executors': policy['allowed_branch_executors'],
+        }
+    except Exception as error:
+        return {'name': profile, 'valid': False, 'error': str(error)}
+
+
+def project_active_profile(root, values, branch, policy, profile, source=SOURCE):
+    active = profile or BASE_INSTANCE_PROFILE
+    models = role_models(values, branch)
+    main_provider = models['main'].get('PROVIDER', '')
+    available = [summarize_instance_profile(root, name, source) for name in list_instance_profiles(root)]
+    save_json(local(root, '.bernard', 'agent', 'active-profile.json'), {
+        'version': 1,
+        'active_profile': active,
+        'main_model': models['main']['MODEL'],
+        'main_api': f'{main_provider}/oauth' if main_provider else models['main']['API'],
+        'main_thinking': models['main']['THINKING'],
+        'default_executor': policy['default_executor'],
+        'allowed_branch_executors': policy['allowed_branch_executors'],
+        'available_profiles': available,
+    })
 
 
 def instance_name(values):
@@ -358,27 +665,58 @@ def positive(values, key, default, maximum=None):
 
 
 MODEL_ROLES = ('MAIN', 'BRANCH')
-MODEL_APIS = ('openai-responses', 'openai-completions', 'anthropic-messages', 'google-generative-ai')
-MODEL_DEFAULTS = {'BASE_URL': '', 'MODEL': '', 'API_KEY': '', 'API': 'openai-responses',
+MODEL_APIS = ('openai-responses', 'openai-completions', 'anthropic-messages', 'google-generative-ai', 'google-interactions')
+BUILTIN_OAUTH_PROVIDERS = {'google-ai-ultra': {'api': 'google-interactions'}}
+MODEL_DEFAULTS = {'PROVIDER': '', 'BASE_URL': '', 'MODEL': '', 'API_KEY': '', 'API': 'openai-responses',
                   'THINKING': 'low', 'CONTEXT_WINDOW': '128000', 'MAX_OUTPUT_TOKENS': '16384'}
 # Pi branch settings live in config/pi-branch.json; .env holds no BRANCH keys.
-PI_BRANCH_MODEL_FIELDS = {'BASE_URL': 'base_url', 'API_KEY': 'api_key', 'MODEL': 'model', 'API': 'api',
+PI_BRANCH_MODEL_FIELDS = {'PROVIDER': 'provider', 'BASE_URL': 'base_url', 'API_KEY': 'api_key', 'MODEL': 'model', 'API': 'api',
                           'THINKING': 'thinking', 'CONTEXT_WINDOW': 'context_window', 'MAX_OUTPUT_TOKENS': 'max_output_tokens'}
 PI_BRANCH_LIMIT_FIELDS = {'heap_mb': 192, 'image_budget': {}}
-PI_BRANCH_LEGACY_ENV = re.compile(r'BERNARD_(?:BRANCH_(?:BASE_URL|API_KEY|MODEL|API|THINKING|CONTEXT_WINDOW|MAX_OUTPUT_TOKENS)|PI_BRANCH_HEAP_MB|PI_IMAGE_BUDGET_JSON)')
+PI_BRANCH_OPTIONAL_FIELDS = ('semantic_batch',)
+PI_BRANCH_LEGACY_ENV = re.compile(r'BERNARD_(?:BRANCH_(?:PROVIDER|BASE_URL|API_KEY|MODEL|API|THINKING|CONTEXT_WINDOW|MAX_OUTPUT_TOKENS)|PI_BRANCH_HEAP_MB|PI_IMAGE_BUDGET_JSON|PI_SEMANTIC_BATCH_CONFIG_JSON)')
+
+
+def normalize_provider_value(value):
+    raw = (value or '').strip()
+    return '' if raw.lower() == 'custom' else raw
+
+
+def role_provider(role, model):
+    provider = model.get('PROVIDER', '')
+    return provider if provider in BUILTIN_OAUTH_PROVIDERS else ('bernard' if role == 'main' else 'bernard-' + role)
+
+
+def validate_llm_proxy_url(proxy):
+    text = (proxy or '').strip()
+    if not text:
+        return ''
+    try:
+        address = urlsplit(text)
+        if address.scheme not in ('http', 'https') or not address.hostname or address.path not in ('', '/') or address.query or address.fragment:
+            raise ValueError()
+        address.port
+    except ValueError:
+        raise ValueError('BERNARD_LLM_PROXY 必须为空或有效的 HTTP/HTTPS 代理地址') from None
+    return text
 
 
 def shared_model(values, role):
-    return {key: values.get('BERNARD_' + role + '_' + key) or values.get('BERNARD_' + key) or default
-            for key, default in MODEL_DEFAULTS.items()}
+    model = {key: values.get('BERNARD_' + role + '_' + key) or values.get('BERNARD_' + key) or default
+             for key, default in MODEL_DEFAULTS.items()}
+    explicit = values.get('BERNARD_' + role + '_PROVIDER', '').strip()
+    model['PROVIDER'] = normalize_provider_value(explicit) if explicit else normalize_provider_value(values.get('BERNARD_PROVIDER', ''))
+    if model['PROVIDER'] in BUILTIN_OAUTH_PROVIDERS:
+        model['API'] = BUILTIN_OAUTH_PROVIDERS[model['PROVIDER']]['api']
+    return model
 
 
-def pi_branch_file(root):
-    return local(root, 'config', 'pi-branch.json')
+def pi_branch_file(root, profile=None):
+    return profile_config_path(root, 'pi-branch.json', profile)
 
 
-def read_pi_branch(root):
-    filename = pi_branch_file(root)
+def read_pi_branch(root, profile=None):
+    filename = pi_branch_file(root, profile)
     if filename.is_symlink() or not filename.is_file() or filename.stat().st_size > 65536:
         raise ValueError('config/pi-branch.json 必须是至多64KiB的普通文件')
     if filename.stat().st_mode & 0o077:
@@ -387,7 +725,7 @@ def read_pi_branch(root):
         data = json.loads(filename.read_text(encoding='utf-8'))
     except ValueError:
         raise ValueError('config/pi-branch.json 不是有效 JSON') from None
-    allowed = set(PI_BRANCH_MODEL_FIELDS.values()) | set(PI_BRANCH_LIMIT_FIELDS)
+    allowed = set(PI_BRANCH_MODEL_FIELDS.values()) | set(PI_BRANCH_LIMIT_FIELDS) | set(PI_BRANCH_OPTIONAL_FIELDS)
     if not isinstance(data, dict) or set(data) - allowed:
         raise ValueError('config/pi-branch.json 只允许字段：' + '、'.join(sorted(allowed)))
     return data
@@ -399,8 +737,11 @@ def ensure_pi_branch(root, values):
     if filename.exists() or filename.is_symlink():
         return False
     model = shared_model(values, 'BRANCH')
-    data = {field: int(model[key]) if key in ('CONTEXT_WINDOW', 'MAX_OUTPUT_TOKENS') and re.fullmatch(r'[0-9]+', model[key]) else model[key]
-            for key, field in PI_BRANCH_MODEL_FIELDS.items()}
+    if model.get('PROVIDER'):
+        data = {'provider': model['PROVIDER'], 'model': model['MODEL'], 'thinking': model['THINKING']}
+    else:
+        data = {field: int(model[key]) if key in ('CONTEXT_WINDOW', 'MAX_OUTPUT_TOKENS') and re.fullmatch(r'[0-9]+', model[key]) else model[key]
+                for key, field in PI_BRANCH_MODEL_FIELDS.items() if key != 'PROVIDER'}
     data.update(PI_BRANCH_LIMIT_FIELDS)
     local(root, 'config').mkdir(exist_ok=True, mode=0o700)
     with filename.open('x', encoding='utf-8') as output:
@@ -410,8 +751,12 @@ def ensure_pi_branch(root, values):
 
 
 def pi_branch_model(data):
-    return {key: str(data[field]) if data.get(field) not in (None, '') else MODEL_DEFAULTS[key]
-            for key, field in PI_BRANCH_MODEL_FIELDS.items()}
+    model = {key: str(data[field]) if data.get(field) not in (None, '') else MODEL_DEFAULTS[key]
+             for key, field in PI_BRANCH_MODEL_FIELDS.items()}
+    model['PROVIDER'] = normalize_provider_value(model['PROVIDER'])
+    if model['PROVIDER'] in BUILTIN_OAUTH_PROVIDERS:
+        model['API'] = BUILTIN_OAUTH_PROVIDERS[model['PROVIDER']]['api']
+    return model
 
 
 def role_models(values, branch=None):
@@ -446,8 +791,8 @@ def reject_profile_secrets(value):
             reject_profile_secrets(item)
 
 
-def read_model_profile_source(root):
-    filename = local(root, 'config', 'model-profiles.json')
+def read_model_profile_source(root, profile=None):
+    filename = profile_config_path(root, 'model-profiles.json', profile)
     if filename.parent.is_symlink():
         raise ValueError('config/model-profiles.json 父目录不能是符号链接')
     if not filename.exists():
@@ -488,8 +833,8 @@ def profile_reasoning(executor, value):
     raise ValueError('model-profiles.json executor 不支持')
 
 
-def model_profiles(root, values, branch):
-    data = read_model_profile_source(root)
+def model_profiles(root, values, branch, profile=None):
+    data = read_model_profile_source(root, profile)
     reject_profile_secrets(data)
     if not isinstance(data, dict) or set(data) != {'version', 'defaults', 'profiles'} or data.get('version') != 1 or not isinstance(data['defaults'], dict) or not isinstance(data['profiles'], dict):
         raise ValueError('model-profiles.json schema 不支持')
@@ -554,6 +899,17 @@ def validate(values, branch=None, *, branch_only=False):
         in_file = role == 'branch' and branch is not None
         # Name the field where the user actually edits it.
         name = (lambda key: 'config/pi-branch.json 的 ' + PI_BRANCH_MODEL_FIELDS[key]) if in_file else (lambda key: 'BERNARD_' + role.upper() + '_' + key)
+        provider = model.get('PROVIDER', '').strip()
+        if provider:
+            if provider not in BUILTIN_OAUTH_PROVIDERS:
+                raise ValueError(name('PROVIDER') + ' 不支持；当前内置 OAuth 提供方仅支持：' + '、'.join(BUILTIN_OAUTH_PROVIDERS))
+            if not model['MODEL'] or 'your-' in model['MODEL']:
+                raise ValueError(f'请配置 {name("MODEL")}' if in_file else f'请在运行目录 config/.env 中配置 {name("MODEL")} 或公共 BERNARD_MODEL')
+            if '/' in model['MODEL']:
+                raise ValueError(f'{name("MODEL")} 在使用内置 OAuth 提供方 {provider} 时只需填写模型 ID，不要包含 /')
+            if model['THINKING'] not in ('off', 'minimal', 'low', 'medium', 'high', 'xhigh'):
+                raise ValueError(name('THINKING') + ' 不支持')
+            continue
         for key in ('BASE_URL', 'MODEL'):
             if not model[key] or 'your-' in model[key]:
                 raise ValueError(f'请配置 {name(key)}' if in_file else f'请在运行目录 config/.env 中配置 {name(key)} 或公共 BERNARD_{key}')
@@ -567,15 +923,7 @@ def validate(values, branch=None, *, branch_only=False):
         window = positive(model, 'CONTEXT_WINDOW', 128000)
         if positive(model, 'MAX_OUTPUT_TOKENS', 16384) >= window:
             raise ValueError(name('MAX_OUTPUT_TOKENS') + ' 输出 token 上限必须小于上下文窗口')
-    proxy = values.get('BERNARD_LLM_PROXY', '').strip()
-    if proxy:
-        try:
-            address = urlsplit(proxy)
-            if address.scheme not in ('http', 'https') or not address.hostname or address.path not in ('', '/') or address.query or address.fragment:
-                raise ValueError()
-            address.port
-        except ValueError:
-            raise ValueError('BERNARD_LLM_PROXY 必须为空或有效的 HTTP/HTTPS 代理地址') from None
+    validate_llm_proxy_url(values.get('BERNARD_LLM_PROXY', ''))
     ports = [positive(values, key, default, 65535) for key, default in (
         ('BERNARD_WEB_PORT', 9820), ('BERNARD_BRIDGE_PORT', 9810))] + list(ui_ports(values).values())
     if len(set(ports)) != len(ports):
@@ -626,9 +974,9 @@ def derive_branch_run_root(sock):
     return None
 
 
-def branch_instances_config(root):
+def branch_instances_config(root, profile=None):
     """Validate optional config/branch-instances.json describing domain Bernard branch instances."""
-    filename = local(root, 'config', 'branch-instances.json')
+    filename = profile_config_path(root, 'branch-instances.json', profile)
     if filename.parent.is_symlink():
         raise ValueError('config/branch-instances.json 父目录不能是符号链接')
     if not filename.exists() and not filename.is_symlink():
@@ -713,6 +1061,91 @@ def branch_instances_config(root):
             entry['run_root'] = run_root
         normalized.append(entry)
     return {'instances': normalized}
+
+
+REMOTE_EXECUTOR_TYPES = frozenset({'codex-cli', 'claude-code', 'antigravity-cli', 'pi-subagents-sdk'})
+REMOTE_WORKSPACE_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$')
+
+
+def remote_runners_config(root, profile=None):
+    """Validate optional config/remote-runners.json describing standalone remote bare-executor runners."""
+    filename = profile_config_path(root, 'remote-runners.json', profile)
+    if filename.parent.is_symlink():
+        raise ValueError('config/remote-runners.json 父目录不能是符号链接')
+    if not filename.exists() and not filename.is_symlink():
+        return {'runners': []}
+    info = filename.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 512 * 1024:
+        raise ValueError('config/remote-runners.json 必须是至多512KiB的普通文件')
+    try:
+        data = json.loads(filename.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        raise ValueError('config/remote-runners.json 不是有效 JSON') from None
+    if not isinstance(data, dict) or set(data) != {'runners'} or not isinstance(data['runners'], list):
+        raise ValueError('config/remote-runners.json 必须是仅含 runners 数组的对象')
+    if len(data['runners']) > 64:
+        raise ValueError('config/remote-runners.json 最多声明 64 个远端 runner')
+    allowed_fields = {
+        'id', 'enabled', 'description', 'url', 'auth_token', 'auth_token_env', 'auth_token_file',
+        'executors', 'workspaces', 'max_inflight',
+    }
+    seen_ids = set()
+    normalized = []
+    for item in data['runners']:
+        if not isinstance(item, dict) or set(item) - allowed_fields:
+            raise ValueError('config/remote-runners.json runner 项含未知字段')
+        rid = item.get('id')
+        if not isinstance(rid, str) or not re.fullmatch(r'[a-z][a-z0-9_-]{0,63}', rid) or rid in seen_ids:
+            raise ValueError('config/remote-runners.json runner id 无效或重复')
+        seen_ids.add(rid)
+        enabled = item.get('enabled', True)
+        if type(enabled) is not bool:
+            raise ValueError(f'config/remote-runners.json runner {rid} 的 enabled 必须为布尔值')
+        desc = item.get('description', '')
+        if not isinstance(desc, str) or len(desc) > 1024 or '\0' in desc:
+            raise ValueError(f'config/remote-runners.json runner {rid} 的 description 无效')
+        raw_url = item.get('url')
+        if not isinstance(raw_url, str) or not raw_url.strip() or len(raw_url) > 2048 or any(c in raw_url for c in '\0\r\n'):
+            raise ValueError(f'config/remote-runners.json runner {rid} 的 url 无效')
+        parsed = urlsplit(raw_url.strip())
+        if parsed.scheme != 'http' or not parsed.hostname or parsed.username or parsed.password or parsed.query or parsed.fragment:
+            raise ValueError(f'config/remote-runners.json runner {rid} 的 url 必须为不含凭据与查询参数的 http 地址')
+        auth_fields = [k for k in ('auth_token', 'auth_token_env', 'auth_token_file') if k in item]
+        if len(auth_fields) != 1:
+            raise ValueError(f'config/remote-runners.json runner {rid} 必须且仅可配置一种鉴权方式（auth_token_env / auth_token_file / auth_token）')
+        auth_entry = {}
+        if 'auth_token' in item:
+            tok = item['auth_token']
+            if not isinstance(tok, str) or len(tok) < 16 or any(c in tok for c in '\0\r\n'):
+                raise ValueError(f'config/remote-runners.json runner {rid} 的 auth_token 至少 16 字符')
+            auth_entry['auth_token'] = tok
+        elif 'auth_token_env' in item:
+            env_key = item['auth_token_env']
+            if not isinstance(env_key, str) or not re.fullmatch(r'[A-Z0-9_]{2,128}', env_key):
+                raise ValueError(f'config/remote-runners.json runner {rid} 的 auth_token_env 格式无效')
+            auth_entry['auth_token_env'] = env_key
+        else:
+            tok_file = item['auth_token_file']
+            if not isinstance(tok_file, str) or not os.path.isabs(tok_file) or '\0' in tok_file:
+                raise ValueError(f'config/remote-runners.json runner {rid} 的 auth_token_file 必须是绝对路径')
+            auth_entry['auth_token_file'] = tok_file
+        executors = item.get('executors')
+        if not isinstance(executors, list) or not executors or len(executors) > 16 or any(not isinstance(ex, str) or ex not in REMOTE_EXECUTOR_TYPES for ex in executors):
+            raise ValueError(f'config/remote-runners.json runner {rid} 的 executors 须为非空合法执行器数组')
+        workspaces = item.get('workspaces', [])
+        if not isinstance(workspaces, list) or len(workspaces) > 128 or any(not isinstance(w, str) or not REMOTE_WORKSPACE_RE.fullmatch(w) or '..' in w for w in workspaces):
+            raise ValueError(f'config/remote-runners.json runner {rid} 的 workspaces 须为合法项目名数组')
+        max_inflight = item.get('max_inflight', 8)
+        if type(max_inflight) is not int or not 1 <= max_inflight <= 64:
+            raise ValueError(f'config/remote-runners.json runner {rid} 的 max_inflight 须为 1..64 整数')
+        normalized.append({
+            'id': rid, 'enabled': enabled, 'description': desc.strip(),
+            'url': raw_url.strip().rstrip('/'), **auth_entry,
+            'executors': list(dict.fromkeys(executors)),
+            'workspaces': list(dict.fromkeys(workspaces)),
+            'max_inflight': max_inflight,
+        })
+    return {'runners': normalized}
 
 
 def local(root, *parts):
@@ -840,7 +1273,7 @@ def valid_native_env_key(name, executor):
         return True
     return (bool(re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', name))
             and name.upper() not in {'HOME', 'USERPROFILE', 'PATH', 'TMPDIR', 'TMP', 'TEMP',
-                'NODE_OPTIONS', 'LD_PRELOAD', 'DYLD_INSERT_LIBRARIES', 'CODEX_HOME',
+                'NODE_OPTIONS', 'NODE_USE_ENV_PROXY', 'LD_PRELOAD', 'DYLD_INSERT_LIBRARIES', 'CODEX_HOME',
                 'CLAUDE_CONFIG_DIR', 'CLAUDE_SECURESTORAGE_CONFIG_DIR'}
             and not name.upper().startswith(('XDG_', 'BERNARD_', 'PI_', 'TADA_'))
             and name.upper() not in {key.upper() for key in NATIVE_PROXY_ENV})
@@ -860,15 +1293,15 @@ def native_executor_values(root, executor):
     return values
 
 
-def native_executor_proxy(root, executor='codex-cli'):
-    directory = local(root, 'config')
-    filename = directory / 'native-executors.json'
+def _read_native_executor_section(root, executor, profile=None):
+    filename = profile_config_path(root, 'native-executors.json', profile)
+    directory = filename.parent
     if not directory.exists() and not directory.is_symlink():
-        return {}
+        return {}, None
     if directory.is_symlink() or not directory.is_dir() or directory.resolve() != directory:
         raise ValueError('native_executor_options_invalid: configuration directory must be private')
     if not filename.exists() and not filename.is_symlink():
-        return {}
+        return {}, None
     info = filename.lstat()
     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 65536:
         raise ValueError('native_executor_options_invalid: configuration must be a private regular file')
@@ -878,9 +1311,16 @@ def native_executor_proxy(root, executor='codex-cli'):
         raise ValueError('native_executor_options_invalid: configuration is not valid JSON') from None
     if not isinstance(sections, dict) or any(not isinstance(value, dict) for value in sections.values()):
         raise ValueError('native_executor_options_invalid: configuration must contain objects')
-    if 'proxy' in sections.get(executor, {}) and info.st_mode & 0o077:
+    return sections.get(executor, {}), info
+
+
+def native_executor_proxy(root, executor='codex-cli', profile=None):
+    section, info = _read_native_executor_section(root, executor, profile)
+    if not section:
+        return {}
+    if 'proxy' in section and info.st_mode & 0o077:
         raise ValueError('native_executor_options_invalid: proxy configuration must be private')
-    proxy = sections.get(executor, {}).get('proxy', {})
+    proxy = section.get('proxy', {})
     if not isinstance(proxy, dict) or any(name not in NATIVE_PROXY_ENV or not isinstance(value, str)
                                           or any(char in value for char in '\0\r\n')
                                           for name, value in proxy.items()):
@@ -892,21 +1332,128 @@ def native_executor_proxy(root, executor='codex-cli'):
     return proxy
 
 
+def agy_shared_keyring_enabled(root, profile=None):
+    section, _ = _read_native_executor_section(root, 'antigravity-cli', profile)
+    return section.get('allowSharedOsKeyring') is True
+
+
+def _ensure_private_dir(path):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        path.mkdir(mode=0o700)
+        return
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        raise ValueError('agy_keyring_home_unsafe')
+
+
+def _ensure_managed_symlink(link_path, target_path):
+    target_str = str(target_path)
+    try:
+        info = link_path.lstat()
+    except FileNotFoundError:
+        link_path.symlink_to(target_str)
+        return
+    if not stat.S_ISLNK(info.st_mode):
+        raise ValueError('agy_keyring_home_unsafe')
+    if os.readlink(link_path) == target_str:
+        return
+    link_path.unlink()
+    link_path.symlink_to(target_str)
+
+
+def prepare_agy_shared_keyring_home(root, host_home=None):
+    base = root.resolve()
+    raw_home = host_home if host_home is not None else (pwd.getpwuid(os.getuid()).pw_dir if pwd else '')
+    if not raw_home or not Path(raw_home).is_absolute():
+        raise ValueError('agy_shared_os_keyring_unavailable')
+    keychains = Path(raw_home).resolve() / 'Library' / 'Keychains'
+    try:
+        info = keychains.lstat()
+    except FileNotFoundError:
+        raise ValueError('agy_shared_os_keyring_unavailable') from None
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+        raise ValueError('agy_shared_os_keyring_unavailable')
+    real_keychains = keychains.resolve()
+    if real_keychains == base or base in real_keychains.parents:
+        raise ValueError('agy_shared_os_keyring_unavailable')
+    agy_home = base / '.bernard' / 'agy-keyring-home'
+    _ensure_private_dir(agy_home)
+    _ensure_private_dir(agy_home / 'Library')
+    _ensure_managed_symlink(agy_home / '.gemini', base / '.bernard' / 'home' / '.gemini')
+    _ensure_managed_symlink(agy_home / 'Library' / 'Keychains', real_keychains)
+    return agy_home
+
+
+def cleanup_agy_shared_keyring_home(root):
+    link_path = root.resolve() / '.bernard' / 'agy-keyring-home' / 'Library' / 'Keychains'
+    try:
+        if link_path.is_symlink():
+            link_path.unlink()
+    except OSError:
+        pass
+
+
 def native_codex_proxy(root):
     return native_executor_proxy(root, 'codex-cli')
 
 
-def native_environment(root, values, executor, source=SOURCE):
-    if executor not in ('codex', 'claude', 'agy'):
+def pi_agent_dir(root, profile=None):
+    active = validate_instance_profile_name(profile) if profile else BASE_INSTANCE_PROFILE
+    return local(root, '.bernard', 'pi', 'profiles', active)
+
+
+def ensure_pi_agent_dir(root, profile=None, *, create=False):
+    active = validate_instance_profile_name(profile) if profile else BASE_INSTANCE_PROFILE
+    chain = [local(root, '.bernard', 'pi'), local(root, '.bernard', 'pi', 'profiles'),
+             local(root, '.bernard', 'pi', 'profiles', active)]
+    for directory in chain:
+        if directory.is_symlink() or (directory.exists() and not directory.is_dir()):
+            raise ValueError('Pi 状态目录必须是实例内独立目录，不能使用链接：' + str(directory))
+    if create:
+        for directory in chain:
+            directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    return chain[-1]
+
+
+def check_pi_oauth_credentials(root, models, profile=None):
+    needed = sorted({model['PROVIDER'] for model in models.values() if model.get('PROVIDER') in BUILTIN_OAUTH_PROVIDERS})
+    if not needed:
+        return
+    active = validate_instance_profile_name(profile) if profile else BASE_INSTANCE_PROFILE
+    pi_dir = ensure_pi_agent_dir(root, active, create=False)
+    auth_file = pi_dir / 'auth.json'
+    if auth_file.is_symlink():
+        raise ValueError('Pi 凭据文件不能是符号链接：' + str(auth_file))
+    data = {}
+    if auth_file.is_file():
+        info = auth_file.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise ValueError('Pi 凭据文件必须是独立普通文件：' + str(auth_file))
+        try:
+            parsed = json.loads(auth_file.read_text(encoding='utf-8'))
+            if not isinstance(parsed, dict):
+                raise ValueError()
+            data = parsed
+        except ValueError:
+            raise ValueError('Pi 凭据文件不是有效 JSON：' + str(auth_file)) from None
+    for provider in needed:
+        entry = data.get(provider)
+        if not isinstance(entry, dict) or entry.get('type') != 'oauth' or not (entry.get('refresh') or entry.get('access')):
+            raise ValueError(f'未登录 profile {active} 的 Pi 内置提供方 {provider}；请先执行 start.sh --profile {active} --native pi -- auth login {provider}')
+
+
+def native_environment(root, values, executor, source=SOURCE, profile=None):
+    if executor not in ('codex', 'claude', 'agy', 'pi'):
         raise ValueError('未知原生执行器：' + executor)
     native_env_file(root)
-    env = environment(root, values, source)
+    env = environment(root, values, source, profile=profile)
     profiles = native_profiles(root)
     for name in list(env):
         upper = name.upper()
         if (upper in NATIVE_PROXY_ENV or upper.startswith((*NATIVE_ENV_PREFIXES, 'TADA_')) or upper in NATIVE_AUTH_ENV
-                or upper in {'NODE_OPTIONS', 'LD_PRELOAD', 'DYLD_INSERT_LIBRARIES', 'BERNARD_LLM_PROXY', 'BERNARD_UPSTREAM_TOKEN'}
-                or re.fullmatch(r'BERNARD_(?:(?:MAIN_|ROUTER_|BRANCH_|A2A_)?(?:MODEL|BASE_URL|API|THINKING|CONTEXT_WINDOW|MAX_OUTPUT_TOKENS)(?:_.*)?|API_KEY)', upper)):
+                or upper in {'NODE_OPTIONS', 'NODE_USE_ENV_PROXY', 'LD_PRELOAD', 'DYLD_INSERT_LIBRARIES', 'BERNARD_LLM_PROXY', 'BERNARD_UPSTREAM_TOKEN'}
+                or re.fullmatch(r'BERNARD_(?:(?:MAIN_|ROUTER_|BRANCH_|A2A_)?(?:PROVIDER|MODEL|BASE_URL|API|THINKING|CONTEXT_WINDOW|MAX_OUTPUT_TOKENS)(?:_.*)?|API_KEY)', upper)):
             env.pop(name)
     home = root / '.bernard/home'
     env.update(CODEX_HOME=str(profiles['codex']), CLAUDE_CONFIG_DIR=str(profiles['claude']),
@@ -917,9 +1464,12 @@ def native_environment(root, values, executor, source=SOURCE):
         env.pop(name, None)
     for item in branch_instances_config(root)['instances']:
         env.pop(item['auth_token_env'], None)
+    for item in remote_runners_config(root, profile)['runners']:
+        if 'auth_token_env' in item:
+            env.pop(item['auth_token_env'], None)
     # Native providers and MCP servers can name credential variables. Only an explicit
     # instance value is forwarded; an inherited host value never becomes fallback.
-    dedicated = native_executor_values(root, executor)
+    dedicated = {} if executor == 'pi' else native_executor_values(root, executor)
     for kind in ('codex', 'claude', 'agy'):
         for name in native_executor_values(root, kind):
             if (name != 'BERNARD_CLAUDE_EXECUTABLE' or executor != 'claude') and (name != 'BERNARD_AGY_EXECUTABLE' or executor != 'agy'):
@@ -936,12 +1486,41 @@ def native_environment(root, values, executor, source=SOURCE):
             if name in dedicated or name in values:
                 env[name] = dedicated.get(name, values.get(name))
     if executor == 'codex':
-        env.update(native_codex_proxy(root))
+        env.update(native_executor_proxy(root, 'codex-cli', profile))
     elif executor == 'agy':
         for name, value in dedicated.items():
             env[name] = value
-        env.update(native_executor_proxy(root, 'antigravity-cli'))
+        env.update(native_executor_proxy(root, 'antigravity-cli', profile))
         env['AGY_CLI_DISABLE_AUTO_UPDATE'] = 'true'
+        if platform.system() == 'Darwin' and agy_shared_keyring_enabled(root, profile):
+            agy_home = prepare_agy_shared_keyring_home(root)
+            env['HOME'] = str(agy_home)
+            env['USERPROFILE'] = str(agy_home)
+        else:
+            cleanup_agy_shared_keyring_home(root)
+    elif executor == 'pi':
+        pi_dir = pi_agent_dir(root, profile)
+        env['PI_CODING_AGENT_DIR'] = str(pi_dir)
+        env['PI_CODING_AGENT_SESSION_DIR'] = str(local(root, '.bernard', 'pi', 'sessions'))
+        env.pop('PI_OFFLINE', None)
+        proxy = validate_llm_proxy_url(values.get('BERNARD_LLM_PROXY', ''))
+        if proxy:
+            env.update(NODE_USE_ENV_PROXY='1', HTTP_PROXY=proxy, HTTPS_PROXY=proxy,
+                       http_proxy=proxy, https_proxy=proxy,
+                       NO_PROXY='127.0.0.1,localhost,::1', no_proxy='127.0.0.1,localhost,::1')
+        elif os.environ.get('NODE_USE_ENV_PROXY') == '1':
+            env['NODE_USE_ENV_PROXY'] = '1'
+            has_proxy = False
+            for key in ('HTTP_PROXY', 'HTTPS_PROXY', 'http_proxy', 'https_proxy', 'NO_PROXY', 'no_proxy'):
+                if key in os.environ:
+                    env[key] = os.environ[key]
+                    if key.upper() in ('HTTP_PROXY', 'HTTPS_PROXY') and os.environ[key].strip():
+                        has_proxy = True
+            if has_proxy:
+                existing = [item.strip() for item in (env.get('NO_PROXY') or env.get('no_proxy') or '').split(',') if item.strip()]
+                merged = ','.join(dict.fromkeys([*existing, '127.0.0.1', 'localhost', '::1']))
+                env['NO_PROXY'] = merged
+                env['no_proxy'] = merged
     return env
 
 
@@ -995,18 +1574,37 @@ def claude_executable(values, environment=None, source=SOURCE):
     return str(Path(binary).resolve()) if binary else None
 
 
-def run_native(root, executor, arguments, source=SOURCE):
+def run_native(root, executor, arguments, source=SOURCE, profile=None):
     native_profiles(root, create=True)
+    active = validate_instance_profile_name(profile) if profile else read_active_profile(root)
     values_file = native_env_file(root)
-    values = read_env(values_file) if values_file.is_file() else {}
-    env = native_environment(root, values, executor, source)
+    values = load_profile_env(root, active) if values_file.is_file() else {}
+    env = native_environment(root, values, executor, source, profile=active)
     local(root, '.bernard', 'tmp').mkdir(parents=True, exist_ok=True, mode=0o700)
+    command = arguments[1:] if arguments[:1] == ['--'] else arguments
+    if executor == 'pi':
+        ensure_pi_agent_dir(root, active, create=True)
+        local(root, '.bernard', 'pi', 'sessions').mkdir(parents=True, exist_ok=True, mode=0o700)
+        for argument in command:
+            if argument == '--':
+                break
+            if argument == '--agent-dir' or argument.startswith('--agent-dir='):
+                raise ValueError('Bernard Pi 入口固定使用实例内 .bernard/pi 目录，不能覆盖 --agent-dir')
+        node = shutil.which('node', path=env.get('PATH'))
+        if not node:
+            raise ValueError('需要 Node.js >=22.19')
+        pi_cli = source / 'node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js'
+        if not pi_cli.is_file():
+            raise ValueError('找不到源码内置 Pi CLI；请先执行 install.sh')
+        result = subprocess.run([node, str(pi_cli), *command], cwd=root, env=env)
+        if result.returncode:
+            raise SystemExit(result.returncode)
+        return
     binary = (env.get('BERNARD_CLAUDE_EXECUTABLE') if executor == 'claude'
               else env.get('BERNARD_AGY_EXECUTABLE') if executor == 'agy'
               else shutil.which(executor, path=env.get('PATH')))
     if not binary:
         raise ValueError('找不到原版 ' + executor + '；请先安装该 CLI')
-    command = arguments[1:] if arguments[:1] == ['--'] else arguments
     if executor == 'codex':
         # Credential storage is part of the instance boundary, including login
         # and logout. Do not let a native profile select the machine keychain.
@@ -1028,8 +1626,8 @@ def run_native(root, executor, arguments, source=SOURCE):
         raise SystemExit(result.returncode)
 
 
-def execution_policy(root, source=SOURCE):
-    filename = local(root, 'config', 'execution-policy.json')
+def execution_policy(root, source=SOURCE, profile=None):
+    filename = profile_config_path(root, 'execution-policy.json', profile)
     if not filename.exists():
         filename = source / 'core/config/execution-policy.example.json'
     try:
@@ -1202,7 +1800,59 @@ def pi_branch_limits(branch):
               'dimension': 4096, 'pixels': 8*1024*1024, 'count': 128, 'display': 1024}
     if not isinstance(selected, dict) or any(k not in limits or type(v) is not int or not 1 <= v <= limits[k] for k, v in selected.items()):
         raise ValueError('config/pi-branch.json 的 image_budget 只接受已知预算的正整数收紧值')
-    return {'BERNARD_PI_BRANCH_HEAP_MB': str(heap), 'BERNARD_PI_IMAGE_BUDGET_JSON': json.dumps(selected, separators=(',', ':'))}
+    semantic = branch.get('semantic_batch', {})
+    if not isinstance(semantic, dict):
+        raise ValueError('config/pi-branch.json 的 semantic_batch 必须为对象')
+    semantic_int_bounds = {
+        'concurrency': (1, 8),
+        'max_items': (1, 1024),
+        'max_total_images': (1, 512),
+        'max_prompt_chars': (200, 16000),
+        'max_inline_text_chars': (200, 20000),
+        'max_question_chars': (100, 4000),
+        'max_text_file_bytes': (4 * 1024, 4 * 1024 * 1024),
+        'max_text_batch_bytes': (4 * 1024, 128 * 1024),
+        'max_text_batch_items': (1, 64),
+        'max_chunk_text_chars': (2000, 60000),
+        'max_batch_bytes': (256 * 1024, 8 * 1024 * 1024),
+        'max_batch_images': (1, 12),
+        'max_batch_tiles': (1, 16),
+        'max_source_bytes': (512 * 1024, 32 * 1024 * 1024),
+        'max_source_dimension': (1024, 32768),
+        'max_source_pixels': (1024 * 1024, 64 * 1024 * 1024),
+        'standard_max_side': (512, 2048),
+        'standard_max_bytes': (64 * 1024, 1024 * 1024),
+        'high_max_side': (768, 4096),
+        'high_max_bytes': (128 * 1024, 2 * 1024 * 1024),
+        'max_tiles_per_image': (1, 12),
+        'auto_high_detail_max': (0, 24),
+        'inline_result_bytes': (4 * 1024, 256 * 1024),
+        'request_timeout_ms': (10_000, 600_000),
+        'max_retries': (0, 5),
+    }
+    for k, v in semantic.items():
+        if k == 'model':
+            if not isinstance(v, str) or not v.strip() or len(v.strip()) > 200:
+                raise ValueError('config/pi-branch.json 的 semantic_batch.model 必须为非空模型标识')
+        elif k == 'thinking':
+            if not isinstance(v, str) or v not in PROFILE_REASONING['pi-subagents-sdk']:
+                raise ValueError('config/pi-branch.json 的 semantic_batch.thinking 必须是合法思考档位')
+        elif k == 'long_aspect_ratio':
+            if type(v) not in (int, float) or not 1.5 <= float(v) <= 6.0:
+                raise ValueError('config/pi-branch.json 的 semantic_batch.long_aspect_ratio 必须在 1.5..6 之间')
+        elif k == 'tile_overlap_ratio':
+            if type(v) not in (int, float) or not 0.0 <= float(v) <= 0.35:
+                raise ValueError('config/pi-branch.json 的 semantic_batch.tile_overlap_ratio 必须在 0..0.35 之间')
+        elif k in semantic_int_bounds:
+            lo, hi = semantic_int_bounds[k]
+            if type(v) is not int or not lo <= v <= hi:
+                raise ValueError(f'config/pi-branch.json 的 semantic_batch.{k} 必须为 {lo}..{hi} 的整数')
+        else:
+            raise ValueError(f'config/pi-branch.json 的 semantic_batch 不支持字段：{k}')
+    result = {'BERNARD_PI_BRANCH_HEAP_MB': str(heap), 'BERNARD_PI_IMAGE_BUDGET_JSON': json.dumps(selected, separators=(',', ':'))}
+    if semantic:
+        result['BERNARD_PI_SEMANTIC_BATCH_CONFIG_JSON'] = json.dumps(semantic, separators=(',', ':'))
+    return result
 
 
 MAIN_CONTEXT_RATIOS = {'BERNARD_MAIN_COMPACT_RATIO': '0.48', 'BERNARD_MAIN_KEEP_RATIO': '0.12', 'BERNARD_MAIN_SUMMARY_RATIO': '0.037'}
@@ -1227,13 +1877,14 @@ def main_context_ratios(values):
     return {**ratios, 'BERNARD_MAIN_AUTO_COMPACT': auto}
 
 
-def environment(root, values, source=SOURCE, branch=None):
+def environment(root, values, source=SOURCE, branch=None, profile=None, projected_files=None):
     state = local(root, '.bernard')
     home = local(root, '.bernard', 'home')
     profiles = native_profiles(root)
+    projected = projected_files or {}
     env = {name: value for name, value in os.environ.items()
            if not name.startswith(NATIVE_ENV_PREFIXES) and name not in NATIVE_AUTH_ENV}
-    mcp_file = local(root, 'config', 'mcp.json')
+    mcp_file = profile_config_path(root, 'mcp.json', profile)
     shared_mcp_names = set()
     if mcp_file.is_file():
         shared_mcp_names = set(re.findall(r'\$\{([A-Za-z_][A-Za-z0-9_]*)\}', mcp_file.read_text(encoding='utf-8')))
@@ -1243,17 +1894,22 @@ def environment(root, values, source=SOURCE, branch=None):
         if value not in ('0', '1'):
             raise ValueError(flag + ' 必须为 0 或 1')
         env[flag] = value
-    handoff_key = 'BERNARD_WEBCHAT_HANDOFF_DESTINATIONS'
-    env.pop(handoff_key, None)
-    if values.get(handoff_key):
-        env[handoff_key] = values[handoff_key]
+    # Main health telemetry is opt-in: absent from config/.env means the broker never sees the variable.
+    for key in ('BERNARD_MAIN_TELEMETRY', 'BERNARD_MAIN_TELEMETRY_RETENTION_DAYS'):
+        env.pop(key, None)
+        if values.get(key, '').strip():
+            env[key] = values[key].strip()
+    env.pop('BERNARD_PI_SEMANTIC_BATCH_CONFIG_JSON', None)
     env.update(pi_branch_limits(branch or {}))
     env.update(main_context_ratios(values))
     env.pop('BERNARD_UPSTREAM_TOKEN', None)
     if values.get('BERNARD_UPSTREAM_TOKEN'):
         env['BERNARD_UPSTREAM_TOKEN'] = values['BERNARD_UPSTREAM_TOKEN']
-    for item in branch_instances_config(root)['instances']:
+    for item in branch_instances_config(root, profile)['instances']:
         if item['enabled'] and values.get(item['auth_token_env']):
+            env[item['auth_token_env']] = values[item['auth_token_env']]
+    for item in remote_runners_config(root, profile)['runners']:
+        if item['enabled'] and 'auth_token_env' in item and values.get(item['auth_token_env']):
             env[item['auth_token_env']] = values[item['auth_token_env']]
     env.pop('BERNARD_MAIN_CONFIG', None)
     selected_claude = claude_executable(native_executor_values(root, 'claude'), source=source)
@@ -1274,12 +1930,13 @@ def environment(root, values, source=SOURCE, branch=None):
         raise ValueError('BERNARD_MEM_MEMORY_ROOT 必须是绝对路径')
     env.update({
         'BERNARD_INSTANCE_NAME': instance_name(values),
+        'BERNARD_ACTIVE_PROFILE': profile or BASE_INSTANCE_PROFILE,
         'BERNARD_LLM_PROXY': values.get('BERNARD_LLM_PROXY', '').strip(),
         'HOME': str(home), 'USERPROFILE': str(home),
         'CODEX_HOME': str(home / '.codex'),
         'CLAUDE_CONFIG_DIR': str(profiles['claude']),
         'BERNARD_RUN_ROOT': str(root), 'BERNARD_SOURCE_ROOT': str(source),
-        'BERNARD_ENV_FILE': str(local(root, 'config', '.env')), 'BERNARD_WORKSPACE': str(root),
+        'BERNARD_ENV_FILE': str(projected.get('env') or local(root, 'config', '.env')), 'BERNARD_WORKSPACE': str(root),
         'BERNARD_AGENT_STATE': str(state / 'agent'),
         'BERNARD_GUARD_EXTENSION': str(source / 'core/extensions/pi-guard.ts'),
         'BERNARD_SUBAGENTS_ROOT': str(source / 'node_modules/@tintinweb/pi-subagents'),
@@ -1288,7 +1945,7 @@ def environment(root, values, source=SOURCE, branch=None):
         'BERNARD_CLAUDE_CODE_ROOT': str(source / 'connect/claude-code'),
         'BERNARD_AGY_ROOT': str(source / 'connect/antigravity-cli'),
         'BERNARD_PYTHON': sys.executable,
-        'PI_CODING_AGENT_DIR': str(state / 'pi'),
+        'PI_CODING_AGENT_DIR': str(pi_agent_dir(root, profile)),
         'PI_CODING_AGENT_SESSION_DIR': str(state / 'pi/sessions'),
         'PI_OFFLINE': '1', 'PI_TELEMETRY': '0', 'NO_COLOR': '1',
         'BERNARD_MEM_MEMORY_ROOT': shared_memory,
@@ -1314,8 +1971,20 @@ def environment(root, values, source=SOURCE, branch=None):
     env.pop('NODE_OPTIONS', None)
     for name in ('BERNARD_MAIN_HISTORY_TOKEN', 'BERNARD_MAIN_VISIBLE_HISTORY', 'BERNARD_MAIN_HISTORY_SCOPE'):
         env.pop(name, None)
+    for env_key, slot in (
+        ('BERNARD_NATIVE_EXECUTORS_FILE', 'native_executors'),
+        ('BERNARD_AGENTS_FILE', 'agents'),
+        ('BERNARD_MCP_FILE', 'mcp'),
+    ):
+        if projected.get(slot):
+            env[env_key] = str(projected[slot])
+        else:
+            env.pop(env_key, None)
     for role, model in role_models(values, branch).items():
-        env['BERNARD_' + role.upper() + '_MODEL_API_KEY'] = model['API_KEY']
+        if model.get('PROVIDER'):
+            env.pop('BERNARD_' + role.upper() + '_MODEL_API_KEY', None)
+        else:
+            env['BERNARD_' + role.upper() + '_MODEL_API_KEY'] = model['API_KEY']
     for name in native_model_env_keys(root) | set(native_executor_values(root, 'codex')) | set(native_executor_values(root, 'agy')):
         # Private credentials stay native; explicitly shared Pi MCP refs retain their source.
         if name not in ('BERNARD_AGY_EXECUTABLE',) and (name not in shared_mcp_names or name not in values):
@@ -1403,74 +2072,148 @@ def check_main_prompts(source=SOURCE):
             raise ValueError('main 固定提示缺失或为空：' + name)
 
 
-def check_capabilities(root, values, source=SOURCE):
+def check_capabilities(root, values, source=SOURCE, profile=None):
     node = shutil.which('node')
     if not node:
         raise ValueError('检查角色能力配置需要 Node；请先安装运行依赖')
+    projected = {}
+    agents_override = profile_overlay_file(root, 'agents.json', profile)
+    if agents_override:
+        projected['agents'] = agents_override
+    mcp_override = profile_overlay_file(root, 'mcp.json', profile)
+    if mcp_override:
+        projected['mcp'] = mcp_override
     result = subprocess.run([node, '--experimental-strip-types', str(source / 'core/agent/bin/check-capabilities.mjs'), str(root)],
-                            env=environment(root, values, source), capture_output=True, text=True)
+                            env=environment(root, values, source, profile=profile, projected_files=projected), capture_output=True, text=True)
     if result.returncode:
         raise ValueError(result.stderr.strip()[-2000:] or '角色能力配置检查失败')
 
 
-def check_native_executors(root, source=SOURCE):
+def check_codex_mcp_entrypoints(root):
+    profile = native_profiles(root)['codex']
+    script_suffixes = ('.mjs', '.js', '.cjs', '.py', '.sh')
+    for filename in [profile / 'config.toml', *profile.glob('*.config.toml')]:
+        if not filename.is_file():
+            continue
+        content = filename.read_text(encoding='utf-8')
+        if 'mcp_servers' not in content:
+            continue
+        try:
+            import tomllib
+        except ImportError:
+            raise ValueError('解析 Codex 原生 MCP 配置需要 Python 3.11 或更新版本') from None
+        try:
+            parsed = tomllib.loads(content)
+        except ValueError:
+            raise ValueError('Codex 原生配置 TOML 无效：' + str(filename)) from None
+        servers = parsed.get('mcp_servers')
+        if not isinstance(servers, dict):
+            continue
+        for name, entry in servers.items():
+            if not isinstance(entry, dict) or entry.get('enabled') is False:
+                continue
+            args = entry.get('args')
+            if isinstance(args, list) and args and isinstance(args[0], str):
+                first = args[0]
+                if os.path.isabs(first) and first.lower().endswith(script_suffixes) and not Path(first).is_file():
+                    raise ValueError(f'Codex 原生 MCP 服务器 "{name}" 引用的脚本不存在：{first}')
+
+
+def check_native_executors(root, source=SOURCE, profile=None):
     node = shutil.which('node')
     if not node:
         raise ValueError('需要 Node.js >=22.19')
+    check_codex_mcp_entrypoints(root)
+    env = os.environ.copy()
+    override = profile_overlay_file(root, 'native-executors.json', profile)
+    if override:
+        env['BERNARD_NATIVE_EXECUTORS_FILE'] = str(override)
+    else:
+        env.pop('BERNARD_NATIVE_EXECUTORS_FILE', None)
     result = subprocess.run([node, '--experimental-strip-types', str(source / 'core/agent/bin/check-native-executors.mjs'), str(root)],
-                            capture_output=True, text=True)
+                            env=env, capture_output=True, text=True)
     if result.returncode:
         raise ValueError(result.stderr.strip()[-2000:] or '原生执行配置检查失败')
 
 
-def prepare(root, values, source=SOURCE, *, branch_only=False):
-    existing = pi_branch_file(root)
+def prepare(root, values, source=SOURCE, *, branch_only=False, profile=None):
+    active_profile = validate_instance_profile_name(profile) if profile else BASE_INSTANCE_PROFILE
+    if active_profile != BASE_INSTANCE_PROFILE:
+        instance_profile_dir(root, active_profile)
+    existing = pi_branch_file(root, active_profile)
+    uses_profile_pi_branch = bool(profile_overlay_file(root, 'pi-branch.json', active_profile))
     created = not (existing.exists() or existing.is_symlink())
     # Validate the file start would use before writing anything.
-    candidate_branch = read_pi_branch(root) if not created else None
+    candidate_branch = read_pi_branch(root, active_profile) if not created else None
     validate(values, candidate_branch, branch_only=branch_only)
-    model_profiles(root, values, candidate_branch)
-    policy = execution_policy(root, source)
-    instances = branch_instances_config(root)
-    check_native_executors(root, source)
-    if created and ensure_pi_branch(root, values):
+    check_pi_oauth_credentials(root, role_models(values, candidate_branch), active_profile)
+    model_profiles(root, values, candidate_branch, active_profile)
+    policy = execution_policy(root, source, active_profile)
+    instances = branch_instances_config(root, active_profile)
+    runners = remote_runners_config(root, active_profile)
+    check_native_executors(root, source, active_profile)
+    collect_profile_native_overlays(root, active_profile)
+    if created and not uses_profile_pi_branch and ensure_pi_branch(root, values):
         print('已按主配置生成 Pi branch 配置：config/pi-branch.json', file=sys.stderr)
-    branch = read_pi_branch(root)
+    branch = read_pi_branch(root, active_profile)
     validate(values, branch, branch_only=branch_only)
-    runtime_profiles = model_profiles(root, values, branch)
+    runtime_profiles = model_profiles(root, values, branch, active_profile)
     native_profiles(root)
     instance_documents(root, source, values.get('BERNARD_EXECUTION_MODE', 'auto'))
-    env = environment(root, values, source, branch)
-    if branch_only:
-        env['BERNARD_BRANCH_ONLY'] = '1'
-    else:
-        env.pop('BERNARD_BRANCH_ONLY', None)
-    if env['BERNARD_MAIN_HOST'] == 'broker':
-        env['BERNARD_MAIN_INGRESS_TOKEN'] = secrets.token_urlsafe(32)
     state = local(root, '.bernard')
     for name in ('home', 'config', 'logs', 'tmp', 'cache', 'pi/sessions', 'agent', 'connect'):
         local(root, '.bernard', name).mkdir(parents=True, exist_ok=True, mode=0o700)
     project_handbook(root, source)
     project_instance_display(root, values)
     native_profiles(root, create=True)
+    sync_profile_native_overlays(root, active_profile)
+    projected_files = {}
+    effective_env = state / 'config' / 'effective.env'
+    if active_profile != BASE_INSTANCE_PROFILE:
+        write_env_file(effective_env, values)
+        projected_files['env'] = effective_env
+    else:
+        effective_env.unlink(missing_ok=True)
+    for slot, src_name, dst_rel in (
+        ('native_executors', 'native-executors.json', ('agent', 'native-executors.json')),
+        ('agents', 'agents.json', ('agent', 'agents.json')),
+        ('mcp', 'mcp.json', ('agent', 'mcp.json')),
+    ):
+        override = profile_overlay_file(root, src_name, active_profile)
+        target = state.joinpath(*dst_rel)
+        if override:
+            tmp = target.with_name(target.name + '.new')
+            tmp.write_bytes(override.read_bytes())
+            tmp.chmod(0o600)
+            tmp.replace(target)
+            projected_files[slot] = target
+        else:
+            target.unlink(missing_ok=True)
+    env = environment(root, values, source, branch, profile=active_profile, projected_files=projected_files)
+    if branch_only:
+        env['BERNARD_BRANCH_ONLY'] = '1'
+    else:
+        env.pop('BERNARD_BRANCH_ONLY', None)
+    if env['BERNARD_MAIN_HOST'] == 'broker':
+        env['BERNARD_MAIN_INGRESS_TOKEN'] = secrets.token_urlsafe(32)
     check_main_prompts(source)
-    check_capabilities(root, values, source)
+    check_capabilities(root, values, source, active_profile)
     template = source / 'core/bernard-mem-template'
     rules = local(root, '.bernard', 'home', 'Bernard-mem')
     if not rules.exists():
         shutil.copytree(template, rules)
-    profile = state / 'pi'
+    pi_state = ensure_pi_agent_dir(root, active_profile, create=True)
     models = role_models(values, branch)
-    providers = {role: 'bernard' if role == 'main' else 'bernard-' + role for role in models}
+    providers = {role: role_provider(role, model) for role, model in models.items()}
     selections = {role: providers[role] + '/' + model['MODEL'] for role, model in models.items()}
     packages = [str(source / 'core/agent')]
     packages.extend([str(source / 'node_modules/@tintinweb/pi-subagents'), {
         'source': str(source / 'node_modules/pi-openai-toolkit'),
         'extensions': ['src/responses-websocket/extension.ts'], 'skills': [], 'prompts': [], 'themes': [],
     }])
-    settings_file = profile / 'settings.json'
+    settings_file = pi_state / 'settings.json'
     settings = json.loads(settings_file.read_text()) if settings_file.exists() else {}
-    settings.update(defaultProvider='bernard', defaultModel=models['main']['MODEL'],
+    settings.update(defaultProvider=providers['main'], defaultModel=models['main']['MODEL'],
                     skills=['!**'],
                     defaultThinkingLevel=models['main']['THINKING'], packages=packages,
                     bernardModels=selections,
@@ -1486,20 +2229,23 @@ def prepare(root, values, source=SOURCE, *, branch_only=False):
     model_config = {'providers': {providers[role]: {
         'baseUrl': model['BASE_URL'], 'apiKey': '$BERNARD_' + role.upper() + '_MODEL_API_KEY',
         'api': model['API'],
+        **({'authHeader': True} if model['API'] == 'google-interactions' else {}),
         'models': [{'id': model['MODEL'], 'name': model['MODEL'], 'reasoning': True,
                     'input': ['text', 'image'], 'contextWindow': positive(model, 'CONTEXT_WINDOW', 128000),
                     'maxTokens': positive(model, 'MAX_OUTPUT_TOKENS', 16384),
                     **({'compat': {'supportsDeveloperRole': False}}
                        if model['API'] == 'openai-responses' and urlsplit(model['BASE_URL']).hostname == 'api.deepseek.com' else {}),
                     'cost': {'input': 0, 'output': 0, 'cacheRead': 0, 'cacheWrite': 0}}],
-    } for role, model in models.items()}}
-    save_json(profile / 'models.json', model_config)
-    if not (profile / 'auth.json').exists():
-        save_json(profile / 'auth.json', {})
+    } for role, model in models.items() if not model.get('PROVIDER')}}
+    save_json(pi_state / 'models.json', model_config)
+    if not (pi_state / 'auth.json').exists():
+        save_json(pi_state / 'auth.json', {})
     save_json(state / 'agent/branch-config.json', {'max_active_branches': positive(values, 'BERNARD_MAX_ACTIVE_BRANCHES', 3)})
     save_json(state / 'agent/execution-policy.json', policy)
     save_json(state / 'agent/model-profiles.json', runtime_profiles)
     save_json(state / 'agent/branch-instances.json', instances)
+    save_json(state / 'agent/remote-runners.json', runners)
+    project_active_profile(root, values, branch, policy, active_profile, source)
     pi_cli = source / 'node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js'
     node = shutil.which('node')
     if not node:
@@ -1546,6 +2292,11 @@ def prepare(root, values, source=SOURCE, *, branch_only=False):
     entry = source / 'core/agent/bin/pi-connect-adapter.mjs' if env['BERNARD_MAIN_HOST'] == 'broker' else pi_cli
     wrapper.write_text('#!/bin/sh\nexec ' + shell_quote(node) + ' ' + shell_quote(str(entry)) + ' "$@"\n')
     wrapper.chmod(0o700)
+    custom_commands = (
+        '\n[[commands]]\nname = "profile"\ndescription = "查看或切换 Bernard 配置预设"\nprompt = "/profile {{args}}"\n'
+        '\n[[commands]]\nname = "login-google"\ndescription = "远程登录或刷新 Google AI Ultra OAuth 凭据"\nprompt = "/login-google {{args}}"\n'
+        if env['BERNARD_MAIN_HOST'] == 'broker' else ''
+    )
     config = f'''# Generated from the run directory config/.env by Bernard.
 data_dir = {q(state / 'connect')}
 language = "zh"
@@ -1559,7 +2310,7 @@ token = {q(values['BERNARD_WEB_TOKEN'])}
 [bridge]
 enabled = true
 port = {positive(values, 'BERNARD_BRIDGE_PORT', 9810, 65535)}
-token = {q(values['BERNARD_WEB_TOKEN'])}
+token = {q(values['BERNARD_WEB_TOKEN'])}{custom_commands}
 [[projects]]
 name = "bernard"
 reset_on_idle_mins = 0
@@ -1952,12 +2703,49 @@ def start_autostart_branches(root, instances_cfg, logs, *, source=SOURCE, stop_f
     return managed, reused
 
 
+def read_profile_switch_request(root):
+    filename = local(root, '.bernard', 'agent', 'profile-switch-request.json')
+    if not filename.exists() and not filename.is_symlink():
+        return None
+    info = filename.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 16384:
+        filename.unlink(missing_ok=True)
+        return None
+    try:
+        data = json.loads(filename.read_text(encoding='utf-8'))
+    except ValueError:
+        filename.unlink(missing_ok=True)
+        return None
+    filename.unlink(missing_ok=True)
+    if not isinstance(data, dict) or data.get('version') != 1:
+        return None
+    request_id = data.get('request_id')
+    to_profile = data.get('to_profile')
+    route = data.get('route')
+    if not isinstance(request_id, str) or not request_id.strip() or not isinstance(route, str) or not route.strip():
+        return None
+    try:
+        validate_instance_profile_name(to_profile)
+    except ValueError:
+        return None
+    web_subject = data.get('web_subject')
+    if web_subject is not None and not isinstance(web_subject, str):
+        web_subject = None
+    return {
+        'request_id': request_id.strip(),
+        'from_profile': str(data.get('from_profile') or BASE_INSTANCE_PROFILE),
+        'to_profile': to_profile,
+        'route': route.strip(),
+        'web_subject': web_subject,
+    }
+
+
 def supervise(root, values, env, config, *, with_ui=False, local_html_preview=False, branch_only=False,
-              autostart_branches=True, branch_timeout=25.0):
+              autostart_branches=True, branch_timeout=25.0, active_profile=BASE_INSTANCE_PROFILE, source=SOURCE):
     state = root / '.bernard'
     if branch_only and with_ui:
         raise ValueError('--branch-only 不能与 --with-ui 同时使用')
-    channels = [] if branch_only else channel_configs(values)
+    channels = [] if branch_only else channel_configs(values, source)
     has_im = bool(channels)
     ui_targets = () if branch_only else (tuple(UI_SERVICES) if with_ui else (('webchat',) if not has_im else ()))
     if ui_targets:
@@ -1968,7 +2756,7 @@ def supervise(root, values, env, config, *, with_ui=False, local_html_preview=Fa
             raise ValueError('未配置 IM 渠道时默认以 Webchat 模式启动，需要在 config/.env 中配置 ' + '、'.join(missing) + '（start.sh --init 新建配置时会自动生成）')
     binary = None
     if not branch_only and has_im:
-        binary = Path(values.get('BERNARD_CONNECT_BINARY') or connect_binary())
+        binary = Path(values.get('BERNARD_CONNECT_BINARY') or connect_binary(source))
         if not binary.is_absolute():
             binary = root / binary
         if not binary.is_file():
@@ -1976,7 +2764,7 @@ def supervise(root, values, env, config, *, with_ui=False, local_html_preview=Fa
         if not values.get('BERNARD_CONNECT_BINARY'):
             marker = binary.with_suffix('.origin.json')
             origin = json.loads(marker.read_text()) if marker.is_file() else {}
-            if origin.get('commit') != connect_pin()['commit'] or origin.get('binary_sha256') != hashlib.sha256(binary.read_bytes()).hexdigest():
+            if origin.get('commit') != connect_pin(source)['commit'] or origin.get('binary_sha256') != hashlib.sha256(binary.read_bytes()).hexdigest():
                 raise ValueError('pi-connect 构建来源不匹配；请重新执行源码目录的 install.sh')
     elif branch_only:
         if not values.get('BERNARD_UPSTREAM_TOKEN'):
@@ -1984,28 +2772,31 @@ def supervise(root, values, env, config, *, with_ui=False, local_html_preview=Fa
     for sock in (state / 'agent/broker.sock',):
         if len(os.fsencode(sock)) > 100:
             raise ValueError('运行目录路径过长，无法创建 Unix socket；请选用更短的运行路径')
-    children, logs = [], []
+    core_children, core_logs = [], []
+    ui_children, ui_logs = [], []
     managed_branches, reused_branches = [], []
     stopping = False
     ui_logins = {}
+    current_profile = active_profile or BASE_INSTANCE_PROFILE
+    current_values, current_env, current_config = values, env, config
 
     def stop(*_):
         nonlocal stopping
         stopping = True
 
-    def spawn(name, command, process_env, *, show_address=False, pass_fds=()):
+    def spawn_in(target_children, target_logs, name, command, process_env, *, show_address=False, pass_fds=()):
         output = (state / 'logs' / (name + '.log')).open('ab')
-        logs.append(output)
+        target_logs.append(output)
         child = subprocess.Popen(command, cwd=root, env=process_env, stdin=subprocess.DEVNULL,
                                  stdout=None if show_address else output, stderr=output, start_new_session=True,
                                  pass_fds=pass_fds)
-        children.append((name, child))
+        target_children.append((name, child))
         return child
 
-    def wait(check, name):
+    def wait_for(check, name, watched):
         deadline = time.monotonic() + 45
         while time.monotonic() < deadline and not stopping:
-            if any(p.poll() is not None for _, p in children):
+            if any(p.poll() is not None for _, p in watched):
                 raise RuntimeError('启动进程退出；请检查运行目录 .bernard/logs')
             try:
                 if check():
@@ -2021,83 +2812,181 @@ def supervise(root, values, env, config, *, with_ui=False, local_html_preview=Fa
             meta[cid] = {'managed': False, 'reused': True, 'run_root': child_root}
         return meta
 
+    def write_launcher_state(cur_profile):
+        save_json(state / 'launcher.json', {
+            'pid': os.getpid(), 'run_root': str(root),
+            'mode': 'branch-only' if branch_only else ('full' if has_im else 'webchat-only'),
+            'active_profile': cur_profile,
+            'children': {n: p.pid for n, p in [*core_children, *ui_children]},
+            'branch_instances': branch_status_meta(),
+        })
+
+    def stop_core():
+        nonlocal core_children, core_logs, managed_branches, reused_branches
+        stop_process_groups([child for _, child in core_children], timeout=10)
+        stop_process_groups([proc for _, proc, _ in managed_branches], timeout=10)
+        for output in core_logs:
+            output.close()
+        core_children, core_logs = [], []
+        managed_branches, reused_branches = [], []
+
+    def start_core(cur_values, cur_env, cur_config, cur_profile):
+        nonlocal managed_branches, reused_branches
+        node = shutil.which('node')
+        spawn_in(core_children, core_logs, 'broker',
+                 [node, '--experimental-strip-types', str(source / 'core/agent/runtime/broker.ts')],
+                 {**cur_env, 'BERNARD_ROLE': 'worker'})
+        wait_for(lambda: json_health(state / 'agent/broker.sock'), 'Broker', core_children)
+        if autostart_branches and not stopping:
+            instances_cfg = branch_instances_config(root, cur_profile)
+            managed_branches, reused_branches = start_autostart_branches(
+                root, instances_cfg, core_logs, source=source, stop_flag=lambda: stopping, branch_timeout=branch_timeout
+            )
+        if not branch_only and has_im:
+            connect_env = {**cur_env, 'BERNARD_ROLE': 'front'}
+            connect_env.pop('BERNARD_UPSTREAM_TOKEN', None)
+            spawn_in(core_children, core_logs, 'connect', [str(binary), '--config', str(cur_config)], connect_env)
+
+            def web_ready():
+                host = cur_values.get('BERNARD_WEB_HOST', '127.0.0.1')
+                probe_host = '127.0.0.1' if host in ('0.0.0.0', '') else '::1' if host == '::' else host
+                conn = http.client.HTTPConnection(probe_host, positive(cur_values, 'BERNARD_WEB_PORT', 9820), timeout=1)
+                try:
+                    endpoint = '/api/v1/status' if cur_env['BERNARD_MAIN_HOST'] == 'broker' else '/api/v1/shared-main'
+                    conn.request('GET', endpoint, headers={'Authorization': 'Bearer ' + cur_values['BERNARD_WEB_TOKEN']})
+                    response = conn.getresponse()
+                    result = json.loads(response.read())
+                    return response.status == 200 and (result.get('ok') is True if cur_env['BERNARD_MAIN_HOST'] == 'broker' else result.get('data', {}).get('enabled') is True)
+                finally:
+                    conn.close()
+
+            wait_for(web_ready, 'Web/main', core_children)
+
+    def read_profile_summary():
+        meta_file = state / 'agent/active-profile.json'
+        if not meta_file.is_file():
+            return {}
+        try:
+            meta = json.loads(meta_file.read_text(encoding='utf-8'))
+            return {
+                'active_profile': meta.get('active_profile'),
+                'main_model': meta.get('main_model'),
+                'main_api': meta.get('main_api'),
+                'main_thinking': meta.get('main_thinking'),
+                'default_executor': meta.get('default_executor'),
+                'allowed_branch_executors': meta.get('allowed_branch_executors'),
+            }
+        except (OSError, ValueError):
+            return {}
+
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
     try:
-        node = shutil.which('node')
-        spawn('broker', [node, '--experimental-strip-types', str(SOURCE / 'core/agent/runtime/broker.ts')],
-              {**env, 'BERNARD_ROLE': 'worker'})
-        wait(lambda: json_health(state / 'agent/broker.sock'), 'Broker')
-        if autostart_branches and not stopping:
-            instances_cfg = branch_instances_config(root)
-            managed_branches, reused_branches = start_autostart_branches(
-                root, instances_cfg, logs, source=SOURCE, stop_flag=lambda: stopping, branch_timeout=branch_timeout
-            )
+        (state / 'agent/profile-switch-request.json').unlink(missing_ok=True)
+        start_core(current_values, current_env, current_config, current_profile)
+        if not branch_only and ui_targets:
+            node = shutil.which('node')
+            # Both CLIs read their own token and port from --root config/.env.
+            # Pass no UI credentials through the broker/model environment.
+            ui_env = {key: current_env[key] for key in ('PATH', 'LANG', 'LC_ALL', 'TERMUX_VERSION', 'PREFIX') if key in current_env}
+            for name in ui_targets:
+                command = [node, str(source / f'connect/{name}/bin/{name}.mjs'), '--root', str(root)]
+                if name == 'webchat' and local_html_preview:
+                    command.append('--local-html-preview')
+                if foreground_stdout():
+                    with contextlib.suppress(OSError):
+                        ui_logins[name], request = socket.socketpair()
+                    if name in ui_logins:
+                        with request:
+                            ui_logins[name].setblocking(False)
+                            command.extend(('--launcher-login-fd', str(request.fileno())))
+                            spawn_in(ui_children, ui_logs, name, command, ui_env, show_address=True, pass_fds=(request.fileno(),))
+                        continue
+                spawn_in(ui_children, ui_logs, name, command, ui_env, show_address=True)
+        write_launcher_state(current_profile)
+        profile_label = f'，profile：{current_profile}' if current_profile != BASE_INSTANCE_PROFILE else ''
         if branch_only:
-            save_json(state / 'launcher.json', {
-                'pid': os.getpid(), 'run_root': str(root), 'mode': 'branch-only',
-                'children': {n: p.pid for n, p in children}, 'branch_instances': branch_status_meta(),
-            })
-            print(f"Bernard 已启动（branch-only 模式，实例：{instance_name(values)}）：{state / 'agent/broker.sock'}", flush=True)
+            print(f"Bernard 已启动（branch-only 模式，实例：{instance_name(current_values)}{profile_label}）：{state / 'agent/broker.sock'}", flush=True)
             print('未启动 IM/pi-connect、Webchat 或 Observer；仅受理上级 Bernard 实例的分支调用。', flush=True)
             print('运行数据目录：' + str(root) + '；Ctrl+C 停止本实例。', flush=True)
         else:
             if has_im:
-                connect_env = {**env, 'BERNARD_ROLE': 'front'}
-                connect_env.pop('BERNARD_UPSTREAM_TOKEN', None)
-                spawn('connect', [str(binary), '--config', str(config)], connect_env)
-
-                def web_ready():
-                    host = values.get('BERNARD_WEB_HOST', '127.0.0.1')
-                    probe_host = '127.0.0.1' if host in ('0.0.0.0', '') else '::1' if host == '::' else host
-                    conn = http.client.HTTPConnection(probe_host, positive(values, 'BERNARD_WEB_PORT', 9820), timeout=1)
-                    try:
-                        endpoint = '/api/v1/status' if env['BERNARD_MAIN_HOST'] == 'broker' else '/api/v1/shared-main'
-                        conn.request('GET', endpoint, headers={'Authorization': 'Bearer ' + values['BERNARD_WEB_TOKEN']})
-                        response = conn.getresponse()
-                        result = json.loads(response.read())
-                        return response.status == 200 and (result.get('ok') is True if env['BERNARD_MAIN_HOST'] == 'broker' else result.get('data', {}).get('enabled') is True)
-                    finally:
-                        conn.close()
-
-                wait(web_ready, 'Web/main')
-            if ui_targets:
-                # Both CLIs read their own token and port from --root config/.env.
-                # Pass no UI credentials through the broker/model environment.
-                ui_env = {key: env[key] for key in ('PATH', 'LANG', 'LC_ALL', 'TERMUX_VERSION', 'PREFIX') if key in env}
-                for name in ui_targets:
-                    command = [node, str(SOURCE / f'connect/{name}/bin/{name}.mjs'), '--root', str(root)]
-                    if name == 'webchat' and local_html_preview:
-                        command.append('--local-html-preview')
-                    if foreground_stdout():
-                        with contextlib.suppress(OSError):
-                            ui_logins[name], request = socket.socketpair()
-                        if name in ui_logins:
-                            with request:
-                                ui_logins[name].setblocking(False)
-                                command.extend(('--launcher-login-fd', str(request.fileno())))
-                                spawn(name, command, ui_env, show_address=True, pass_fds=(request.fileno(),))
-                            continue
-                    spawn(name, command, ui_env, show_address=True)
-            save_json(state / 'launcher.json', {
-                'pid': os.getpid(), 'run_root': str(root), 'mode': 'full' if has_im else 'webchat-only',
-                'children': {n: p.pid for n, p in children}, 'branch_instances': branch_status_meta(),
-            })
-            if has_im:
-                print(f"Bernard 已启动（实例：{instance_name(values)}）：http://{values.get('BERNARD_WEB_HOST', '127.0.0.1')}:{positive(values, 'BERNARD_WEB_PORT', 9820)}", flush=True)
+                print(f"Bernard 已启动（实例：{instance_name(current_values)}{profile_label}）：http://{current_values.get('BERNARD_WEB_HOST', '127.0.0.1')}:{positive(current_values, 'BERNARD_WEB_PORT', 9820)}", flush=True)
                 print('Web 使用 config/.env 中的 BERNARD_WEB_TOKEN 登录；main 在首次消息时启动原生 Pi 会话。', flush=True)
             else:
-                webchat_port = positive(values, 'BERNARD_WEBCHAT_PORT', 9840, 65535)
-                print(f"Bernard 已启动（Webchat 模式，未启用 IM，实例：{instance_name(values)}）：http://127.0.0.1:{webchat_port}", flush=True)
+                webchat_port = positive(current_values, 'BERNARD_WEBCHAT_PORT', 9840, 65535)
+                print(f"Bernard 已启动（Webchat 模式，未启用 IM，实例：{instance_name(current_values)}{profile_label}）：http://127.0.0.1:{webchat_port}", flush=True)
                 if with_ui:
                     print('已同时启动 Observer 与 Webchat；未启动 IM/pi-connect。main 在首次消息时启动原生 Pi 会话。', flush=True)
                 else:
                     print('未启动 IM/pi-connect；Webchat 使用 config/.env 中的 BERNARD_WEBCHAT_TOKEN 登录（加 --with-ui 可同时启动 Observer）。main 在首次消息时启动原生 Pi 会话。', flush=True)
             print('运行数据目录：' + str(root) + '；Ctrl+C 停止本实例。', flush=True)
         while not stopping:
-            for name, child in children:
+            for name, child in ui_children:
                 if child.poll() is not None:
                     raise RuntimeError(f'{name} 已退出；请查看 .bernard/logs/{name}.log')
+            exited_core = [(name, child.poll()) for name, child in core_children if child.poll() is not None]
+            if exited_core:
+                broker_switch = any(name == 'broker' and code == PROFILE_SWITCH_EXIT_CODE for name, code in exited_core)
+                switch_request = read_profile_switch_request(root) if broker_switch else None
+                if not switch_request:
+                    first_name = exited_core[0][0]
+                    raise RuntimeError(f'{first_name} 已退出；请查看 .bernard/logs/{first_name}.log')
+                target_profile = switch_request['to_profile']
+                previous_profile = current_profile
+                print(f"收到配置切换请求：{previous_profile} -> {target_profile}，正在重载核心服务...", flush=True)
+                stop_core()
+                if stopping:
+                    break
+                try:
+                    next_values = load_profile_env(root, target_profile)
+                    next_env, next_config = prepare(root, next_values, source=source, branch_only=branch_only, profile=target_profile)
+                    start_core(next_values, next_env, next_config, target_profile)
+                    write_active_profile(root, target_profile)
+                    current_profile = target_profile
+                    current_values, current_env, current_config = next_values, next_env, next_config
+                    write_launcher_state(current_profile)
+                    save_json(state / 'agent/profile-switch-result.json', {
+                        'version': 1,
+                        'request_id': switch_request['request_id'],
+                        'ok': True,
+                        'rolled_back': False,
+                        'from_profile': previous_profile,
+                        'to_profile': target_profile,
+                        'active_profile': current_profile,
+                        'route': switch_request['route'],
+                        **({'web_subject': switch_request['web_subject']} if switch_request.get('web_subject') else {}),
+                        'summary': read_profile_summary(),
+                        'completed_at': int(time.time() * 1000),
+                    })
+                    print(f"配置切换完成：当前激活 profile = {current_profile}", flush=True)
+                except Exception as switch_error:
+                    print(f"配置切换至 {target_profile} 失败（{switch_error}），正在自动回滚至 {previous_profile}...", file=sys.stderr, flush=True)
+                    stop_core()
+                    if stopping:
+                        break
+                    prev_values = load_profile_env(root, previous_profile)
+                    prev_env, prev_config = prepare(root, prev_values, source=source, branch_only=branch_only, profile=previous_profile)
+                    start_core(prev_values, prev_env, prev_config, previous_profile)
+                    write_active_profile(root, previous_profile)
+                    current_values, current_env, current_config = prev_values, prev_env, prev_config
+                    write_launcher_state(current_profile)
+                    save_json(state / 'agent/profile-switch-result.json', {
+                        'version': 1,
+                        'request_id': switch_request['request_id'],
+                        'ok': False,
+                        'rolled_back': True,
+                        'from_profile': previous_profile,
+                        'to_profile': target_profile,
+                        'active_profile': current_profile,
+                        'route': switch_request['route'],
+                        **({'web_subject': switch_request['web_subject']} if switch_request.get('web_subject') else {}),
+                        'error': str(switch_error)[:500],
+                        'summary': read_profile_summary(),
+                        'completed_at': int(time.time() * 1000),
+                    })
+                    print(f"已自动回滚至 profile = {current_profile}", file=sys.stderr, flush=True)
+                continue
             alive_branches = []
             for cid, proc, log_path in managed_branches:
                 code = proc.poll()
@@ -2122,9 +3011,9 @@ def supervise(root, values, env, config, *, with_ui=False, local_html_preview=Fa
     finally:
         for login in ui_logins.values():
             login.close()
-        stop_process_groups([child for _, child in children], timeout=10)
-        stop_process_groups([proc for _, proc, _ in managed_branches], timeout=10)
-        for output in logs:
+        stop_core()
+        stop_process_groups([child for _, child in ui_children], timeout=10)
+        for output in ui_logs:
             output.close()
         (state / 'launcher.json').unlink(missing_ok=True)
 
@@ -2163,9 +3052,12 @@ def main():
     modes.add_argument('--check', action='store_true', help='validate config/.env and pinned dependencies without writing state')
     modes.add_argument('--prepare', action='store_true', help='write module configurations without starting processes')
     modes.add_argument('--setup-im', nargs='?', const='menu', metavar='PLATFORM', help='configure an original Connect IM channel; QR where supported, then one-time owner/chat pairing')
-    modes.add_argument('--native', choices=('codex', 'claude', 'agy'), help='run an original CLI with this instance native configuration; pass CLI arguments after --')
+    modes.add_argument('--native', choices=('codex', 'claude', 'agy', 'pi'), help='run an original CLI with this instance native configuration; pass CLI arguments after --')
     modes.add_argument('--install', action='store_true', help='install dependencies and build ready-to-run Connect/Web beside source; no runtime configuration required')
     modes.add_argument('--install-deps', action='store_true', help='install npm, Go and Web dependencies beside source; no runtime configuration required')
+    modes.add_argument('--profile-list', action='store_true', help='列出可用配置预设（config/profiles/）及当前激活项')
+    parser.add_argument('--profile', metavar='NAME', default=None,
+                        help='指定本次启动、检查或准备使用的配置预设（base 或 config/profiles/<NAME>）')
     parser.add_argument('--local-html-preview', action='store_true',
                         help='仅与 --with-ui 一起使用：为本次启动的本机 Webchat 开启自包含单页 HTML 预览（默认关闭）')
     parser.add_argument('--no-branches', action='store_true',
@@ -2174,9 +3066,11 @@ def main():
     args = parser.parse_args()
     if args.local_html_preview and not args.with_ui:
         parser.error('--local-html-preview 需要 --with-ui；请执行 start.sh --with-ui --local-html-preview')
-    if args.no_branches and (args.clean or args.clean_only or args.init or args.check or args.prepare or args.install or args.install_deps or args.setup_im or args.native):
+    if args.no_branches and (args.clean or args.clean_only or args.init or args.check or args.prepare or args.install or args.install_deps or args.setup_im or args.native or args.profile_list):
         parser.error('--no-branches 仅在启动实例时使用')
-    if args.clean_only and (args.clean or args.init or args.check or args.prepare or args.install_deps or args.setup_im or args.native or args.with_ui or args.branch_only):
+    if args.profile is not None and (args.clean or args.clean_only or args.init or args.install or args.install_deps or args.setup_im or args.profile_list):
+        parser.error('--profile 仅用于启动、--check、--prepare 或 --native')
+    if args.clean_only and (args.clean or args.init or args.check or args.prepare or args.install_deps or args.setup_im or args.native or args.with_ui or args.branch_only or args.profile_list):
         parser.error('--clean-only 不能与其他操作同时使用')
     if args.native_args and not args.native:
         parser.error('CLI 参数只能与 --native 同时使用')
@@ -2185,7 +3079,7 @@ def main():
     os.umask(0o077)
     root = Path.cwd().resolve()
     if args.native:
-        run_native(root, args.native, args.native_args)
+        run_native(root, args.native, args.native_args, profile=args.profile)
         return
     if args.clean_only or args.install or args.install_deps:
         run_installation(clean=args.clean, clean_only=args.clean_only, dependencies_only=args.install_deps)
@@ -2193,7 +3087,7 @@ def main():
     if args.init:
         initialize(root)
         return
-    if args.check:
+    if args.check or args.profile_list:
         if legacy_config_moves(root):
             raise ValueError('检测到旧位置配置；请停止实例后执行 start.sh --init 迁入 config/，再检查')
     else:
@@ -2201,28 +3095,48 @@ def main():
     filename = local(root, 'config', '.env')
     if not filename.is_file():
         raise ValueError('当前执行目录缺少 config/.env；请先执行 start.sh --init 生成模板后填写')
-    values = read_env(filename)
-    if args.setup_im:
-        setup_im(root, values, args.setup_im)
+    if args.profile_list:
+        active = read_active_profile(root)
+        print(f'当前激活配置预设：{active}')
+        for name in list_instance_profiles(root):
+            marker = '*' if name == active else ' '
+            info = summarize_instance_profile(root, name)
+            if info.get('valid'):
+                executors = ', '.join(info['allowed_branch_executors'])
+                print(f"{marker} {name}  main={info['main_model']} ({info['main_api']}, thinking={info['main_thinking']})  default_executor={info['default_executor']} [{executors}]")
+            else:
+                print(f"{marker} {name}  [无效：{info.get('error', 'unknown')}]")
         return
+    if args.setup_im:
+        setup_im(root, read_env(filename), args.setup_im)
+        return
+    current_active = read_active_profile(root)
+    selected_profile = validate_instance_profile_name(args.profile) if args.profile is not None else current_active
+    if selected_profile != BASE_INSTANCE_PROFILE:
+        instance_profile_dir(root, selected_profile)
+    values = load_profile_env(root, selected_profile)
     # --check writes nothing: validate the existing Pi branch file, or the one
     # start/--prepare would generate from the shared model settings.
-    existing = pi_branch_file(root)
-    checked_branch = read_pi_branch(root) if existing.exists() or existing.is_symlink() else None
+    existing = pi_branch_file(root, selected_profile)
+    checked_branch = read_pi_branch(root, selected_profile) if existing.exists() or existing.is_symlink() else None
     validate(values, checked_branch, branch_only=args.branch_only)
-    model_profiles(root, values, checked_branch)
-    execution_policy(root)
-    branch_instances_config(root)
+    model_profiles(root, values, checked_branch, selected_profile)
+    execution_policy(root, profile=selected_profile)
+    branch_instances_config(root, selected_profile)
+    remote_runners_config(root, selected_profile)
+    collect_profile_native_overlays(root, selected_profile)
     require_dependencies()
     if args.check:
+        check_pi_oauth_credentials(root, role_models(values, checked_branch), selected_profile)
         check_main_prompts()
-        check_capabilities(root, values)
-        check_native_executors(root)
+        check_capabilities(root, values, profile=selected_profile)
+        check_native_executors(root, profile=selected_profile)
         if local(root, '.bernard', 'docs').exists():
             check_handbook_projection(root)
-        if local(root, '.bernard', 'config', 'instance.json').exists():
+        if selected_profile == current_active and local(root, '.bernard', 'config', 'instance.json').exists():
             check_instance_display_projection(root, values)
-        print('配置与依赖检查通过；运行根目录：' + str(root))
+        profile_suffix = f'；profile：{selected_profile}' if selected_profile != BASE_INSTANCE_PROFILE else ''
+        print('配置与依赖检查通过；运行根目录：' + str(root) + profile_suffix)
         return
     local(root, '.bernard').mkdir(exist_ok=True, mode=0o700)
     with local(root, '.bernard', 'launcher.lock').open('a') as lock:
@@ -2230,12 +3144,15 @@ def main():
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise ValueError('此运行目录已有 Bernard 实例') from None
-        env, config = prepare(root, values, branch_only=args.branch_only)
+        env, config = prepare(root, values, branch_only=args.branch_only, profile=selected_profile)
+        if args.profile is not None:
+            write_active_profile(root, selected_profile)
         if args.prepare:
             print('模块配置已生成：' + str(config.parent))
         else:
             supervise(root, values, env, config, with_ui=args.with_ui, local_html_preview=args.local_html_preview,
-                      branch_only=args.branch_only, autostart_branches=not args.no_branches)
+                      branch_only=args.branch_only, autostart_branches=not args.no_branches,
+                      active_profile=selected_profile)
 
 
 if __name__ == '__main__':

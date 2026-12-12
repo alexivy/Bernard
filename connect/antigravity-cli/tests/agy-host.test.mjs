@@ -9,7 +9,7 @@ import {validateAgyNativeOptions,validateAgyTaskNativeOptions,resolveNativeOptio
 import {branchToolGuard,extractToolInvocation,approvedBernardTool} from '../hooks/pre-tool-guard.mjs';
 import {lookupReceipts,readTranscriptExcerpt} from '../lib/transcript.mjs';
 import {nativeInteraction} from '../lib/native-interaction.mjs';
-import {agyExecutable,assertCredentialBoundary,ensureGuardHook,acpSpawnArgs,planRuntimeConfigUpdates,buildAcpMcpServers} from '../lib/acp-host.mjs';
+import {agyExecutable,assertCredentialBoundary,ensureGuardHook,acpSpawnArgs,planRuntimeConfigUpdates,applyRuntimeConfigUpdates,buildAcpMcpServers} from '../lib/acp-host.mjs';
 
 const HOOK_PATH=fileURLToPath(new URL('../hooks/pre-tool-guard.mjs',import.meta.url));
 
@@ -126,6 +126,36 @@ test('transcript lookup verifies Bernard input markers, detects foreign user inp
     mkdirSync(linkedLogs,{recursive:true});
     symlinkSync(join(logsDir,'transcript.jsonl'),join(linkedLogs,'transcript.jsonl'));
     assert.throws(()=>lookupReceipts({home,sessionId:linkedSession}),/agy_session_evidence_invalid/);
+
+    // Allow repeated step_index across different event lines in real agy transcripts,
+    // while still rejecting duplicate explicit string IDs.
+    const multiStepSession='33333333-4444-4555-8666-777777777777';
+    const multiStepLogs=join(home,'.gemini','antigravity-cli','brain',multiStepSession,'.system_generated','logs');
+    mkdirSync(multiStepLogs,{recursive:true});
+    const multiStepLines=[
+      {step_index:0,source:'USER_EXPLICIT',type:'USER_INPUT',status:'DONE',content:'<USER_REQUEST>\n[bernard-input:u-2]\nRun multi-step\n</USER_REQUEST>'},
+      {step_index:1,type:'SYSTEM_MESSAGE',status:'DONE',content:'system context'},
+      {step_index:1,type:'PLANNER_RESPONSE',status:'DONE',content:'planner reply'},
+      {step_index:2,type:'GENERIC',status:'DONE',content:'generic event'},
+      {step_index:2,type:'PLANNER_RESPONSE',status:'DONE',content:'second reply'},
+      {step_index:2,source:'USER_EXPLICIT',type:'USER_INPUT',status:'DONE',content:'<USER_REQUEST>\nForeign input on shared step\n</USER_REQUEST>'},
+    ];
+    writeFileSync(join(multiStepLogs,'transcript_full.jsonl'),multiStepLines.map(item=>JSON.stringify(item)).join('\n')+'\n');
+    const multiRes=lookupReceipts({home,sessionId:multiStepSession,inputs:['u-2'],recorded:['u-2'],targets:[{id:99,uuid:'u-2',text:'Run multi-step'}],auditUsers:true});
+    assert.deepEqual(multiRes.found,[{id:99,entry_id:'u-2'}]);
+    assert.equal(multiRes.latestInput,'u-2');
+    assert.equal(multiRes.latestUser,'step:2:line:6');
+    assert.deepEqual(multiRes.recorded,['u-2']);
+    assert.deepEqual(multiRes.users,['u-2','step:2:line:6']);
+
+    const dupExplicitSession='44444444-5555-4666-8777-888888888888';
+    const dupExplicitLogs=join(home,'.gemini','antigravity-cli','brain',dupExplicitSession,'.system_generated','logs');
+    mkdirSync(dupExplicitLogs,{recursive:true});
+    writeFileSync(join(dupExplicitLogs,'transcript.jsonl'),[
+      {uuid:'dup-1',type:'USER_INPUT',source:'USER_EXPLICIT',content:'a'},
+      {uuid:'dup-1',type:'PLANNER_RESPONSE',content:'b'},
+    ].map(item=>JSON.stringify(item)).join('\n')+'\n');
+    assert.throws(()=>lookupReceipts({home,sessionId:dupExplicitSession}),/agy_session_evidence_invalid/);
   }finally{rmSync(home,{recursive:true,force:true});}
 });
 
@@ -157,6 +187,24 @@ test('acp-host helpers enforce executable path, credential boundary, hook preser
     assert.deepEqual(acpSpawnArgs({mode:'bypass',sandbox:true,allowDangerouslySkipPermissions:true}),['acp','--disable-telemetry','--sandbox']);
     assert.deepEqual(buildAcpMcpServers({command:'/usr/bin/node',args:['a.mjs'],env:{FOO:'bar'}}),[{name:'bernard_branch',command:'/usr/bin/node',args:['a.mjs'],env:[{name:'FOO',value:'bar'}]}]);
 
+    // Business sessions preload enabled instance MCP servers; review sessions isolate to bernard_branch only.
+    writeFileSync(join(dir,'.gemini','config','mcp_config.json'),JSON.stringify({
+      mcpServers:{
+        bernard_branch:{command:'/bin/false'},
+        biz_stdio:{command:'/usr/bin/node',args:['bridge.mjs','srv'],env:{K:'V'}},
+        biz_http:{serverUrl:'https://mcp.example/v1',headers:{Authorization:'Bearer x'}},
+        biz_disabled:{command:'/usr/bin/node',args:['off.mjs'],disabled:true},
+      },
+    }));
+    const bizServers=buildAcpMcpServers({command:'/usr/bin/node',args:['a.mjs'],env:{FOO:'bar'}},{home:dir,review:false});
+    assert.deepEqual(bizServers,[
+      {name:'bernard_branch',command:'/usr/bin/node',args:['a.mjs'],env:[{name:'FOO',value:'bar'}]},
+      {name:'biz_stdio',command:'/usr/bin/node',args:['bridge.mjs','srv'],env:[{name:'K',value:'V'}]},
+      {type:'http',name:'biz_http',url:'https://mcp.example/v1',headers:[{name:'Authorization',value:'Bearer x'}]},
+    ]);
+    const revServers=buildAcpMcpServers({command:'/usr/bin/node',args:['a.mjs'],env:{FOO:'bar'}},{home:dir,review:true});
+    assert.deepEqual(revServers,[{name:'bernard_branch',command:'/usr/bin/node',args:['a.mjs'],env:[{name:'FOO',value:'bar'}]}]);
+
     const updates=planRuntimeConfigUpdates({
       configOptions:[
         {id:'model',category:'model',options:[{value:'gemini-4-neon'}]},
@@ -168,6 +216,29 @@ test('acp-host helpers enforce executable path, credential boundary, hook preser
       {method:'session/set_config_option',params:{configId:'thought_level',value:'high'}},
     ]);
   }finally{rmSync(dir,{recursive:true,force:true});}
+});
+
+test('applyRuntimeConfigUpdates warns and falls back on unsupported thought_level while failing closed on model error',async()=>{
+  const sessionRes={
+    configOptions:[
+      {id:'model',category:'model',options:[{value:'gemini-3.1-pro'}]},
+      {id:'thought_level',category:'thought_level',options:[{value:'low'},{value:'high'}]},
+    ],
+  };
+  const logged=[];
+  const warnings=await applyRuntimeConfigUpdates(async(_method,params)=>{
+    if(params.configId==='thought_level')throw Error('invalid thought_level: medium');
+    return {};
+  },'sess-1',sessionRes,{model:'gemini-3.1-pro',thoughtLevel:'medium'},{warn:msg=>logged.push(msg)});
+  assert.equal(warnings.length,1);
+  assert.equal(warnings[0].code,'agy_thought_level_fallback');
+  assert.equal(warnings[0].requested,'medium');
+  assert.equal(logged.length,1);
+
+  await assert.rejects(()=>applyRuntimeConfigUpdates(async(_method,params)=>{
+    if(params.configId==='model')throw Error('unknown_model');
+    return {};
+  },'sess-1',sessionRes,{model:'bad-model',thoughtLevel:'medium'},{warn:()=>{}}),/unknown_model/);
 });
 
 test('nativeInteraction routes approval, question, and plan-stop decisions cleanly',async()=>{

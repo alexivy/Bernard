@@ -39,7 +39,7 @@ export async function callTool(config, name, p, callId, signal, access = {}) {
       return { mode: config.mode, executor: config.executor, context_manager: 'codex-native', integration_enabled: false,
         pi_checkpoint_prepare_supported: false, automatic_im_delivery: false, broker_autostart: false };
     }
-    const writing = name === 'bernard_mem_memory' && ['save_topic', 'remember', 'restore'].includes(p?.op);
+    const writing = name === 'bernard_mem_memory' && ['save_topic', 'remember', 'restore', 'delete', 'delete_topic', 'replace_topic'].includes(p?.op);
     requireAccess(config, writing);
     const session = access.session || transportSession;
     const requestId = access.requestId || (callId === undefined ? undefined : JSON.stringify([session, String(callId)]));

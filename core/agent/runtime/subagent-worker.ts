@@ -10,6 +10,7 @@ import type {Config} from '../src/config.ts';
 import {resolveSubagentsRoot} from './subagent-package.ts';
 import {BranchReportHost,type BranchReport,type MessageContext} from './branch-reports.ts';
 import {BranchProcess,RESULT_BYTES} from './branch-process.ts';
+import {applyNodeLLMProxyEnv} from '../../dependencies/model-proxy.mjs';
 import {sessionPath} from './pi-session-budget.ts';
 import {resumeWaitingReply,pendingBranchDeliveries,bindBranchDeliveries,blockDeliveryEvidence} from './branch-delivery.ts';
 import type {DeliveryEvidence} from './executors.ts';
@@ -20,10 +21,10 @@ const workerPrompt=`你是Bernard的独立执行分支，处理当前事项并�
 完成工作后直接用最终答复交付结果；必要时附已有成果文件的位置。不要回放执行记录、工具原始输出或图片Base64。
 动手前先核对前提与现状：若发现关键前提冲突、高代价歧义或不可逆方案选择，不得静默脑补跑完实现，立即用bernard_branch_status(kind="question")说明已核实事实与选项并等待确认。
 涉及代码改动、排查分析或方案研究时，最终答复简明写清：结论、实测覆盖与未覆盖缺口（不以“测试通过”代指全面验证）、自行补齐的假设或风险，以及可抽检的关键文件路径/commit/产物位置（简单查询保持直答）。
-需要交付可持续阅读的正式产物时，用bernard_branch_status kind=artifact保存candidate，默认用{title,summary,content}提交Markdown，静态站点使用format=html与content或files。更新携带artifact_id与expected_revision；仅当前任务可写，由main审阅发布，不自行声称公开。图片或其他文件仍用attachments提供实例运行目录内绝对路径。
+需要交付可持续阅读的正式产物时，用bernard_branch_status kind=artifact保存candidate，默认用{title,summary,content或source_path}提交Markdown，静态站点使用format=html与content/source_path或files（每项支持content、base64或source_path；较大文件优先用本地绝对路径source_path由宿主读入）。更新携带artifact_id与expected_revision；仅当前任务可写，由main审阅发布，不自行声称公开。图片或其他文件仍用attachments提供实例运行目录内绝对路径。
 提交状态须提供本次业务背景background，由broker统一路由，不选择收件人。有值得告知的新进展时可用bernard_branch_status提交progress并继续工作；确实需要主人补充时提交question。普通任务无需提交额外报告工具。
 所有IM和网页消息交给main决定是否发送及内容，A2A由原协议交回。不要递归派单或直接发送消息，不建立独立定时系统。
-同一事项续办先核对已有成果，避免重复副作用和覆盖其它分支文件。原图交给视觉模型读取，原文保留作者及发布时间。定时final_only只交最终结果和具体卡点。
+同一事项续办先核对已有成果，避免重复副作用和覆盖其它分支文件。原图交给视觉模型读取，原文保留作者及发布时间。批量处理大量文本或图文材料（如多篇帖子/文档、≥3张图片、高分大图或长截图）时，优先使用semantic_batch：若外部路径A已符合目录规范直接传path，否则用脚本将材料整理（拷贝/软链或生成batch.json）到工作路径B后只传{"path": B}，避免把大段原文和图片搬进主上下文；少量图文可直接内联传prompt与精炼短text。仅对个别需直看的图用read复核。定时final_only只交最终结果和具体卡点。
 `;
 
 /** Broker-side adapter: no SDK session, manager, tool output or image history. */
@@ -140,7 +141,7 @@ export class SubagentExecutor {
     if(disposed||entry)throw Error('pi_branch_already_started');
     const runId=randomUUID(),replies=await this.initialDeliveries({...job,revision},oldFile);
     if(disposed)throw Error('pi_branch_stopped');
-    const child=new BranchProcess({cwd:this.config.cwd,heapMb:Number(process.env.BERNARD_PI_BRANCH_HEAP_MB||192),onRequest:async(op,data)=>{
+    const child=new BranchProcess({cwd:this.config.cwd,env:applyNodeLLMProxyEnv(process.env),heapMb:Number(process.env.BERNARD_PI_BRANCH_HEAP_MB||192),onRequest:async(op,data)=>{
      if(!entry||entry.stopped||this.live.get(job.id)!==entry||this.store.get(job.id)?.revision!==revision||this.store.get(job.id)?.status!=='running')throw Error('pi_branch_stale');
      if(op==='created'){
       if(entry.file||typeof data.file!=='string'||typeof data.sessionId!=='string'||!/^[a-zA-Z0-9-]{1,128}$/.test(data.sessionId))throw Error('pi_branch_session_invalid');

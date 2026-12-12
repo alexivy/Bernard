@@ -236,7 +236,7 @@ A2A 的协议回复不经过飞书桥，也不自动成为给你的飞书通知�
 | `mcp/server.mjs`、`lib/tools.mjs`、`socket.mjs` | 向 Codex 提供 tada_tasks 与 Bernard-mem 工具，连接现有 broker | 通用任务/记忆桥 |
 | `lib/backend.mjs`、`backend-contract.json` | 校验 Bernard 版本与关键接口文件哈希 | 兼容性约束，不修改第三方运行时 |
 | `hooks/run.mjs`、`lib/context.mjs` | 通用来源指纹与会话引用、上下文与权限适配 | 所有工具使用同一记录方式，保留凭据过滤和成功状态检查 |
-| `bin/sync-pi-mcp.py`、`pi-mcp-stdio.py` | 独立 Pi MCP 配置派生与命令环境桥接 | 无预置领域工具名单或逐工具预批准；App Server 执行器不自动运行同步脚本 |
+| `bin/sync-pi-mcp.py`、`pi-mcp-stdio.py`、`instance-mcp-stdio.mjs` | 独立 Pi MCP 配置派生、stdio 命令环境桥接与实例 `config/mcp.json`（含 HTTP/OAuth 与 Stdio）通用桥接 | 无预置领域工具名单或逐工具预批准；App Server 执行器不自动运行同步脚本 |
 | `lib/codex-worker.mjs`、`lib/mcp-sync.mjs`（已删除） | 旧 exec worker 及工具范围适配 | 无现行入口；已由 App Server 执行器接管 |
 | `lib/request-relay.mjs`（已删除） | 旧 Codex HTTP/WS 转发与字节限制 | 当前 Codex 直接使用实例原生模型连接，不保留此链路 |
 

@@ -1,6 +1,7 @@
-import {existsSync,lstatSync,mkdirSync,readFileSync,readdirSync,realpathSync} from 'node:fs';
-import {join,resolve} from 'node:path';
-import {readNativeExecutorProxy} from './native-execution-options.mjs';
+import {existsSync,lstatSync,mkdirSync,readFileSync,readdirSync,readlinkSync,realpathSync,symlinkSync,unlinkSync} from 'node:fs';
+import {userInfo} from 'node:os';
+import {dirname,isAbsolute,join,relative,resolve,sep} from 'node:path';
+import {readNativeExecutorOptions,readNativeExecutorProxy} from './native-execution-options.mjs';
 
 const directoryName={codex:'.codex',claude:'.claude',agy:'.gemini'};
 const executableKey={claude:'BERNARD_CLAUDE_EXECUTABLE',agy:'BERNARD_AGY_EXECUTABLE'};
@@ -8,7 +9,7 @@ export function validNativeEnvKey(name,kind){
   if(kind==='claude')return name===executableKey.claude;
   if(kind==='agy'&&name===executableKey.agy)return true;
   return /^[A-Za-z_][A-Za-z0-9_]*$/.test(name)&&
-    !/^(?:HOME|USERPROFILE|PATH|TMPDIR|TMP|TEMP|NODE_OPTIONS|LD_PRELOAD|DYLD_INSERT_LIBRARIES|CODEX_HOME|CLAUDE_CONFIG_DIR|CLAUDE_SECURESTORAGE_CONFIG_DIR)$/i.test(name)&&
+    !/^(?:HOME|USERPROFILE|PATH|TMPDIR|TMP|TEMP|NODE_OPTIONS|NODE_USE_ENV_PROXY|LD_PRELOAD|DYLD_INSERT_LIBRARIES|CODEX_HOME|CLAUDE_CONFIG_DIR|CLAUDE_SECURESTORAGE_CONFIG_DIR)$/i.test(name)&&
     !/^(?:XDG_|BERNARD_|PI_|TADA_)/i.test(name)&&!/^(?:HTTP|HTTPS|ALL|NO)_PROXY$/i.test(name);
 }
 // Match Python str.strip/\s; only CR/LF delimit physical records in both readers.
@@ -90,7 +91,7 @@ export function assertNativeProfile(root,kind){
   return home;
 }
 
-const foreignVariable=name=>/^(?:OPENAI_|ANTHROPIC_|CLAUDE_|CODEX_|AGY_|ANTIGRAVITY_|TADA_|AWS_|AZURE_|BEDROCK_|VERTEX_|GOOGLE_|GEMINI_|GCLOUD_|CLOUD_ML_|CLOUDSDK_|PI_CODING_AGENT_DIR$|NODE_OPTIONS$|LD_PRELOAD$|DYLD_INSERT_LIBRARIES$)/i.test(name)||
+const foreignVariable=name=>/^(?:OPENAI_|ANTHROPIC_|CLAUDE_|CODEX_|AGY_|ANTIGRAVITY_|TADA_|AWS_|AZURE_|BEDROCK_|VERTEX_|GOOGLE_|GEMINI_|GCLOUD_|CLOUD_ML_|CLOUDSDK_|PI_CODING_AGENT_DIR$|NODE_OPTIONS$|NODE_USE_ENV_PROXY$|LD_PRELOAD$|DYLD_INSERT_LIBRARIES$)/i.test(name)||
   /^(?:(?:HTTP|HTTPS|ALL|NO)_PROXY|BERNARD_LLM_PROXY|BERNARD_UPSTREAM_TOKEN|BERNARD_(?:MAIN|ROUTER|BRANCH|A2A)_(?:MODEL|BASE_URL|API|THINKING|CONTEXT_WINDOW|MAX_OUTPUT_TOKENS)(?:_.*)?|BERNARD_(?:API_KEY|BASE_URL|MODEL|API|THINKING|CONTEXT_WINDOW|MAX_OUTPUT_TOKENS))$/i.test(name);
 
 function mergeLoopbackNoProxy(proxy){
@@ -102,8 +103,48 @@ function mergeLoopbackNoProxy(proxy){
   return {...proxy,NO_PROXY:merged,no_proxy:merged};
 }
 
+function ensurePrivateDir(dir){
+  let stat;
+  try{stat=lstatSync(dir);}catch(error){if(error.code==='ENOENT'){mkdirSync(dir,{mode:0o700});return;}throw error;}
+  if(stat.isSymbolicLink()||!stat.isDirectory())throw Error('agy_keyring_home_unsafe');
+}
+function ensureManagedSymlink(linkPath,targetPath){
+  try{
+    const stat=lstatSync(linkPath);
+    if(!stat.isSymbolicLink())throw Error('agy_keyring_home_unsafe');
+    if(readlinkSync(linkPath)===targetPath)return;
+    unlinkSync(linkPath);
+  }catch(error){if(error.code!=='ENOENT')throw error;}
+  symlinkSync(targetPath,linkPath);
+}
+function hostKeychainsDirectory(base,hostHome){
+  const resolvedHome=hostHome||userInfo().homedir;
+  if(!resolvedHome||!isAbsolute(resolvedHome))throw Error('agy_shared_os_keyring_unavailable');
+  const keychains=join(resolve(resolvedHome),'Library','Keychains');
+  let stat;
+  try{stat=lstatSync(keychains);}catch{throw Error('agy_shared_os_keyring_unavailable');}
+  if(stat.isSymbolicLink()||!stat.isDirectory())throw Error('agy_shared_os_keyring_unavailable');
+  const realKeychains=realpathSync(keychains),rel=relative(base,realKeychains);
+  if(rel===''||(!rel.startsWith('..'+sep)&&rel!=='..'&&!isAbsolute(rel)))throw Error('agy_shared_os_keyring_unavailable');
+  return realKeychains;
+}
+function prepareAgySharedKeyringHome(base,{hostHome}={}){
+  const keychains=hostKeychainsDirectory(base,hostHome);
+  const agyHome=join(base,'.bernard','agy-keyring-home');
+  ensurePrivateDir(agyHome);
+  ensurePrivateDir(join(agyHome,'Library'));
+  ensureManagedSymlink(join(agyHome,'.gemini'),join(base,'.bernard','home','.gemini'));
+  ensureManagedSymlink(join(agyHome,'Library','Keychains'),keychains);
+  return agyHome;
+}
+function cleanupAgySharedKeyringHome(base){
+  const linkPath=join(base,'.bernard','agy-keyring-home','Library','Keychains');
+  try{if(lstatSync(linkPath).isSymbolicLink())unlinkSync(linkPath);}
+  catch(error){if(error.code!=='ENOENT'&&error.code!=='ENOTDIR')throw error;}
+}
+
 /** Explicit native references prefer the private executor file; shared refs may use .env. */
-export function nativeEnvironment(root,kind,environment=process.env,{envKeys=[]}={}){
+export function nativeEnvironment(root,kind,environment=process.env,{envKeys=[],platform=process.platform,hostHome}={}){
   assertNativeProfile(root,kind);const base=realpathSync(resolve(root));
   const dedicated=nativeExecutorValues(root,kind);
   const other=new Set();
@@ -111,10 +152,16 @@ export function nativeEnvironment(root,kind,environment=process.env,{envKeys=[]}
   const allExecKeys=new Set(Object.values(executableKey));
   const env={...environment};
   for(const name of Object.keys(env))if(foreignVariable(name)||envKeys.includes(name)||Object.hasOwn(dedicated,name)||other.has(name)||allExecKeys.has(name))delete env[name];
-  const filename=join(base,'config/.env');
+  const envOverride=environment.BERNARD_ENV_FILE?.trim();
+  const filename=envOverride?resolve(envOverride):join(base,'config/.env');
+  const envParent=dirname(filename);
+  if(envOverride){
+    const rel=relative(base,filename);
+    if(!rel||rel==='..'||rel.startsWith('..'+sep)||isAbsolute(rel))throw Error('native_credentials_file_must_be_private');
+  }
   if(existsSync(filename)){
     const stat=lstatSync(filename);
-    if(realpathSync(join(base,'config'))!==join(base,'config')||stat.isSymbolicLink()||!stat.isFile()||stat.nlink!==1)throw Error('native_credentials_file_must_be_private');
+    if(realpathSync(envParent)!==envParent||stat.isSymbolicLink()||!stat.isFile()||stat.nlink!==1)throw Error('native_credentials_file_must_be_private');
   }
   const values=existsSync(filename)?parseNativeEnv(readFileSync(filename,'utf8')):{};
   if(kind==='codex')Object.assign(env,readNativeExecutorProxy(root,'codex-cli'));
@@ -138,6 +185,17 @@ export function nativeEnvironment(root,kind,environment=process.env,{envKeys=[]}
   else if(execKey&&environment[execKey])env[execKey]=environment[execKey];
   const temporary=join(base,'.bernard/tmp');
   try{const stat=lstatSync(temporary);if(stat.isSymbolicLink()||!stat.isDirectory())throw Error('native_tmp_must_be_private');}catch(error){if(error.code!=='ENOENT')throw error;mkdirSync(temporary,{mode:0o700});}
-  return {...env,...fixedPaths(base),
+  const paths=fixedPaths(base);
+  if(kind==='agy'){
+    const agyOptions=readNativeExecutorOptions(root,'antigravity-cli');
+    if(agyOptions.allowSharedOsKeyring===true&&platform==='darwin'){
+      const agyHome=prepareAgySharedKeyringHome(base,{hostHome});
+      paths.HOME=agyHome;
+      paths.USERPROFILE=agyHome;
+    }else{
+      cleanupAgySharedKeyringHome(base);
+    }
+  }
+  return {...env,...paths,
     BERNARD_MAIN_HISTORY_TOKEN:'',BERNARD_MAIN_INGRESS_TOKEN:''};
 }

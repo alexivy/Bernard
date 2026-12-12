@@ -31,8 +31,9 @@ function fixture(handler){
   const memory=readFileSync(new URL('memory.js',publicRoot),'utf8').replace('export function createMemoryView','function createMemoryView');
   const flows=readFileSync(new URL('flows.js',publicRoot),'utf8').replace(/^import .*;\s*$/gm,'').replace('export function createFlowsView','function createFlowsView');
   const timeline=readFileSync(new URL('timeline.js',publicRoot),'utf8').replace('export function createTimeline','function createTimeline');
+  const health=readFileSync(new URL('main-health.js',publicRoot),'utf8').replace('export function createMainHealthView','function createMainHealthView');
   const app=readFileSync(new URL('app.js',publicRoot),'utf8').replace(/^import .*;\s*$/gm,'').replace(/\nconnect\(\);\s*$/,'');
-  vm.runInNewContext(`${timeline}\nconst createMemoryView=(()=>{${memory};return createMemoryView;})();\nconst createFlowsView=(()=>{${flows};return createFlowsView;})();\n${app}\nglobalThis.testApp={state,connect,activateView,disconnect};`,context);
+  vm.runInNewContext(`${timeline}\nconst createMemoryView=(()=>{${memory};return createMemoryView;})();\nconst createFlowsView=(()=>{${flows};return createFlowsView;})();\nconst createMainHealthView=(()=>{${health};return createMainHealthView;})();\n${app}\nglobalThis.testApp={state,connect,activateView,disconnect};`,context);
   return {elements,intervals,calls,app:context.testApp};
 }
 const documents=Array.from({length:23},(_,i)=>({id:'synthetic-'+i,kind:i%2?'notebook':'knowledge',title:'synthetic title '+i,introduction:'synthetic metadata',topics:['system#synthetic'],revision:1,updated:1}));

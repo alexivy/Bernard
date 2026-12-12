@@ -18,12 +18,17 @@ export function installMainRead(pi:ExtensionAPI,state:string,memoryRoot:string){
   const instance=await realpath(ctx.cwd);
   const profile=process.env.PI_CODING_AGENT_DIR;
   const databases=[join(stateDir,'tasks.sqlite'),join(stateDir,'main-context.sqlite'),resolve(memoryRoot,'memory.sqlite')];
-  const credentials=[join(instance,'config','.env'),join(instance,'config','mcp.json'),process.env.BERNARD_ENV_FILE,
+  const credentials=[join(instance,'config','.env'),join(instance,'config','mcp.json'),join(instance,'config','pi-branch.json'),
+   join(instance,'.bernard','config','effective.env'),process.env.BERNARD_ENV_FILE,process.env.BERNARD_MCP_FILE,
+   ...['auth.json','mcp-auth.json','models.json'].map(name=>join(instance,'.bernard','pi',name)),
    ...(profile?['auth.json','mcp-auth.json','models.json'].map(name=>join(profile,name)):[])];
   const fileTargets=await Promise.all(credentials.filter((path):path is string=>!!path).map(path=>realpath(path).catch(()=>resolve(path))));
+  const profilesDir=await realpath(join(instance,'config','profiles')).catch(()=>resolve(instance,'config','profiles'));
+  const piProfilesDir=await realpath(join(instance,'.bernard','pi','profiles')).catch(()=>resolve(instance,'.bernard','pi','profiles'));
   const checked=async(path:string)=>{
    const actual=await realpath(path);
    if(within(join(stateDir,'webchat-input'),actual)||within(join(stateDir,'main'),actual)||within(sessionDir,actual)||
+    within(profilesDir,actual)||within(piProfilesDir,actual)||
     databases.some(file=>actual===file||actual===file+'-wal'||actual===file+'-shm'||actual===file+'-journal')||fileTargets.includes(actual))
     throw Error('该文件由 Bernard 按会话与来源单独授权读取。');
    return actual;

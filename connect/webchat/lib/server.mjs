@@ -115,16 +115,20 @@ export function createWebchatServer({catalog,sender,token,instanceId,instanceNam
         if(url.pathname==='/api/session'&&req.method==='GET'){validateAttachmentSource?.();catalog.assertSource?.();json(res,200,{authenticated:true,instanceId,instanceName,demo,...(attachmentStore?{attachmentsEnabled:enabled(),attachmentScope}: {})});return;}
         if(url.pathname==='/api/health'&&req.method==='GET'){json(res,200,{name:'Bernard Webchat',instanceId,demo,connection:sender.status(),...(attachmentStore?{attachmentsEnabled:enabled()}: {})});return;}
         if(url.pathname==='/api/branch-activity'&&req.method==='GET'){
-          const panel=url.searchParams.getAll('panel'),open=panel[0]==='open',watch=url.searchParams.getAll('watch');
-          if([...url.searchParams.keys()].some(key=>key!=='panel'&&key!=='watch')||panel.length>1||panel.length===1&&!open||!open&&watch.length||watch.length>24||
-            watch.some(key=>!/^[0-9a-f-]{36}\.[1-9][0-9]{0,15}\.[A-Za-z0-9_-]{22}$/.test(key)))throw failure('WEBCHAT_INVALID_QUERY','活动查询参数无效。');
+          const panel=url.searchParams.getAll('panel'),open=panel[0]==='open',watch=url.searchParams.getAll('watch'),details=url.searchParams.getAll('detail'),limits=url.searchParams.getAll('limit');
+          const keyShape=/^[0-9a-f-]{36}\.[1-9][0-9]{0,15}\.[A-Za-z0-9_-]{22}$/;
+          const known=new Set(['panel','watch','detail','limit']);
+          if([...url.searchParams.keys()].some(key=>!known.has(key))||panel.length>1||panel.length===1&&!open||!open&&watch.length||watch.length>24||watch.some(key=>!keyShape.test(key))||
+            details.length>1||limits.length>1||limits.length&&!details.length||details.length&&(!open||watch.length||!keyShape.test(details[0]))||limits.length&&!/^[1-9][0-9]?$/.test(limits[0])||limits.length&&Number(limits[0])>20)throw failure('WEBCHAT_INVALID_QUERY','活动查询参数无效。');
           const unavailable=()=>failure('WEBCHAT_BRANCH_ACTIVITY_UNAVAILABLE','暂时无法确认任务活动。',503);
           if(!sender.branchActivity)throw unavailable();
           let snapshot;
           try{
             catalog.assertSource?.();sender.validateSource?.();
-            snapshot=await sender.branchActivity({scope:createHash('sha256').update(session).digest('hex'),open,watch});
-            snapshot={...snapshot,rows:snapshot.rows.map(row=>({...row,latest:{activity:row.latest.activity&&{...row.latest.activity,instance_id:instanceId},human_text:row.latest.human_text&&{...row.latest.human_text,instance_id:instanceId}}}))};
+            const scope=createHash('sha256').update(session).digest('hex');
+            snapshot=await sender.branchActivity({scope,open,watch,...(details.length?{detail:details[0],limit:limits.length?Number(limits[0]):20}:{})});
+            // `version` orders responses within one `epoch` only; the epoch comes from the broker process.
+            if(!details.length)snapshot={...snapshot,rows:snapshot.rows.map(row=>({...row,latest:{activity:row.latest.activity&&{...row.latest.activity,instance_id:instanceId},human_text:row.latest.human_text&&{...row.latest.human_text,instance_id:instanceId}}}))};
             catalog.assertSource?.();sender.validateSource?.();
           }catch{throw unavailable();}
           authenticated(req,name);json(res,200,snapshot);return;
@@ -308,7 +312,7 @@ export function createWebchatServer({catalog,sender,token,instanceId,instanceNam
               try{staged=await attachmentStore.stage(input.files);}catch(error){throw uploadStoreFailure(error);}
               checkAttachmentScope();authenticated(req,name);
               if(res.destroyed)throw failure('WEBCHAT_REQUEST_ABORTED','提交连接已中断。');
-              const metadata={...staged,subject:attachmentSubject,...(input.webHandoff!==undefined?{webHandoff:input.webHandoff}:{})};
+              const metadata={...staged,subject:attachmentSubject};
               unknown=true;
               let receipt;
               try{receipt=await sender.submit(input.id,input.text,reference,metadata,undefined,input.readingSelection===undefined?undefined:{readingSelection:input.readingSelection});}
@@ -326,20 +330,11 @@ export function createWebchatServer({catalog,sender,token,instanceId,instanceNam
           }
           const value=await body(req);
           if(value&&typeof value==='object'&&!Array.isArray(value)&&value.requestId!==undefined){const requestId=String(value.requestId||''),key=idempotencyKey(req);if(key!==requestId||!UUID.test(requestId)||Object.keys(value).some(field=>!['requestId','text','messageAttachments','readingSelection','draftSnapshotCandidate'].includes(field))||typeof value.text!=='string'||!value.text.trim()||value.text.length>MAX_TEXT||!Array.isArray(value.messageAttachments||[]))throw failure('WEBCHAT_INVALID_MESSAGE','v10 消息须包含一致 requestId、正文、附件与 context candidate。');if(value.readingSelection!==null&&value.readingSelection!==undefined&&(!value.readingSelection||typeof value.readingSelection!=='object'||Array.isArray(value.readingSelection)||Object.keys(value.readingSelection).some(field=>!['selectionToken','editorSessionId'].includes(field))))throw failure('READING_CONTEXT_EXACT_REVISION_REQUIRED','readingSelection 只接受 opaque token/session。');if(value.draftSnapshotCandidate!==null&&value.draftSnapshotCandidate!==undefined&&(!value.draftSnapshotCandidate||typeof value.draftSnapshotCandidate!=='object'||Array.isArray(value.draftSnapshotCandidate)||Object.keys(value.draftSnapshotCandidate).some(field=>!['editorSessionId','draftTitleCandidate','bodyMarkdown','assetIds'].includes(field))))throw failure('DOCUMENT_DRAFT_SNAPSHOT_INVALID_STATE','draft candidate 字段无效。');if(value.readingSelection&&value.draftSnapshotCandidate)throw failure('DOCUMENT_INVALID_QUERY','saved 与 draft context 互斥。');authenticated(req,name);validateAttachmentSource?.();const messageContext={messageAttachments:value.messageAttachments||[],readingSelection:value.readingSelection??null,draftSnapshotCandidate:value.draftSnapshotCandidate??null},ack=await sender.submit(requestId,value.text.trim(),undefined,undefined,attachmentSubject,messageContext);if(ack.request_id!==requestId)throw failure('WEBCHAT_RECEIPT_MISMATCH','消息受理结果尚未确认，将使用原编号恢复。',503);const message=catalog.getUserMessage?.(requestId)||{id:requestId,role:'user',text:value.text.trim(),createdAt:new Date().toISOString(),requestId,status:'accepted',...(ack.readingContext?{readingContext:ack.readingContext}:{})};json(res,200,{message,...ack});return;}
-          if(!value||Array.isArray(value)||Object.keys(value).some(key=>!['id','text','readingContext','readingSelection','webHandoff'].includes(key))||typeof value.id!=='string'||!UUID.test(value.id)||typeof value.text!=='string'||!value.text.trim()||value.text.length>MAX_TEXT)throw failure('WEBCHAT_INVALID_MESSAGE','消息须包含请求编号及 1 到 20000 字符正文。');
+          if(!value||Array.isArray(value)||Object.keys(value).some(key=>!['id','text','readingContext','readingSelection'].includes(key))||typeof value.id!=='string'||!UUID.test(value.id)||typeof value.text!=='string'||!value.text.trim()||value.text.length>MAX_TEXT)throw failure('WEBCHAT_INVALID_MESSAGE','消息须包含请求编号及 1 到 20000 字符正文。');
           let reference;
           try{reference=readingReference(value.readingContext);}catch{throw failure('WEBCHAT_INVALID_MESSAGE','阅读引用只接受有效的artifactId和revision。');}
           const messageContext=value.readingSelection!==undefined?{readingSelection:value.readingSelection}:undefined;
           const text=value.text.trim();
-          if(value.webHandoff!==undefined){
-            if(!enabled())throw uploadDisabled();
-            checkAttachmentScope();authenticated(req,name);
-            const receipt=await sender.submit(value.id,text,reference,{subject:attachmentSubject,webHandoff:value.webHandoff});
-            checkAttachmentScope();authenticated(req,name);
-            const message=catalog.getUserMessage?.(value.id);
-            if(receipt.request_id!==value.id||!message?.handoffInput)throw failure('WEBCHAT_RECEIPT_MISMATCH','结果尚未确认，请用原编号查询。',503);
-            json(res,200,{message});return;
-          }
           // Duplicates compare the normalized original payload before resolving live state.
           const existing=catalog.getUserMessage?.(value.id);
           if(existing&&!messageContext){

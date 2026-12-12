@@ -1,0 +1,14 @@
+{
+  "runners": [
+    {
+      "id": "dev-mac",
+      "enabled": false,
+      "description": "局域网开发机上的 Codex 执行器",
+      "url": "http://192.168.1.20:9870",
+      "auth_token_env": "BERNARD_REMOTE_DEV_MAC_TOKEN",
+      "executors": ["codex-cli"],
+      "workspaces": ["my-repo"],
+      "max_inflight": 4
+    }
+  ]
+}

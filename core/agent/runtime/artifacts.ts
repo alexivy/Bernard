@@ -1,15 +1,81 @@
 import type {DatabaseSync} from 'node:sqlite';
 import {randomUUID} from 'node:crypto';
-import {join,resolve} from 'node:path';
+import {join,resolve,relative,isAbsolute} from 'node:path';
 import {mkdirSync,lstatSync,realpathSync,readFileSync,writeFileSync,openSync,closeSync,constants} from 'node:fs';
 import type {ExecutionRecord} from './execution-context.ts';
 import type {Origin} from './broker-client.ts';
 import type {Job} from '../src/store.ts';
 import {transaction,digest} from './team-messages.ts';
 import {ARTIFACT_LIMITS,artifactHasFormat,publicationHasDigest,publicationDigest,candidateMatches,artifactMetadataColumns,artifactBody,artifactReference,artifactMetadata,artifactHref,readingReference,readPublishedArtifact,listPublishedArtifacts,type ReadingContext} from './artifact-reader.mjs';
-import {artifactDownload,freezeHtml,reviewHtml,type HtmlInputFile} from './artifact-html.mjs';
+import {artifactDownload,freezeHtml,reviewHtml,HTML_LIMITS,type HtmlInputFile} from './artifact-html.mjs';
 
-export type ArtifactCandidate={artifact_id?:string;expected_revision?:number;title:string;summary:string;format?:'markdown'|'html';content?:string;entry?:string;files?:HtmlInputFile[]};
+export type ArtifactSourceFile=HtmlInputFile&{source_path?:string};
+export type ArtifactCandidate={artifact_id?:string;expected_revision?:number;title:string;summary:string;format?:'markdown'|'html';content?:string;source_path?:string;entry?:string;files?:ArtifactSourceFile[]};
+const strictUtf8=new TextDecoder('utf-8',{fatal:true,ignoreBOM:false});
+function insideRoot(root:string,target:string):string|undefined{
+ const rel=relative(root,target);
+ if(!rel||rel==='..'||rel.startsWith('../')||isAbsolute(rel))return undefined;
+ return rel;
+}
+function readArtifactSourceFile(rawPath:unknown,maxBytes:number,options:{instanceRoot:string;extraRoots?:readonly string[];allowAttachments?:boolean}):Buffer{
+ if(typeof rawPath!=='string'||!rawPath||rawPath.length>4096||rawPath.includes('\0')||!isAbsolute(rawPath))return fail('artifact_invalid_source_path');
+ let stat,canonical:string;
+ try{stat=lstatSync(rawPath);}catch{return fail('artifact_source_not_found');}
+ if(stat.isSymbolicLink()||!stat.isFile())return fail('artifact_invalid_source_path');
+ try{canonical=realpathSync(rawPath);}catch{return fail('artifact_source_not_found');}
+ const instanceRoot=realpathSync(options.instanceRoot);
+ const instanceRel=insideRoot(instanceRoot,canonical);
+ const allowedInInstance=instanceRel!==undefined&&(
+  !instanceRel.startsWith('.bernard/')&&instanceRel!=='.bernard'||
+  options.allowAttachments===true&&(instanceRel.startsWith('.bernard/agent/pi/team-attachments/')||instanceRel.startsWith('.bernard/agent/results/'))
+ );
+ let allowedInExtra=false;
+ if(!allowedInInstance&&options.extraRoots?.length){
+  for(const extra of options.extraRoots){
+   if(!extra)continue;
+   try{
+    const extraRoot=realpathSync(extra);
+    if(insideRoot(extraRoot,canonical)!==undefined){
+     const relFromInst=insideRoot(instanceRoot,canonical);
+     if(relFromInst===undefined||(!relFromInst.startsWith('.bernard/')&&relFromInst!=='.bernard')){allowedInExtra=true;break;}
+    }
+   }catch{}
+  }
+ }
+ if(!allowedInInstance&&!allowedInExtra)return fail('artifact_source_outside_root');
+ if(stat.size>maxBytes)return fail('artifact_source_too_large');
+ const bytes=readFileSync(canonical);
+ if(bytes.length>maxBytes)return fail('artifact_source_too_large');
+ return bytes;
+}
+/** Resolve host-validated local source_path fields into inline content/base64 before freezing. */
+export function resolveArtifactCandidateSources(input:unknown,options:{instanceRoot:string;extraRoots?:readonly string[];allowAttachments?:boolean}):unknown{
+ if(!input||typeof input!=='object'||Array.isArray(input))return input;
+ const value=input as Record<string,unknown>;
+ const hasTopSource=value.source_path!==undefined&&value.source_path!==null;
+ const hasFileSource=Array.isArray(value.files)&&value.files.some((f:any)=>f&&typeof f==='object'&&f.source_path!==undefined&&f.source_path!==null);
+ if(!hasTopSource&&!hasFileSource)return input;
+ if(hasTopSource){
+  if(value.content!==undefined&&value.content!==null||value.files!==undefined&&value.files!==null)return fail('artifact_invalid_candidate');
+  const maxBytes=value.format==='html'?HTML_LIMITS.bytes:ARTIFACT_LIMITS.contentBytes;
+  const bytes=readArtifactSourceFile(value.source_path,maxBytes,options);
+  let text:string;
+  try{text=strictUtf8.decode(bytes);}catch{return fail('artifact_invalid_content');}
+  if(text.includes('\0'))return fail('artifact_invalid_content');
+  const {source_path:_drop,...rest}=value;
+  return {...rest,content:text};
+ }
+ if(value.format!=='html')return fail('artifact_invalid_candidate');
+ const resolvedFiles=(value.files as any[]).map(file=>{
+  if(!file||typeof file!=='object'||Array.isArray(file))return file;
+  if(file.source_path===undefined||file.source_path===null)return file;
+  if(file.content!==undefined&&file.content!==null||file.base64!==undefined&&file.base64!==null)return fail('artifact_html_invalid_file');
+  const bytes=readArtifactSourceFile(file.source_path,HTML_LIMITS.bytes,options);
+  const {source_path:_drop,...rest}=file;
+  return {...rest,base64:bytes.toString('base64')};
+ });
+ return {...value,files:resolvedFiles};
+}
 export type ArtifactPublication={artifact_id:string;revision:number};
 type Work={id:string;title:string;origin:Origin;producerTaskId:string;taskRevision:number};
 const parse=(value:unknown)=>JSON.parse(String(value));

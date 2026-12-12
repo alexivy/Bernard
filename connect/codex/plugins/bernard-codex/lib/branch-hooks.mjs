@@ -84,7 +84,7 @@ export function handleBranchHook(event,descriptor){
     if(state.mode==='branch'&&descriptor.businessActive===false)reason='Bernard业务轮次已经结束或暂停；此工具调用未执行。';
     if(state.mode==='review'&&!/^(?:tool_search|bernard_mem_memory|bernard_mem_context|bernard_review_read|bernard_verified_tool)$/.test(name))
       reason='独立复盘只允许Bernard知识检索、保存和已验证工具保存。';
-    if(state.mode==='review'&&name==='bernard_mem_memory'&&args.op==='restore')reason='独立复盘不恢复历史修订。';
+    if(state.mode==='review'&&name==='bernard_mem_memory'&&['restore','delete','delete_topic','replace_topic'].includes(args.op))reason='独立复盘不执行历史恢复、删除或 Topic 替换维护操作。';
     const signature=createHash('sha256').update(JSON.stringify([name,stable(args)])).digest('hex');
     state.count=state.signature===signature?(state.count||0)+1:1;state.signature=signature;
     if(state.count>=5){reason='重复调用已阻止；核对已有结果后调整方法。';state.blocks=(state.blocks||0)+1;if(state.blocks>=3)state.aborted=true;}

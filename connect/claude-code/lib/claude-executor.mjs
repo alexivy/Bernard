@@ -3,6 +3,7 @@ import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {ClaudeClient} from './claude-client.mjs';
 import {nativeEnvironment} from '../../../core/agent/runtime/native-environment.mjs';
+import {resolveBranchBridgeMcpServers,claudeNativeMcpNames} from '../../../core/agent/runtime/native-branch-mcp.mjs';
 import {createBranchTools} from '../../codex/plugins/bernard-codex/lib/branch-tools.mjs';
 import {createToolBridge} from '../../codex/plugins/bernard-codex/lib/tool-bridge.mjs';
 import {sanitize} from '../../codex/plugins/bernard-codex/lib/context.mjs';
@@ -99,6 +100,22 @@ export function createClaudeCodeExecutor({store,config,state=join(config.stateRo
     if(receipt.executor!==id||receipt.session_file!==d.target_session||receipt.session_id!==parseClaudeSession(d.target_session)||!receipt.entry_id)throw Error('claude_receipt_binding_invalid');
     new TeamMessages(store.db).ack(Number(d.delivery_id),receipt);
   };
+  /** SDK result.user_message_uuids confirms all Bernard-sent inputs consumed by
+   * the turn, including queued mid-turn steers folded without a separate user entry. */
+  function ackConsumedInputs(entry,uuids){
+    const consumed=new Set(uuids.filter(uuid=>typeof uuid==='string'&&entry.sentInputs.has(uuid)));
+    if(!consumed.size)return;
+    for(const uuid of consumed)entry.consumedInputs.add(uuid);
+    if(!entry.recorded)adoptNativeSession(entry);
+    const pending=store.db.prepare("SELECT * FROM team_deliveries WHERE target_kind='task' AND target_id=? AND target_revision=? AND target_session=? AND status!='delivered'")
+      .all(entry.job.id,entry.job.revision,entry.sessionRef);
+    for(const delivery of pending){
+      const inputUuid=attempt(delivery).input;
+      if(!inputUuid||!consumed.has(inputUuid))continue;
+      ack(delivery,{executor:id,session_id:entry.sessionId,session_file:entry.sessionRef,entry_id:inputUuid});
+      entry.sending.delete(Number(delivery.delivery_id));
+    }
+  }
   async function inspect(sessionRef,deliveries,client,cwd,inputs=[]){
     const sessionId=parseClaudeSession(sessionRef),job=deliveries[0]&&store.get(deliveries[0].target_id);
     cwd||=job?.cwd||config.cwd;
@@ -121,9 +138,9 @@ export function createClaudeCodeExecutor({store,config,state=join(config.stateRo
     const result=entry.recorded?await inspect(entry.nativeRef,deliveries,entry.client,entry.job.cwd,[...entry.sentInputs]):{receipts:new Map()};
     if(input!==entry.latestInput)return;
     for(const delivery of deliveries){const receipt=result.receipts.get(Number(delivery.delivery_id));if(receipt)ack(delivery,receipt);}
-    // Native transcript writes can lag during a tool call: until the newest
-    // input is on disk, the broker-authenticated original source still holds.
-    const newest=result.latestInput||(entry.originalSourceKnown&&input===entry.originalInput?input:undefined);
+    // Native transcript writes can lag during a tool call, and mid-turn folded
+    // steers are confirmed via result.user_message_uuids rather than a user entry.
+    const newest=entry.consumedInputs.has(input)?input:result.latestInput||(entry.originalSourceKnown&&input===entry.originalInput?input:undefined);
     entry.latestUser=result.latestUser||newest;
     // A genuine user entry that Bernard did not send (someone else typing into
     // the native session) still makes the source unknown.
@@ -240,7 +257,7 @@ export function createClaudeCodeExecutor({store,config,state=join(config.stateRo
       if(isPending(job))job={...job,session_file:null};
       const previous=store.db.prepare('SELECT 1 FROM claude_runs WHERE task_id=? AND revision=?').get(job.id,job.revision);
       const originalSource=admittedContext(job,previous),output=join(state,'claude-runs',job.id,'v'+job.revision);
-      const entry={job,output,originalSource,sourceContext:originalSource,provenContext:originalSource.origin.channel?originalSource:undefined,nativeStatus:{},interactionAborts:new Map(),runId:randomUUID(),phase:'starting',epoch:0,abort:new AbortController(),pendingInputs:new Set(),sentInputs:new Set(),sending:new Set(),sourceUnknown:!originalSource.origin.channel};
+      const entry={job,output,originalSource,sourceContext:originalSource,provenContext:originalSource.origin.channel?originalSource:undefined,nativeStatus:{},interactionAborts:new Map(),runId:randomUUID(),phase:'starting',epoch:0,abort:new AbortController(),pendingInputs:new Set(),sentInputs:new Set(),consumedInputs:new Set(),sending:new Set(),sourceUnknown:!originalSource.origin.channel};
       // An unresolved input changes route provenance only when its origin differs;
       // uncertainty about a same-origin effect still forbids replay but not return routing.
       const proven=entry.provenContext?.origin,mismatch=proven&&store.db.prepare(`SELECT 1 FROM team_deliveries d JOIN team_messages m ON m.message_id=d.message_id
@@ -384,7 +401,9 @@ export function createClaudeCodeExecutor({store,config,state=join(config.stateRo
               if(event.deferred_tool_use||['tool_deferred','tool_deferred_unavailable'].includes(event.terminal_reason)){
                 rejectResult(Error('claude_native_tool_deferred: 原生Hook延后了工具；这不是业务完成，需在原生会话中处理后续办。'));return;
               }
-              for(const uuid of event.user_message_uuids||[event.user_message_uuid])if(uuid)entry.pendingInputs.delete(uuid);
+              const consumedUuids=(event.user_message_uuids||[event.user_message_uuid]).filter(Boolean);
+              ackConsumedInputs(entry,consumedUuids);
+              for(const uuid of consumedUuids)entry.pendingInputs.delete(uuid);
               if(!entry.pendingInputs.size&&!event.queued_turn_count){settleResult(undefined,event);return;}
               // The SDK can fold queued inputs into one turn and report only some
               // of their UUIDs. With nothing queued, inputs already written to the
@@ -423,7 +442,9 @@ export function createClaudeCodeExecutor({store,config,state=join(config.stateRo
           checkActive();
           const frozen=job.runtime_snapshot,reasoning=frozen?.resolved_native_reasoning;
           const runtime=frozen?{model:frozen.resolved_model,...(reasoning&&typeof reasoning==='object'?reasoning:{})}:undefined;
-          await untilStopped(Promise.race([entry.client.request('start',{cwd:job.cwd,sessionId:entry.sessionId,...(job.session_file?{resume:entry.sessionId}:{}),mode:'branch',mcpServer,approvedTools:approved,nativeOptions:entry.nativeOptions,instructions,...(runtime?{runtime}:{})}),result]));
+          const bridgedServers=resolveBranchBridgeMcpServers(config.cwd,{environment,cwd:job.cwd,excludeNames:claudeNativeMcpNames(config.cwd,job.cwd)});
+          const extraMcpServers=Object.fromEntries(bridgedServers.map(item=>[item.name,{command:item.command,args:item.args,env:item.env}]));
+          await untilStopped(Promise.race([entry.client.request('start',{cwd:job.cwd,sessionId:entry.sessionId,...(job.session_file?{resume:entry.sessionId}:{}),mode:'branch',mcpServer,...(Object.keys(extraMcpServers).length?{extraMcpServers}:{}),approvedTools:approved,nativeOptions:entry.nativeOptions,instructions,...(runtime?{runtime}:{})}),result]));
           // ACK and a terminal event may be consumed in the same stdout chunk.
           // Never reopen a settled run or send input to an ended native query.
           checkActive();

@@ -101,15 +101,72 @@ export function ensureGuardHook(home){
   renameSync(tmp,hooksFile);
 }
 
-export function buildAcpMcpServers(mcpServer){
-  if(!mcpServer||!mcpServer.command)return [];
-  const envArray=Object.entries(mcpServer.env||{}).map(([name,value])=>({name:String(name),value:String(value)}));
-  return [{
-    name:'bernard_branch',
-    command:String(mcpServer.command),
-    args:Array.isArray(mcpServer.args)?mcpServer.args.map(String):[],
-    env:envArray,
-  }];
+function readInstanceMcpMap(home){
+  if(!home)return {};
+  const file=join(home,'.gemini','config','mcp_config.json');
+  if(!existsSync(file))return {};
+  const info=lstatSync(file);
+  if(info.isSymbolicLink()||!info.isFile()||info.nlink!==1)throw Error('agy_mcp_config_must_be_private');
+  let parsed;
+  try{parsed=JSON.parse(readFileSync(file,'utf8'));}catch{return {};}
+  return object(parsed?.mcpServers)?parsed.mcpServers:{};
+}
+
+export function readInstanceMcpServers(home){
+  const map=readInstanceMcpMap(home);
+  const servers=[];
+  for(const [name,raw] of Object.entries(map)){
+    if(!name||name==='bernard_branch'||!object(raw))continue;
+    if(raw.disabled===true||raw.enabled===false)continue;
+    if(typeof raw.command==='string'&&raw.command.trim()){
+      const env=object(raw.env)?Object.entries(raw.env).map(([k,v])=>({name:String(k),value:String(v)})):[];
+      servers.push({
+        name,
+        command:raw.command.trim(),
+        args:Array.isArray(raw.args)?raw.args.map(String):[],
+        env,
+      });
+    }else if((typeof raw.serverUrl==='string'&&raw.serverUrl.trim())||(typeof raw.url==='string'&&raw.url.trim())){
+      const url=String(raw.serverUrl||raw.url).trim();
+      const headers=object(raw.headers)?Object.entries(raw.headers).map(([k,v])=>({name:String(k),value:String(v)})):[];
+      const type=raw.type==='sse'?'sse':'http';
+      servers.push({type,name,url,headers});
+    }
+  }
+  return servers;
+}
+
+export function buildAcpMcpServers(mcpServer,{home,review=false,extraMcpServers=[]}={}){
+  const list=[];
+  if(mcpServer&&mcpServer.command){
+    const envArray=Object.entries(mcpServer.env||{}).map(([name,value])=>({name:String(name),value:String(value)}));
+    list.push({
+      name:'bernard_branch',
+      command:String(mcpServer.command),
+      args:Array.isArray(mcpServer.args)?mcpServer.args.map(String):[],
+      env:envArray,
+    });
+  }
+  if(!review){
+    const nativeMap=home?readInstanceMcpMap(home):{};
+    const nativeServers=home?readInstanceMcpServers(home):[];
+    const seen=new Set(['bernard_branch',...Object.keys(nativeMap),...nativeServers.map(item=>item.name)]);
+    list.push(...nativeServers);
+    for(const extra of Array.isArray(extraMcpServers)?extraMcpServers:[]){
+      if(!extra||!extra.name||!extra.command||seen.has(extra.name))continue;
+      seen.add(extra.name);
+      const envArray=Array.isArray(extra.env)
+        ?extra.env.filter(item=>item&&typeof item.name==='string').map(item=>({name:String(item.name),value:String(item.value??'')}))
+        :Object.entries(extra.env||{}).map(([name,value])=>({name:String(name),value:String(value)}));
+      list.push({
+        name:String(extra.name),
+        command:String(extra.command),
+        args:Array.isArray(extra.args)?extra.args.map(String):[],
+        env:envArray,
+      });
+    }
+  }
+  return list;
 }
 
 function findOptionId(options,kinds){
@@ -163,6 +220,24 @@ export function planRuntimeConfigUpdates(sessionResult,runtime){
     updates.push({method:'session/set_config_option',params:{configId:thinkOpt.id,value:requestedThought}});
   }
   return updates;
+}
+
+export async function applyRuntimeConfigUpdates(acpRequest,sessionId,sessionRes,runtime,{warn=msg=>{try{process.stderr.write(msg+'\n');}catch{}}}={}){
+  const warnings=[];
+  const thoughtId=sessionRes?.configOptions?.find(opt=>opt?.id==='thought_level'||opt?.category==='thought_level')?.id||'thought_level';
+  for(const step of planRuntimeConfigUpdates(sessionRes,runtime)){
+    const isThought=step.method==='session/set_config_option'&&step.params?.configId===thoughtId;
+    try{
+      await acpRequest(step.method,{sessionId,...step.params});
+    }catch(error){
+      if(!isThought)throw error;
+      const detail=String(error?.message||error||'thought_level_unsupported');
+      const warning={code:'agy_thought_level_fallback',requested:step.params?.value??null,error:detail};
+      warnings.push(warning);
+      warn(`[bernard-agy] thought_level_fallback: requested=${warning.requested} error=${detail}`);
+    }
+  }
+  return warnings;
 }
 
 export function acpSpawnArgs(nativeOptions={}){
@@ -406,7 +481,7 @@ export async function serve({spawnProcess=spawn,environment=process.env}={}){
           clientCapabilities:{fs:{readTextFile:false,writeTextFile:false},terminal:false},
           clientInfo:{name:'bernard-agy-branch',version:'1.0.0'},
         });
-        const mcpServers=buildAcpMcpServers(params.mcpServer);
+        const mcpServers=buildAcpMcpServers(params.mcpServer,{home:environment.HOME,review,extraMcpServers:review?[]:params.extraMcpServers});
         const meta=params.instructions?{antigravity:{systemPrompt:{append:String(params.instructions)}}}:undefined;
 
         const openSession=async()=>{
@@ -447,9 +522,8 @@ export async function serve({spawnProcess=spawn,environment=process.env}={}){
         }
 
         // Apply frozen runtime model and thought_level.
-        for(const step of planRuntimeConfigUpdates(sessionRes,params.runtime)){
-          await acpRequest(step.method,{sessionId,...step.params});
-        }
+        // Model mismatch fails closed; unsupported thought_level warns and falls back to model default.
+        const runtimeWarnings=await applyRuntimeConfigUpdates(acpRequest,sessionId,sessionRes,params.runtime);
 
         output({
           event:{
@@ -461,6 +535,7 @@ export async function serve({spawnProcess=spawn,environment=process.env}={}){
             capabilities:initRes?.agentCapabilities,
             models:sessionRes?.models,
             config_options:sessionRes?.configOptions,
+            ...(runtimeWarnings.length?{runtime_warnings:runtimeWarnings}:{}),
           },
         });
         value={started:true,sessionId,mode:currentMode,agentInfo:initRes?.agentInfo};

@@ -1,0 +1,404 @@
+import { createHash, timingSafeEqual } from 'node:crypto';
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import http from 'node:http';
+import { isAbsolute, join, normalize, relative, resolve, sep } from 'node:path';
+
+export const REMOTE_BRANCH_PROTOCOL_VERSION = 1;
+export const MAX_REMOTE_RPC_BYTES = 8 * 1024 * 1024;
+export const MAX_INSTRUCTION_BYTES = 256 * 1024;
+export const MAX_EVENT_PAYLOAD_BYTES = 16 * 1024;
+export const MAX_ARTIFACT_CHUNK_BYTES = 1 * 1024 * 1024;
+export const MAX_ARTIFACT_FILE_BYTES = 8 * 1024 * 1024;
+export const MAX_ARTIFACTS_PER_WORK = 16;
+export const MAX_LONG_POLL_WAIT_MS = 20000;
+export const DEFAULT_MAX_INFLIGHT = 8;
+export const DEFAULT_INTERACTION_TTL_MS = 24 * 60 * 60 * 1000;
+
+export const REMOTE_EXECUTOR_TYPES = Object.freeze(['codex-cli', 'claude-code', 'antigravity-cli', 'pi-subagents-sdk']);
+export const PHASE1_SUPPORTED_EXECUTORS = Object.freeze(['codex-cli']);
+export const RUNNER_ID_RE = /^[a-z][a-z0-9_-]{0,63}$/;
+export const WORKSPACE_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+
+const isObj = v => !!v && typeof v === 'object' && !Array.isArray(v);
+
+/** Deterministic work_id bound to (parentInstanceId, taskId) — intentionally omits revision
+ * so future revisions of the same task share one remote work / native session. */
+export function workIdFor(parentInstanceId, taskId) {
+  if (typeof parentInstanceId !== 'string' || !parentInstanceId.trim() || typeof taskId !== 'string' || !taskId.trim()) {
+    throw Error('remote_work_id_inputs_invalid');
+  }
+  return 'rmw-' + createHash('sha256').update(parentInstanceId + '\0' + taskId).digest('hex').slice(0, 24);
+}
+
+export function formatRemoteExecutorId(runnerId, executor) {
+  if (!RUNNER_ID_RE.test(String(runnerId || '')) || !REMOTE_EXECUTOR_TYPES.includes(String(executor || ''))) {
+    throw Error('remote_executor_id_invalid');
+  }
+  return `remote:${runnerId}:${executor}`;
+}
+
+export function parseRemoteExecutorId(value) {
+  if (typeof value !== 'string' || !value.startsWith('remote:')) return null;
+  const parts = value.split(':');
+  if (parts.length !== 3) return null;
+  const [, runnerId, executor] = parts;
+  if (!RUNNER_ID_RE.test(runnerId) || !REMOTE_EXECUTOR_TYPES.includes(executor)) return null;
+  return { runnerId, executor };
+}
+
+export function verifySecret(actual, expected) {
+  if (typeof actual !== 'string' || typeof expected !== 'string' || !expected) return false;
+  const a = Buffer.from(actual, 'utf8'), b = Buffer.from(expected, 'utf8');
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
+export function validateHttpUrl(raw) {
+  if (typeof raw !== 'string' || !raw.trim() || raw.length > 2048 || /[\0\r\n]/.test(raw)) {
+    throw Error('remote_runner_url_invalid');
+  }
+  let url;
+  try { url = new URL(raw.trim()); } catch { throw Error('remote_runner_url_invalid'); }
+  if (url.protocol !== 'http:' || !url.hostname || url.username || url.password || url.search || url.hash) {
+    throw Error('remote_runner_url_invalid');
+  }
+  return url.origin + (url.pathname === '/' ? '' : url.pathname.replace(/\/+$/, ''));
+}
+
+export function readPrivateTokenFile(filename) {
+  if (typeof filename !== 'string' || !isAbsolute(filename) || filename.includes('\0')) {
+    throw Error('remote_auth_token_file_invalid');
+  }
+  const info = lstatSync(filename);
+  if (info.isSymbolicLink() || !info.isFile() || info.nlink !== 1 || (info.mode & 0o077) || info.size > 4096) {
+    throw Error('remote_auth_token_file_unsafe');
+  }
+  const token = readFileSync(filename, 'utf8').trim();
+  if (token.length < 16 || /[\0\r\n]/.test(token)) throw Error('remote_auth_token_invalid');
+  return token;
+}
+
+export function validateWorkspaceName(name) {
+  if (typeof name !== 'string' || !WORKSPACE_NAME_RE.test(name) || name === '.' || name === '..' || name.includes('..')) {
+    throw Error('remote_workspace_name_invalid');
+  }
+  return name;
+}
+
+function hasPrivateBernardSegment(targetPath) {
+  return normalize(targetPath).split(sep).filter(Boolean).includes('.bernard');
+}
+
+function isWithinRoot(realRoot, realTarget) {
+  const rel = relative(realRoot, realTarget);
+  return rel === '' || (!rel.startsWith('..' + sep) && rel !== '..' && !isAbsolute(rel));
+}
+
+export function validateRemoteRunnersConfig(raw) {
+  if (!isObj(raw) || !Array.isArray(raw.runners) || Object.keys(raw).some(k => k !== 'runners')) {
+    throw Error('remote_runners_config_invalid');
+  }
+  if (raw.runners.length > 64) throw Error('remote_runners_too_many');
+  const seenIds = new Set();
+  const allowed = new Set([
+    'id', 'enabled', 'description', 'url', 'auth_token', 'auth_token_env', 'auth_token_file',
+    'executors', 'workspaces', 'max_inflight',
+  ]);
+  return raw.runners.map(item => {
+    if (!isObj(item) || Object.keys(item).some(k => !allowed.has(k))) throw Error('remote_runner_entry_invalid');
+    const id = item.id;
+    if (typeof id !== 'string' || !RUNNER_ID_RE.test(id) || seenIds.has(id)) throw Error('remote_runner_id_invalid');
+    seenIds.add(id);
+    const enabled = item.enabled === undefined ? true : Boolean(item.enabled);
+    if (item.enabled !== undefined && typeof item.enabled !== 'boolean') throw Error('remote_runner_enabled_invalid');
+    const description = item.description === undefined ? '' : item.description;
+    if (typeof description !== 'string' || description.length > 1024 || description.includes('\0')) {
+      throw Error('remote_runner_description_invalid');
+    }
+    const url = validateHttpUrl(item.url);
+    if (item.auth_token !== undefined && (typeof item.auth_token !== 'string' || item.auth_token.length < 16 || /[\0\r\n]/.test(item.auth_token))) {
+      throw Error('remote_runner_auth_token_invalid');
+    }
+    if (item.auth_token_env !== undefined && (typeof item.auth_token_env !== 'string' || !/^[A-Z0-9_]{2,128}$/.test(item.auth_token_env))) {
+      throw Error('remote_runner_auth_token_env_invalid');
+    }
+    if (item.auth_token_file !== undefined && (typeof item.auth_token_file !== 'string' || !isAbsolute(item.auth_token_file) || item.auth_token_file.includes('\0'))) {
+      throw Error('remote_runner_auth_token_file_invalid');
+    }
+    const authCount = [item.auth_token, item.auth_token_env, item.auth_token_file].filter(v => v !== undefined).length;
+    if (authCount !== 1) throw Error('remote_runner_auth_required');
+    if (!Array.isArray(item.executors) || !item.executors.length || item.executors.length > 16) {
+      throw Error('remote_runner_executors_invalid');
+    }
+    const executors = [...new Set(item.executors.map(ex => {
+      if (typeof ex !== 'string' || !REMOTE_EXECUTOR_TYPES.includes(ex)) throw Error('remote_runner_executor_unsupported:' + String(ex));
+      return ex;
+    }))];
+    let workspaces = [];
+    if (item.workspaces !== undefined) {
+      if (!Array.isArray(item.workspaces) || item.workspaces.length > 128) throw Error('remote_runner_workspaces_invalid');
+      workspaces = [...new Set(item.workspaces.map(validateWorkspaceName))];
+    }
+    const max_inflight = item.max_inflight === undefined ? DEFAULT_MAX_INFLIGHT : Number(item.max_inflight);
+    if (!Number.isSafeInteger(max_inflight) || max_inflight < 1 || max_inflight > 64) {
+      throw Error('remote_runner_max_inflight_invalid');
+    }
+    return {
+      id,
+      enabled,
+      description: description.trim(),
+      url,
+      ...(item.auth_token !== undefined ? { auth_token: item.auth_token } : {}),
+      ...(item.auth_token_env !== undefined ? { auth_token_env: item.auth_token_env } : {}),
+      ...(item.auth_token_file !== undefined ? { auth_token_file: normalize(item.auth_token_file) } : {}),
+      executors,
+      workspaces,
+      max_inflight,
+    };
+  });
+}
+
+export function loadRemoteRunnersConfig(root, state) {
+  const candidates = [...(state ? [join(state, 'remote-runners.json')] : []), join(root, 'config', 'remote-runners.json')];
+  const filename = candidates.find(file => existsSync(file));
+  if (!filename) return [];
+  const info = lstatSync(filename);
+  if (info.isSymbolicLink() || !info.isFile() || info.nlink !== 1 || statSync(filename).size > 512 * 1024) {
+    throw Error('remote_runners_file_unsafe');
+  }
+  return validateRemoteRunnersConfig(JSON.parse(readFileSync(filename, 'utf8')));
+}
+
+export function resolveRunnerAuthToken(entry, env = process.env) {
+  if (entry.auth_token) return entry.auth_token;
+  if (entry.auth_token_file) return readPrivateTokenFile(entry.auth_token_file);
+  const value = entry.auth_token_env ? env[entry.auth_token_env] : undefined;
+  if (typeof value !== 'string' || value.length < 16 || /[\0\r\n]/.test(value)) {
+    throw Error('remote_runner_auth_token_missing:' + entry.id);
+  }
+  return value;
+}
+
+export function validateRunnerConfig(raw) {
+  if (!isObj(raw)) throw Error('runner_config_invalid');
+  const allowed = new Set([
+    'runner_id', 'description', 'listen', 'auth_token', 'auth_token_env', 'auth_token_file',
+    'state_dir', 'allowed_executors', 'workspace_roots', 'workspaces', 'max_concurrent',
+    'interaction_ttl_ms', 'codex',
+  ]);
+  if (Object.keys(raw).some(k => !allowed.has(k))) throw Error('runner_config_unknown_field');
+  if (typeof raw.runner_id !== 'string' || !RUNNER_ID_RE.test(raw.runner_id)) throw Error('runner_id_invalid');
+  const description = raw.description === undefined ? '' : raw.description;
+  if (typeof description !== 'string' || description.length > 1024 || description.includes('\0')) {
+    throw Error('runner_description_invalid');
+  }
+  if (!isObj(raw.listen) || typeof raw.listen.host !== 'string' || !raw.listen.host.trim() || /[\0\r\n\s]/.test(raw.listen.host)) {
+    throw Error('runner_listen_host_required');
+  }
+  const port = Number(raw.listen.port);
+  if (!Number.isSafeInteger(port) || port < 0 || port > 65535) throw Error('runner_listen_port_invalid');
+  const authCount = [raw.auth_token, raw.auth_token_env, raw.auth_token_file].filter(v => v !== undefined).length;
+  if (authCount !== 1) throw Error('runner_auth_required');
+  if (raw.auth_token !== undefined && (typeof raw.auth_token !== 'string' || raw.auth_token.length < 16)) throw Error('runner_auth_token_invalid');
+  if (raw.auth_token_env !== undefined && (typeof raw.auth_token_env !== 'string' || !/^[A-Z0-9_]{2,128}$/.test(raw.auth_token_env))) throw Error('runner_auth_token_env_invalid');
+  if (raw.auth_token_file !== undefined && (typeof raw.auth_token_file !== 'string' || !isAbsolute(raw.auth_token_file))) throw Error('runner_auth_token_file_invalid');
+  if (typeof raw.state_dir !== 'string' || !isAbsolute(raw.state_dir) || raw.state_dir.includes('\0')) throw Error('runner_state_dir_invalid');
+  if (!Array.isArray(raw.allowed_executors) || !raw.allowed_executors.length) throw Error('runner_allowed_executors_required');
+  const allowed_executors = [...new Set(raw.allowed_executors.map(ex => {
+    if (typeof ex !== 'string' || !REMOTE_EXECUTOR_TYPES.includes(ex)) throw Error('runner_executor_unsupported:' + String(ex));
+    return ex;
+  }))];
+  if (!Array.isArray(raw.workspace_roots) || !raw.workspace_roots.length || raw.workspace_roots.length > 32) {
+    throw Error('runner_workspace_roots_required');
+  }
+  const workspace_roots = raw.workspace_roots.map(r => {
+    if (typeof r !== 'string' || !isAbsolute(r) || r.includes('\0') || hasPrivateBernardSegment(r)) {
+      throw Error('runner_workspace_root_invalid');
+    }
+    return normalize(r);
+  });
+  const workspaces = {};
+  if (raw.workspaces !== undefined) {
+    if (!isObj(raw.workspaces)) throw Error('runner_workspaces_invalid');
+    for (const [name, dir] of Object.entries(raw.workspaces)) {
+      validateWorkspaceName(name);
+      if (typeof dir !== 'string' || !isAbsolute(dir) || dir.includes('\0') || hasPrivateBernardSegment(dir)) {
+        throw Error('runner_workspace_path_invalid:' + name);
+      }
+      workspaces[name] = normalize(dir);
+    }
+  }
+  const max_concurrent = raw.max_concurrent === undefined ? 2 : Number(raw.max_concurrent);
+  if (!Number.isSafeInteger(max_concurrent) || max_concurrent < 1 || max_concurrent > 32) {
+    throw Error('runner_max_concurrent_invalid');
+  }
+  const interaction_ttl_ms = raw.interaction_ttl_ms === undefined ? DEFAULT_INTERACTION_TTL_MS : Number(raw.interaction_ttl_ms);
+  if (!Number.isSafeInteger(interaction_ttl_ms) || interaction_ttl_ms < 5000 || interaction_ttl_ms > 7 * 24 * 60 * 60 * 1000) {
+    throw Error('runner_interaction_ttl_invalid');
+  }
+  let codex = {};
+  if (raw.codex !== undefined) {
+    if (!isObj(raw.codex)) throw Error('runner_codex_config_invalid');
+    const codexAllowed = new Set(['command', 'codex_home', 'native_options', 'proxy', 'env']);
+    if (Object.keys(raw.codex).some(k => !codexAllowed.has(k))) throw Error('runner_codex_config_unknown_field');
+    if (raw.codex.command !== undefined && (typeof raw.codex.command !== 'string' || !raw.codex.command.trim())) {
+      throw Error('runner_codex_command_invalid');
+    }
+    if (raw.codex.codex_home !== undefined && (typeof raw.codex.codex_home !== 'string' || !isAbsolute(raw.codex.codex_home) || raw.codex.codex_home.includes('\0'))) {
+      throw Error('runner_codex_home_invalid');
+    }
+    if (raw.codex.native_options !== undefined && !isObj(raw.codex.native_options)) throw Error('runner_codex_native_options_invalid');
+    if (raw.codex.proxy !== undefined && !isObj(raw.codex.proxy)) throw Error('runner_codex_proxy_invalid');
+    if (raw.codex.env !== undefined && !isObj(raw.codex.env)) throw Error('runner_codex_env_invalid');
+    codex = structuredClone(raw.codex);
+  }
+  return {
+    runner_id: raw.runner_id,
+    description: description.trim(),
+    listen: { host: raw.listen.host.trim(), port },
+    ...(raw.auth_token !== undefined ? { auth_token: raw.auth_token } : {}),
+    ...(raw.auth_token_env !== undefined ? { auth_token_env: raw.auth_token_env } : {}),
+    ...(raw.auth_token_file !== undefined ? { auth_token_file: normalize(raw.auth_token_file) } : {}),
+    state_dir: normalize(raw.state_dir),
+    allowed_executors,
+    workspace_roots,
+    workspaces,
+    max_concurrent,
+    interaction_ttl_ms,
+    codex,
+  };
+}
+
+export function loadRunnerConfig(filename) {
+  if (typeof filename !== 'string' || !isAbsolute(filename)) throw Error('runner_config_path_invalid');
+  const info = lstatSync(filename);
+  if (info.isSymbolicLink() || !info.isFile() || info.nlink !== 1 || (info.mode & 0o077) || info.size > 512 * 1024) {
+    throw Error('runner_config_file_unsafe');
+  }
+  return validateRunnerConfig(JSON.parse(readFileSync(filename, 'utf8')));
+}
+
+/** Resolve a workspace name (or default per-work directory) strictly inside workspace_roots. */
+export function resolveWorkspaceDir(runnerConfig, workspaceName, workId, now = Date.now()) {
+  const realRoots = runnerConfig.workspace_roots.map(r => {
+    mkdirSync(r, { recursive: true, mode: 0o700 });
+    return realpathSync(r);
+  });
+  const checkInsideRoots = target => {
+    if (!existsSync(target)) throw Error('remote_workspace_not_found');
+    const info = lstatSync(target);
+    if (info.isSymbolicLink()) throw Error('remote_workspace_symlink_denied');
+    const real = realpathSync(target);
+    if (hasPrivateBernardSegment(real) || !statSync(real).isDirectory()) throw Error('remote_workspace_outside_roots');
+    if (!realRoots.some(root => isWithinRoot(root, real))) throw Error('remote_workspace_outside_roots');
+    return real;
+  };
+  if (workspaceName !== undefined && workspaceName !== null && workspaceName !== '') {
+    const clean = validateWorkspaceName(workspaceName);
+    if (Object.hasOwn(runnerConfig.workspaces || {}, clean)) {
+      return { workspaceKey: clean, workspaceDir: checkInsideRoots(runnerConfig.workspaces[clean]) };
+    }
+    for (const root of realRoots) {
+      const candidate = join(root, clean);
+      if (existsSync(candidate)) {
+        return { workspaceKey: clean, workspaceDir: checkInsideRoots(candidate) };
+      }
+    }
+    throw Error('remote_workspace_not_found');
+  }
+  const date = new Date(now);
+  const day = String(date.getFullYear()).padStart(4, '0') + String(date.getMonth() + 1).padStart(2, '0') + String(date.getDate()).padStart(2, '0');
+  const shortId = String(workId).replace(/[^A-Za-z0-9]/g, '').slice(-12) || 'work';
+  const dir = join(realRoots[0], day, shortId);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  return { workspaceKey: `${day}/${shortId}`, workspaceDir: checkInsideRoots(dir) };
+}
+
+export class RemoteRpcError extends Error {
+  constructor(code, message, { status = 0, retryable = false, details } = {}) {
+    super(message || code);
+    this.name = 'RemoteRpcError';
+    this.code = code;
+    this.status = status;
+    this.retryable = retryable;
+    if (details !== undefined) this.details = details;
+  }
+}
+
+export function remoteHttpRpc(baseUrl, payload, { timeoutMs = 15000, signal, maxBytes = MAX_REMOTE_RPC_BYTES } = {}) {
+  if (signal?.aborted) return Promise.reject(new RemoteRpcError('aborted', 'Remote RPC aborted.', { retryable: false }));
+  const body = Buffer.from(JSON.stringify(payload), 'utf8');
+  if (body.length > maxBytes) {
+    return Promise.reject(new RemoteRpcError('payload_too_large', 'Outgoing RPC payload exceeds byte limit.', { retryable: false }));
+  }
+  let target;
+  try { target = new URL('/rpc', validateHttpUrl(baseUrl) + '/'); } catch {
+    return Promise.reject(new RemoteRpcError('invalid_url', 'Invalid remote runner URL.', { retryable: false }));
+  }
+  return new Promise((resolvePromise, rejectPromise) => {
+    let settled = false;
+    const finish = (err, val) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+      err ? rejectPromise(err) : resolvePromise(val);
+    };
+    const req = http.request({
+      hostname: target.hostname,
+      port: target.port ? Number(target.port) : 80,
+      path: target.pathname,
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json; charset=utf-8',
+        'content-length': String(body.length),
+        connection: 'close',
+      },
+    }, res => {
+      const chunks = [];
+      let total = 0;
+      res.on('data', chunk => {
+        total += chunk.length;
+        if (total > maxBytes) {
+          req.destroy();
+          finish(new RemoteRpcError('response_too_large', 'Remote RPC response exceeds byte limit.', { status: res.statusCode || 0, retryable: false }));
+          return;
+        }
+        chunks.push(chunk);
+      });
+      res.on('end', () => {
+        const text = Buffer.concat(chunks).toString('utf8');
+        let parsed;
+        try { parsed = JSON.parse(text); } catch {
+          const status = res.statusCode || 0;
+          finish(new RemoteRpcError('protocol_error', `Remote runner returned invalid JSON (HTTP ${status}).`, { status, retryable: status >= 500 || status === 0 }));
+          return;
+        }
+        const status = res.statusCode || 0;
+        if (status === 401 || parsed?.error_code === 'auth_failed') {
+          finish(new RemoteRpcError('auth_failed', String(parsed?.error || 'Remote runner authentication failed.'), { status: 401, retryable: false }));
+          return;
+        }
+        if (status >= 200 && status < 300 && parsed?.ok === true) {
+          finish(null, parsed.data);
+          return;
+        }
+        const code = String(parsed?.error_code || (status === 429 ? 'peer_busy' : status >= 500 ? 'remote_internal_error' : 'remote_error'));
+        const retryable = status === 429 || status >= 500 || code === 'peer_busy' || code === 'workspace_busy';
+        finish(new RemoteRpcError(code, String(parsed?.error || `Remote runner error (HTTP ${status})`), { status, retryable, details: parsed?.details }));
+      });
+      res.on('error', err => finish(new RemoteRpcError('network_error', String(err?.message || err), { retryable: true })));
+    });
+    const onAbort = () => {
+      req.destroy();
+      finish(new RemoteRpcError('aborted', 'Remote RPC aborted.', { retryable: false }));
+    };
+    const timer = timeoutMs > 0 ? setTimeout(() => {
+      req.destroy();
+      finish(new RemoteRpcError('timeout', `Remote RPC timed out after ${timeoutMs}ms.`, { retryable: true }));
+    }, timeoutMs) : null;
+    if (timer) timer.unref();
+    signal?.addEventListener('abort', onAbort, { once: true });
+    req.on('error', err => finish(new RemoteRpcError('network_error', String(err?.message || err), { retryable: true })));
+    req.end(body);
+  });
+}

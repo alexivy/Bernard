@@ -11,6 +11,7 @@ export type RuntimeSnapshot={
  source_chain:string[];snapshot_digest:string
 };
 const profileId=/^[a-z][a-z0-9_-]{0,63}$/;
+const remoteExecutorRe=/^remote:[a-z][a-z0-9_-]{0,63}:(codex-cli|claude-code|antigravity-cli|pi-subagents-sdk)$/;
 const object=(value:unknown):value is Record<string,unknown>=>value!==null&&typeof value==='object'&&!Array.isArray(value)&&Object.getPrototypeOf(value)===Object.prototype;
 const invalid=(code='runtime_profile_invalid'):never=>{throw Error(code);};
 export function canonicalJson(value:unknown):string{
@@ -124,6 +125,29 @@ export function parseRuntimeSnapshot(value:unknown):RuntimeSnapshot{
  const {snapshot_digest,...body}=source;
  if(canonicalDigest(body)!==snapshot_digest)invalid('runtime_snapshot_digest_mismatch');
  return deepFreeze(structuredClone(source) as RuntimeSnapshot);
+}
+export function resolveRemoteRuntimeSnapshot(request:RuntimeRequest,executorId:string,context:{binding_revision?:number;operation_revision?:string;adapter_version?:string}={}):RuntimeSnapshot{
+ const match=remoteExecutorRe.exec(executorId);
+ if(!match)throw Error('runtime_executor_unsupported');
+ const inner=match[1],raw=validateRuntimeRequest(request);
+ const selectedProfileId=raw.profile??null;
+ const model=raw.model||'';
+ if(!selectedProfileId&&!model)invalid('runtime_model_required');
+ const reasoning=selectedProfileId?{}:oneOffReasoning(inner,raw.reasoning_level);
+ const native=selectedProfileId?{}:nativeReasoning(inner,reasoning);
+ const source=selectedProfileId?['remote-profile:'+selectedProfileId]:['remote-one-off'];
+ const body={
+  executor:executorId,connection_ref:'remote:'+inner,requested:raw,
+  requested_model:raw.model??null,requested_reasoning:raw.reasoning_level??null,
+  normalized_reasoning:reasoning,resolved_model:model||selectedProfileId||'',
+  resolved_native_reasoning:native,effective_reasoning:'unknown' as const,effective_unknown:true as const,
+  profile_id:selectedProfileId,profile_digest:null,
+  binding_revision:context.binding_revision??null,operation_revision:context.operation_revision??null,
+  adapter:{id:executorId,version:context.adapter_version??'v1'},
+  capability_summary:{model_override:true,reasoning_override:!selectedProfileId,permission_effect:'none' as const},
+  source_chain:source,
+ };
+ return deepFreeze({...body,snapshot_digest:canonicalDigest(body)});
 }
 export function resolveRuntimeSnapshot(catalog:RuntimeProfileCatalog,request:RuntimeRequest|undefined,executorValue:string,context:{binding_revision?:number;operation_revision?:string;adapter_version?:string}={}):RuntimeSnapshot{
  const executor=executorAlias(executorValue),raw=request?validateRuntimeRequest(request):{};

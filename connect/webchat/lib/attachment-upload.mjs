@@ -24,7 +24,7 @@ export async function readWebInput(req){
   if(headerLength<1||headerLength>MAX_WEB_INPUT_HEADER||headerLength+4>=length)throw invalid();
   let header;
   try{header=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(raw.subarray(4,4+headerLength)));}catch{throw invalid();}
-  if(!header||typeof header!=='object'||Array.isArray(header)||Object.keys(header).some(key=>!['id','text','readingContext','readingSelection','files','webHandoff'].includes(key))||
+  if(!header||typeof header!=='object'||Array.isArray(header)||Object.keys(header).some(key=>!['id','text','readingContext','readingSelection','files'].includes(key))||
     typeof header.text!=='string'||!Array.isArray(header.files)||header.files.length<1||header.files.length>WEB_INPUT_LIMITS.count)throw invalid();
   const text=header.text.trim();
   if(Buffer.byteLength(text)>8192||length-4-headerLength>WEB_INPUT_LIMITS.total)throw budget();
@@ -37,7 +37,7 @@ export async function readWebInput(req){
     return {name:entry.name,bytes};
   });
   if(position!==length)throw invalid();
-  return {id:header.id,text,readingContext:header.readingContext,readingSelection:header.readingSelection,files,webHandoff:header.webHandoff};
+  return {id:header.id,text,readingContext:header.readingContext,readingSelection:header.readingSelection,files};
 }
 
 export function uploadStoreFailure(error){

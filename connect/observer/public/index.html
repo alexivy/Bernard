@@ -8,6 +8,7 @@
   <script src="/theme.js"></script>
   <link rel="stylesheet" href="/style.css">
   <link rel="stylesheet" href="/theme.css">
+  <link rel="stylesheet" href="/main-health.css">
   <script src="/bootstrap.js"></script>
   <script type="module" src="/app.js"></script>
 </head>
@@ -45,6 +46,7 @@
     <button id="view-main" type="button" class="view-tab role-main is-active" aria-pressed="true">Main</button>
     <button id="view-broker" type="button" class="view-tab role-router" aria-pressed="false">Router</button>
     <button id="view-branches" type="button" class="view-tab role-branch" aria-pressed="false">Branch</button>
+    <button id="view-main-health" type="button" class="view-tab role-main" aria-pressed="false">Main 体检</button>
     <button id="view-memory" type="button" class="view-tab" aria-pressed="false">当前记忆</button>
   </nav>
 
@@ -172,6 +174,52 @@
       </article>
     </section>
   </main>
+  <main id="main-health-workspace" class="workspace mh-workspace" hidden>
+    <div class="mh-pre">
+      <p class="inline-notice" role="note"><b>本页只含数值、状态与短哈希，不含对话内容、工具参数或凭据。</b>汇总固定只统计「用户发起」轮次；筛选仅作用于左侧列表。</p>
+      <details class="mh-doc"><summary>指标口径</summary>
+        <dl>
+          <dt>缓存命中率</dt><dd>cacheRead ÷ (input + cacheRead + cacheWrite)。仅对已核实口径的 api（anthropic-messages、openai-responses）计算；其余（含 openai-completions）显示「口径未核实」并展示原始数值。本页以低于 50% 视为「未命中」。</dd>
+          <dt>首次调用 / 整轮</dt><dd>首次调用命中率是每轮第一次模型调用的命中率，反映跨轮缓存是否失效；整轮按 token 加权，含工具循环，后续调用几乎必命中，所以偏高。</dd>
+          <dt>首字等待</dt><dd>入队到模型首个输出：排队等待 + 准备上下文 + 首次调用的模型首字等待。</dd>
+          <dt>审阅批准提交</dt><dd>入队到审阅批准写入的时刻。main 的正文要经批准才对用户可见，所以它更接近用户感知的「收到回复」，是首答主口径。</dd>
+          <dt>审阅与结算</dt><dd>模型本轮结束到批准提交之间的耗时。</dd>
+          <dt>模型调用与工具耗时</dt><dd>模型生成只累加每次模型调用自身的耗时，工具执行单独累加，工具之间的等待不会混入模型生成。</dd>
+          <dt>上下文占用</dt><dd>进入模型前按「字符数 ÷ 4」估算的 token 总量 ÷ 模型上下文窗口，图片按固定估算值计。是估算值，不等于服务商计费 usage。80% 处有刻度线。</dd>
+          <dt>首个变化段</dt><dd>system prompt 各段按渲染顺序排列，缓存是前缀匹配：最靠前的变化段之后的内容全部连带失效，所以只把最靠前的变化段当作归因对象，其后各段只标「已变」。</dd>
+          <dt>间隔较长</dt><dd>距上一轮批准提交超过 30 分钟。服务商侧缓存可能已过期。</dd>
+          <dt>未归因</dt><dd>总耗时减去各阶段之和。为负数表示阶段可能重叠，不是错误。</dd>
+          <dt>缺失状态</dt><dd><b>未上报</b>：服务商没返回 usage。<b>无可比较轮次</b>：重启后首轮或上一轮未记录，无法对比。<b>未记录</b>：埋点写入失败的空洞。<b>状态未知</b>：压缩状态取不到。四者都不会显示成 0。</dd>
+          <dt>样本</dt><dd>每个指标附覆盖率 n/总数；n&lt;10 标「样本较少」，P90 样本不足时不显示数值。</dd>
+        </dl>
+      </details>
+    </div>
+    <div class="mh-layout">
+      <aside class="mh-sidebar" aria-label="筛选与轮次列表">
+        <h2>时间窗</h2>
+        <div class="mh-seg" role="group" aria-label="时间窗" id="mh-window">
+          <button type="button" data-window="24h" aria-pressed="true">近 24 小时</button>
+          <button type="button" data-window="7d" aria-pressed="false">近 7 天</button>
+          <button type="button" data-window="all" aria-pressed="false">全部</button>
+        </div>
+        <fieldset class="mh-filters" id="mh-filters">
+          <legend>筛选（仅作用于列表）</legend>
+          <label><input type="checkbox" data-kind="user" checked> 用户发起</label>
+          <label><input type="checkbox" data-kind="scheduled" checked> 定时</label>
+          <label><input type="checkbox" data-kind="review" checked> 后台审阅</label>
+          <label><input type="checkbox" id="mh-only-miss"> 仅看缓存未命中</label>
+          <label><input type="checkbox" id="mh-only-compact"> 仅看压缩后</label>
+        </fieldset>
+        <div class="mh-row"><button id="mh-refresh" class="secondary-button" type="button">刷新</button><span id="mh-refreshed" class="muted" role="status"></span></div>
+        <div class="mh-row" id="mh-cause-chip" hidden></div>
+        <p id="mh-list-error" class="inline-notice error-notice" role="alert" hidden></p>
+        <ul class="mh-list" id="mh-list" aria-label="轮次列表" aria-busy="false"></ul>
+        <div class="mh-pager"><button id="mh-more" class="secondary-button" type="button" hidden>加载更早的轮次</button><span id="mh-count" class="muted"></span></div>
+      </aside>
+      <section id="mh-main" class="mh-main" aria-live="off"></section>
+    </div>
+  </main>
+
   <main id="flows-workspace" class="workspace flows-workspace" hidden>
     <aside class="sidebar" aria-label="运行记录">
       <div class="sidebar-heading">

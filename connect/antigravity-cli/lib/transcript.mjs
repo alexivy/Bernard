@@ -26,11 +26,23 @@ function isUserRecord(item){
   return role==='user'||role==='USER_INPUT';
 }
 
-function entryIdOf(item,index){
+function explicitEntryId(item){
   for(const key of ['uuid','id','entry_id','step_id']){
     if(typeof item?.[key]==='string'&&item[key].trim())return item[key].trim();
   }
-  if(Number.isInteger(item?.step_index)&&item.step_index>=0)return `step:${item.step_index}`;
+  return undefined;
+}
+
+function entryIdOf(item,index,seen){
+  const explicit=explicitEntryId(item);
+  if(explicit){
+    if(seen.has(explicit))throw Error('agy_session_evidence_invalid');
+    return explicit;
+  }
+  if(Number.isInteger(item?.step_index)&&item.step_index>=0){
+    const stepId=`step:${item.step_index}`;
+    return seen.has(stepId)?`${stepId}:line:${index+1}`:stepId;
+  }
   return `line:${index+1}`;
 }
 
@@ -43,14 +55,16 @@ export function transcriptPaths(home,sessionId){
 
 export function readTranscriptRecords(home,sessionId,{maxBytes=DEFAULT_MAX_BYTES}={}){
   if(!home)return [];
-  const base=realpathSync(resolve(home));
+  const base=resolve(home),geminiDir=join(base,'.gemini');
+  if(!existsSync(geminiDir))return [];
+  const geminiRoot=realpathSync(geminiDir);
   const candidates=transcriptPaths(base,sessionId);
   const file=candidates.find(candidate=>existsSync(candidate));
   if(!file)return [];
   const info=lstatSync(file);
   if(info.isSymbolicLink()||!info.isFile()||info.nlink!==1||info.size>maxBytes)throw Error('agy_session_evidence_invalid');
   const resolved=realpathSync(file);
-  if(!resolved.startsWith(base+'/'))throw Error('agy_session_evidence_invalid');
+  if(!resolved.startsWith(geminiRoot+'/'))throw Error('agy_session_evidence_invalid');
   const raw=readFileSync(file,'utf8');
   const records=[];
   for(const line of raw.split(/\r?\n/)){
@@ -77,8 +91,7 @@ export function lookupReceipts({home,sessionId,targets=[],inputs=[],recorded:wan
     const item=records[index];
     const itemSession=item?.session_id??item?.conversation_id;
     if(itemSession!==undefined&&itemSession!==sessionId)throw Error('agy_session_evidence_invalid');
-    const id=entryIdOf(item,index);
-    if(seen.has(id))throw Error('agy_session_evidence_invalid');
+    const id=entryIdOf(item,index,seen);
     seen.add(id);
     const body=textOf(item);
     if(isUserRecord(item)){

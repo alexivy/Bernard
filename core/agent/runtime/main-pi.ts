@@ -4,6 +4,7 @@ import {withHostActivity,type HostActivity} from './host-activity.ts';
 export type Frame=Record<string,any>;
 export type MainPiObservation={correlation_id:string;phase:string;state:string;elapsed_ms:number};
 const observationPrefix='[BERNARD_OBSERVATION]';
+const telemetryPrefix='[BERNARD_MAIN_TELEMETRY]';
 function childObservation(value:unknown):MainPiObservation|undefined{
  if(!value||typeof value!=='object'||Array.isArray(value))return;
  const event=value as Record<string,unknown>;
@@ -20,8 +21,8 @@ export interface MainRunner {
  select?(scope:string):Promise<void>;
  close():Promise<void>;
 }
-type ActiveRun={child:ChildProcessWithoutNullStreams;event:(x:Frame)=>void;resolve:()=>void;reject:(e:Error)=>void;text:string;correlation:string;started:number;error?:string;settled?:boolean;finalization?:ReturnType<typeof setTimeout>};
-type PendingCommand={child:ChildProcessWithoutNullStreams;kind:string;resolve:(x:Frame)=>void;reject:(e:Error)=>void;timer:ReturnType<typeof setTimeout>};
+type ActiveRun={child:ChildProcessWithoutNullStreams;event:(x:Frame)=>void;resolve:()=>void;reject:(e:Error)=>void;text:string;correlation:string;started:number;error?:string;settled?:boolean};
+type PendingCommand={child:ChildProcessWithoutNullStreams;kind:string;timeout:number;resolve:(x:Frame)=>void;reject:(e:Error)=>void;timer?:ReturnType<typeof setTimeout>};
 
 /** One original Pi RPC process at a time; trusted source scopes own separate native sessions. */
 export class MainPi implements MainRunner {
@@ -35,7 +36,7 @@ export class MainPi implements MainRunner {
  private active?:ActiveRun;
  private closing=false;
  private scope='default';
- private options:{command:string[];cwd:string;env:NodeJS.ProcessEnv;resume:(scope:string)=>string|undefined;save:(scope:string,state:Frame)=>void;select?:(scope:string)=>void;acceptTimeoutMs?:number;finalizationGraceMs?:number;maintenanceTimeoutMs?:number;retireTimeoutMs?:number;observe?:(event:MainPiObservation)=>void;activity?:HostActivity};
+ private options:{command:string[];cwd:string;env:NodeJS.ProcessEnv;resume:(scope:string)=>string|undefined;save:(scope:string,state:Frame)=>void;select?:(scope:string)=>void;acceptTimeoutMs?:number;maintenanceTimeoutMs?:number;retireTimeoutMs?:number;observe?:(event:MainPiObservation)=>void;telemetryLine?:(line:string)=>void;activity?:HostActivity};
  constructor(options:MainPi['options']){this.options=options;}
  private emitObservation(event:MainPiObservation){try{this.options.observe?.(event);}catch{}}
  private observe(phase:string,state='ok',active=this.active){
@@ -60,7 +61,9 @@ export class MainPi implements MainRunner {
    child.stderr.setEncoding('utf8');
    child.stderr.on('data',chunk=>{
     stderr+=chunk;if(stderr.length>64*1024)stderr=stderr.slice(-64*1024);
-    for(let end;(end=stderr.indexOf('\n'))>=0;){const line=stderr.slice(0,end);stderr=stderr.slice(end+1);if(!line.startsWith(observationPrefix))continue;
+    for(let end;(end=stderr.indexOf('\n'))>=0;){const line=stderr.slice(0,end);stderr=stderr.slice(end+1);
+     if(this.options.telemetryLine&&line.startsWith(telemetryPrefix)){try{this.options.telemetryLine(line);}catch{}continue;}
+     if(!line.startsWith(observationPrefix))continue;
      try{const event=childObservation(JSON.parse(line.slice(observationPrefix.length)));if(event)this.emitObservation(event);}catch{}
     }
    });
@@ -86,16 +89,12 @@ export class MainPi implements MainRunner {
  }
  private failChild(child:ChildProcessWithoutNullStreams,error:Error,exited=false){
   for(const [id,item] of this.pending)if(item.child===child){clearTimeout(item.timer);item.reject(error);this.pending.delete(id);}
-  if(this.active?.child===child){clearTimeout(this.active.finalization);this.active.reject(error);}
+  if(this.active?.child===child)this.active.reject(error);
   if(exited&&this.child===child)this.child=undefined;
  }
- private startFinalization(active:ActiveRun){
-  clearTimeout(active.finalization);
-  active.finalization=setTimeout(()=>{
-   if(this.active!==active||active.settled)return;
-   active.error='main_settlement_unknown';active.reject(Error(active.error));
-  },this.options.finalizationGraceMs??12000);
-  active.finalization.unref?.();
+ private armPending(id:string,item:PendingCommand){
+  clearTimeout(item.timer);
+  item.timer=setTimeout(()=>{if(this.pending.get(id)!==item)return;this.pending.delete(id);item.reject(Error('main_acceptance_unknown'));},item.timeout);
  }
  private receive(frame:Frame,child:ChildProcessWithoutNullStreams){
   if(frame.type==='response'){
@@ -105,6 +104,14 @@ export class MainPi implements MainRunner {
    return;
   }
   const active=this.active;if(!active||active.child!==child)return;
+  if(frame.type==='compaction_start'){
+   for(const item of this.pending.values())if(item.child===child&&item.kind==='prompt'){clearTimeout(item.timer);item.timer=undefined;}
+   this.observe('compaction_start',String(frame.reason||'auto'),active);
+  }
+  if(frame.type==='compaction_end'){
+   for(const [id,item] of this.pending)if(item.child===child&&item.kind==='prompt'&&!item.timer)this.armPending(id,item);
+   this.observe('compaction_end',frame.aborted?'aborted':frame.errorMessage?'failed':'completed',active);
+  }
   if(frame.type==='agent_start')this.observe('agent_start','running',active);
   if(frame.type==='agent_end'){
    const messages=(frame.messages||[]).filter((m:Frame)=>m.role==='assistant');
@@ -112,10 +119,9 @@ export class MainPi implements MainRunner {
    if(last?.errorMessage||['error','aborted'].includes(last?.stopReason))active.error='main_turn_failed';
    else if(last){active.text=(last.content||[]).filter((b:Frame)=>b.type==='text').map((b:Frame)=>b.text).join('');active.error=undefined;}
    this.observe('agent_end',active.error?'failed':'ended',active);
-   this.startFinalization(active);
   }
   if(frame.type==='agent_settled'){
-   active.settled=true;clearTimeout(active.finalization);
+   active.settled=true;
    for(const [id,item] of this.pending)if(item.child===child&&item.kind==='prompt'){clearTimeout(item.timer);this.pending.delete(id);item.resolve({type:'response',id,success:true,settled:true});}
    if(frame.aborted)active.error='main_turn_aborted';
    this.observe('agent_settled',active.error?'failed':'settled',active);
@@ -128,9 +134,10 @@ export class MainPi implements MainRunner {
   if(command.type==='extension_ui_response'){child.stdin.write(JSON.stringify(command)+'\n');return Promise.resolve({});}
   const id='main-'+(++this.serial);
   return new Promise((resolve,reject)=>{
-   const timer=setTimeout(()=>{this.pending.delete(id);reject(Error('main_acceptance_unknown'));},timeout);
-   this.pending.set(id,{child,kind:String(command.type||''),resolve,reject,timer});
-   child.stdin.write(JSON.stringify({...command,id})+'\n',error=>{if(error){this.pending.delete(id);clearTimeout(timer);reject(Error('main_write_failed'));}});
+   const item:PendingCommand={child,kind:String(command.type||''),timeout,resolve,reject};
+   this.armPending(id,item);
+   this.pending.set(id,item);
+   child.stdin.write(JSON.stringify({...command,id})+'\n',error=>{if(error){this.pending.delete(id);clearTimeout(item.timer);reject(Error('main_write_failed'));}});
   });
  }
  private requestState(timeout?:number){
@@ -165,10 +172,7 @@ export class MainPi implements MainRunner {
  }
  async control(command:Frame){return withHostActivity(this.options.activity,'main-control',async()=>{
   await this.retiring;await this.start();
-  const active=command.type==='abort'&&this.active&&!this.active.settled?this.active:undefined;
-  const response=await this.raw(command);
-  if(active&&this.active===active&&!active.settled)this.startFinalization(active);
-  return response;
+  return this.raw(command);
  });}
  async run(command:Frame,event:(frame:Frame)=>void){return withHostActivity(this.options.activity,'main',()=>this.runPrompt(command,event));}
  private async runPrompt(command:Frame,event:(frame:Frame)=>void){
@@ -184,7 +188,7 @@ export class MainPi implements MainRunner {
   }catch(error){
    if(!['main_turn_failed','main_turn_aborted'].includes((error as Error).message))await this.retire();
    throw error;
-  }finally{clearTimeout(active.finalization);if(this.active===active)this.active=undefined;}
+  }finally{if(this.active===active)this.active=undefined;}
  }
  private retire():Promise<void>{
   if(this.retiring)return this.retiring;

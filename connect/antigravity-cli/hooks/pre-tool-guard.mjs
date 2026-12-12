@@ -73,7 +73,7 @@ export function branchToolGuard(mode='branch',approvedTools=[],state={businessAc
     if(mode==='review'){
       const allowed=isBernardTool&&REVIEW_TOOLS.has(toolName);
       if(!allowed)reason='隔离复盘只允许知识与已验证工具管理。';
-      else if(toolName==='bernard_mem_memory'&&args.op==='restore')reason='隔离复盘不恢复历史修订。';
+      else if(toolName==='bernard_mem_memory'&&['restore','delete','delete_topic','replace_topic'].includes(args.op))reason='隔离复盘不执行历史恢复、删除或 Topic 替换维护操作。';
     }
     if(mode!=='review'&&state.businessActive===false){
       reason='Bernard业务轮次已经结束或暂停；此工具调用未执行。';

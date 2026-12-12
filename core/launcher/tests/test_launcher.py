@@ -124,7 +124,7 @@ class LauncherTests(unittest.TestCase):
             self.assertNotIn('history', generated)
             self.assertEqual([route['channel'] for route in generated['routes'][:3]],
                              ['bridge:web:bernard', 'bridge:web-admin:bernard', 'webchat:bernard'])
-            settings = json.loads((root / '.bernard/pi/settings.json').read_text())
+            settings = json.loads((root / '.bernard/pi/profiles/base/settings.json').read_text())
             self.assertFalse(any(path.endswith('/core/extensions/main-ingress.ts') for path in settings['extensions']))
 
     def test_with_ui_is_only_a_startup_mode(self):
@@ -161,15 +161,6 @@ class LauncherTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 launcher.environment(root, {'BERNARD_WEBCHAT_REPLY_PREVIEW': 'true'})
 
-    def test_webchat_handoff_destination_uses_only_explicit_instance_configuration(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp).resolve()
-            key = 'BERNARD_WEBCHAT_HANDOFF_DESTINATIONS'
-            configured = '{"branch":{"provider":"local","model":"gpt-5.5","baseUrl":"http://127.0.0.1:9000/v1","localOnly":true,"imageInput":true}}'
-            with patch.dict(os.environ, {key: 'not-an-instance-approval'}):
-                self.assertNotIn(key, launcher.environment(root, {}))
-                self.assertEqual(launcher.environment(root, {key: configured})[key], configured)
-
     def test_pi_branch_limits_are_explicit_bounded_and_do_not_inherit_host_values(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
@@ -177,13 +168,17 @@ class LauncherTests(unittest.TestCase):
                 env = launcher.environment(root, {})
                 self.assertEqual(env['BERNARD_PI_BRANCH_HEAP_MB'], '192')
                 self.assertEqual(env['BERNARD_PI_IMAGE_BUDGET_JSON'], '{}')
-        selected = launcher.pi_branch_limits({'heap_mb': 128, 'image_budget': {'source': 1048576}})
+        selected = launcher.pi_branch_limits({'heap_mb': 128, 'image_budget': {'source': 1048576}, 'semantic_batch': {'thinking': 'low', 'concurrency': 4, 'max_batch_images': 6, 'auto_high_detail_max': 8}})
         self.assertEqual(selected['BERNARD_PI_BRANCH_HEAP_MB'], '128')
         self.assertEqual(json.loads(selected['BERNARD_PI_IMAGE_BUDGET_JSON']), {'source': 1048576})
-        for branch in ({'heap_mb': 1}, {'heap_mb': '128'}, {'image_budget': {'source': 999999999}}, {'image_budget': {'pixels': True}}, {'image_budget': {'unknown': 1}}):
+        self.assertEqual(json.loads(selected['BERNARD_PI_SEMANTIC_BATCH_CONFIG_JSON']), {'thinking': 'low', 'concurrency': 4, 'max_batch_images': 6, 'auto_high_detail_max': 8})
+        for branch in (
+            {'heap_mb': 1}, {'heap_mb': '128'}, {'image_budget': {'source': 999999999}}, {'image_budget': {'pixels': True}}, {'image_budget': {'unknown': 1}},
+            {'semantic_batch': 'bad'}, {'semantic_batch': {'unknown': 1}}, {'semantic_batch': {'thinking': 'ultra'}}, {'semantic_batch': {'concurrency': 9}}, {'semantic_batch': {'max_inline_text_chars': 10}}, {'semantic_batch': {'auto_high_detail_max': 99}},
+        ):
             with self.subTest(branch=branch), self.assertRaises(ValueError):
                 launcher.pi_branch_limits(branch)
-        for legacy in ('BERNARD_BRANCH_MODEL', 'BERNARD_PI_BRANCH_HEAP_MB', 'BERNARD_PI_IMAGE_BUDGET_JSON'):
+        for legacy in ('BERNARD_BRANCH_MODEL', 'BERNARD_PI_BRANCH_HEAP_MB', 'BERNARD_PI_IMAGE_BUDGET_JSON', 'BERNARD_PI_SEMANTIC_BATCH_CONFIG_JSON'):
             with self.subTest(legacy=legacy), self.assertRaisesRegex(ValueError, 'pi-branch.json'):
                 launcher.validate({**self.values(), legacy: '1'})
 
@@ -204,7 +199,7 @@ class LauncherTests(unittest.TestCase):
             data.update(model='branch-only', api_key='branch-secret', heap_mb=256)
             filename.write_text(json.dumps(data))
             env, _ = launcher.prepare(root, {**values, 'BERNARD_MODEL': 'main-only'})
-            models = json.loads((root / '.bernard/pi/models.json').read_text())['providers']
+            models = json.loads((root / '.bernard/pi/profiles/base/models.json').read_text())['providers']
             self.assertEqual(models['bernard-branch']['models'][0]['id'], 'branch-only')
             self.assertEqual(models['bernard']['models'][0]['id'], 'main-only')
             self.assertEqual(env['BERNARD_BRANCH_MODEL_API_KEY'], 'branch-secret')
@@ -455,7 +450,7 @@ console.log(JSON.stringify({catalog_digest:value.catalog_digest,profile_digest:v
                      'DYLD_INSERT_LIBRARIES':'/global/inject.dylib', 'TADA_WORKER_MODEL':'host-model',
                      'GOOGLE_APPLICATION_CREDENTIALS':'/global/google.json',
                      'SYNTHETIC_NATIVE_KEY':'host-custom-secret', 'HTTPS_PROXY':'http://global.invalid',
-                     'http_proxy':'http://global.invalid', 'PATH':os.environ['PATH']}
+                     'http_proxy':'http://global.invalid', 'NODE_USE_ENV_PROXY':'1', 'PATH':os.environ['PATH']}
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, inherited, clear=True):
             root = Path(tmp).resolve()
             profiles = launcher.native_profiles(root, create=True)
@@ -859,7 +854,7 @@ console.log(JSON.stringify({catalog_digest:value.catalog_digest,profile_digest:v
             self.assertEqual({key:env[key] for key in expected}, expected)
             self.assertEqual(launcher.PLUGIN_VERSIONS['pi-death-loop-guard'], '0.1.2')
             entry = str(SOURCE / 'core/extensions/loop-guard.ts')
-            settings = json.loads((root / '.bernard/pi/settings.json').read_text())
+            settings = json.loads((root / '.bernard/pi/profiles/base/settings.json').read_text())
             self.assertEqual(settings['extensions'].count(entry), 1)
 
     def test_model_proxy_validates_and_only_passes_dedicated_configuration(self):
@@ -891,7 +886,7 @@ console.log(JSON.stringify({catalog_digest:value.catalog_digest,profile_digest:v
             old.mkdir(parents=True)
             record = old / 'existing-record'
             record.write_text('preserved user state')
-            profile = root / '.bernard/pi'
+            profile = root / '.bernard/pi/profiles/base'
             profile.mkdir(parents=True)
             (profile / 'settings.json').write_text(json.dumps({'packages':[str(SOURCE / 'core/runtime')]}))
             launcher.prepare(root, self.values())
@@ -915,14 +910,14 @@ console.log(JSON.stringify({catalog_digest:value.catalog_digest,profile_digest:v
             self.assertFalse((root / '.bernard/core').exists())
             self.assertFalse(any(name.startswith('PHONEPI_') for name in env))
             self.assertFalse((root / '.bernard/pi-a2a').exists())
-            settings = json.loads((root / '.bernard/pi/settings.json').read_text())
+            settings = json.loads((root / '.bernard/pi/profiles/base/settings.json').read_text())
             self.assertNotIn(str(SOURCE / 'core/runtime'), settings['packages'])
             self.assertEqual(env['BERNARD_MODEL_API_KEY'], 'test-secret')
             self.assertNotIn('BERNARD_MAIN_HISTORY_TOKEN', env)
             self.assertNotIn('BERNARD_BRANCH_ONLY', env)
             for f in (root / '.bernard/config').iterdir():
                 self.assertNotIn('test-secret', f.read_text())
-            settings = json.loads((root / '.bernard/pi/settings.json').read_text())
+            settings = json.loads((root / '.bernard/pi/profiles/base/settings.json').read_text())
             self.assertIn(str(SOURCE / 'core/agent'), settings['packages'])
             self.assertIn(str(SOURCE / 'core/extensions/instance-context.ts'), settings['extensions'])
             self.assertIn(str(SOURCE / 'core/extensions/outbound-policy.ts'), settings['extensions'])
@@ -944,7 +939,7 @@ console.log(JSON.stringify({catalog_digest:value.catalog_digest,profile_digest:v
             self.assertEqual(main['routes'][0]['origin'], 'bridge:web:bernard')
             self.assertIn({'channel': 'webchat:bernard', 'origin': 'webchat:bernard', 'delivery': 'catalog'}, main['routes'])
             self.assertEqual(main['command'][-2:], ['--thinking', launcher.role_models(self.values())['main']['THINKING']])
-            self.assertNotIn('test-secret', (root / '.bernard/pi/models.json').read_text())
+            self.assertNotIn('test-secret', (root / '.bernard/pi/profiles/base/models.json').read_text())
             self.assertFalse((root / '.bernard/build').exists())
             self.assertFalse((root / '.bernard/bin').exists())
             self.assertEqual(launcher.connect_binary(), SOURCE / '.build/bin/pi-connect')
@@ -987,8 +982,8 @@ console.log(JSON.stringify({catalog_digest:value.catalog_digest,profile_digest:v
                 values.pop(key)
             env, config = launcher.prepare(root, values)
             values = expected
-            models = json.loads((root / '.bernard/pi/models.json').read_text())['providers']
-            settings = json.loads((root / '.bernard/pi/settings.json').read_text())
+            models = json.loads((root / '.bernard/pi/profiles/base/models.json').read_text())['providers']
+            settings = json.loads((root / '.bernard/pi/profiles/base/settings.json').read_text())
             for role in launcher.MODEL_ROLES:
                 provider = 'bernard' if role == 'MAIN' else 'bernard-' + role.lower()
                 self.assertEqual(models[provider]['baseUrl'], values[f'BERNARD_{role}_BASE_URL'])
@@ -1015,14 +1010,135 @@ console.log(JSON.stringify({catalog_digest:value.catalog_digest,profile_digest:v
             self.pi_branch(root, base_url='https://gateway.example/google/v1beta', model='gemini-2.5-flash',
                            api='google-generative-ai', api_key='google-secret')
             env, _ = launcher.prepare(root, values)
-            models = json.loads((root / '.bernard/pi/models.json').read_text())['providers']
+            models = json.loads((root / '.bernard/pi/profiles/base/models.json').read_text())['providers']
             self.assertEqual(models['bernard']['api'], 'anthropic-messages')
             self.assertEqual(models['bernard']['baseUrl'], 'https://gateway.example/anthropic')
+            self.assertNotIn('authHeader', models['bernard'])
             self.assertEqual(models['bernard-branch']['api'], 'google-generative-ai')
             self.assertEqual(models['bernard-branch']['baseUrl'], 'https://gateway.example/google/v1beta')
+            self.assertNotIn('authHeader', models['bernard-branch'])
             self.assertNotIn('compat', models['bernard-branch']['models'][0])
             self.assertEqual(env['BERNARD_MAIN_MODEL_API_KEY'], 'anthropic-secret')
             self.assertEqual(env['BERNARD_BRANCH_MODEL_API_KEY'], 'google-secret')
+
+            self.pi_branch(root, base_url='https://gateway.example/google-ultra/v1beta', model='gemini-4-neon',
+                           api='google-interactions', api_key='interactions-secret')
+            env2, _ = launcher.prepare(root, values)
+            models2 = json.loads((root / '.bernard/pi/profiles/base/models.json').read_text())['providers']
+            self.assertEqual(models2['bernard-branch']['api'], 'google-interactions')
+            self.assertEqual(models2['bernard-branch']['baseUrl'], 'https://gateway.example/google-ultra/v1beta')
+            self.assertTrue(models2['bernard-branch']['authHeader'])
+            self.assertEqual(env2['BERNARD_BRANCH_MODEL_API_KEY'], 'interactions-secret')
+
+    def test_builtin_google_ai_ultra_oauth_profile_and_native_pi_env(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / 'config').mkdir(mode=0o700)
+            base_values = {**self.values(),
+                           'BERNARD_MAIN_BASE_URL': 'https://gateway.example/anthropic',
+                           'BERNARD_MAIN_MODEL': 'claude-sonnet-4-5',
+                           'BERNARD_MAIN_API': 'anthropic-messages',
+                           'BERNARD_MAIN_API_KEY': 'anthropic-secret',
+                           'BERNARD_LLM_PROXY': 'http://127.0.0.1:7897'}
+            (root / 'config/.env').write_text('\n'.join(f'{k}={v}' for k, v in base_values.items()) + '\n')
+            self.pi_branch(root, base_url='https://gateway.example/anthropic', model='claude-sonnet-4-5',
+                           api='anthropic-messages', api_key='anthropic-secret')
+            profile_dir = root / 'config/profiles/google-ultra'
+            profile_dir.mkdir(parents=True, mode=0o700)
+            (profile_dir / '.env').write_text('BERNARD_MAIN_PROVIDER=google-ai-ultra\nBERNARD_MAIN_MODEL=gemini-4-neon\nBERNARD_MAIN_THINKING=high\n')
+            branch_override = profile_dir / 'pi-branch.json'
+            branch_override.write_text(json.dumps({
+                'provider': 'google-ai-ultra', 'model': 'gemini-4-neon', 'thinking': 'high',
+                'heap_mb': 192, 'image_budget': {},
+            }) + '\n')
+            branch_override.chmod(0o600)
+
+            summary = launcher.summarize_instance_profile(root, 'google-ultra')
+            self.assertTrue(summary['valid'], summary)
+            self.assertEqual(summary['main_model'], 'gemini-4-neon')
+            self.assertEqual(summary['main_api'], 'google-ai-ultra/oauth')
+
+            ultra_values = launcher.load_profile_env(root, 'google-ultra')
+            # Base auth.json does NOT satisfy a named profile's isolated Pi credentials.
+            base_auth = root / '.bernard/pi/profiles/base/auth.json'
+            base_auth.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            base_auth.write_text(json.dumps({'google-ai-ultra': {'type': 'oauth', 'access': 'base-a', 'refresh': 'base-r', 'expires': 9999999999999}}))
+            base_auth.chmod(0o600)
+            with self.assertRaisesRegex(ValueError, 'start\\.sh --profile google-ultra --native pi -- auth login google-ai-ultra'):
+                launcher.prepare(root, ultra_values, profile='google-ultra')
+            ultra_pi_dir = root / '.bernard/pi/profiles/google-ultra'
+            self.assertFalse((ultra_pi_dir / 'models.json').exists())
+
+            auth_file = ultra_pi_dir / 'auth.json'
+            auth_file.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            auth_file.write_text(json.dumps({'google-ai-ultra': {'type': 'oauth', 'access': 'syn-a', 'refresh': 'syn-r', 'expires': 9999999999999}}))
+            auth_file.chmod(0o600)
+
+            env, main_config_path = launcher.prepare(root, ultra_values, profile='google-ultra')
+            models = json.loads((ultra_pi_dir / 'models.json').read_text())['providers']
+            settings = json.loads((ultra_pi_dir / 'settings.json').read_text())
+            main_config = json.loads(main_config_path.read_text())
+            self.assertEqual(env['PI_CODING_AGENT_DIR'], str(ultra_pi_dir))
+            self.assertEqual(env['PI_CODING_AGENT_SESSION_DIR'], str(root / '.bernard/pi/sessions'))
+            self.assertEqual(env['BERNARD_MEM_MEMORY_ROOT'], str(root / 'Bernard'))
+            self.assertEqual(models, {})
+            self.assertEqual(settings['defaultProvider'], 'google-ai-ultra')
+            self.assertEqual(settings['defaultModel'], 'gemini-4-neon')
+            self.assertEqual(settings['bernardModels'], {
+                'main': 'google-ai-ultra/gemini-4-neon',
+                'branch': 'google-ai-ultra/gemini-4-neon',
+            })
+            self.assertIn('google-ai-ultra/gemini-4-neon', main_config['command'])
+            self.assertNotIn('BERNARD_MAIN_MODEL_API_KEY', env)
+            self.assertNotIn('BERNARD_BRANCH_MODEL_API_KEY', env)
+
+            # Base profile uses .bernard/pi/profiles/base uniformly while sharing sessions and memory root.
+            env_base, _ = launcher.prepare(root, base_values, profile='base')
+            self.assertEqual(env_base['PI_CODING_AGENT_DIR'], str(root / '.bernard/pi/profiles/base'))
+            self.assertEqual(env_base['PI_CODING_AGENT_SESSION_DIR'], str(root / '.bernard/pi/sessions'))
+            self.assertEqual(env_base['BERNARD_MEM_MEMORY_ROOT'], str(root / 'Bernard'))
+
+            # Mixed: custom main + google-ai-ultra pi-branch.
+            (profile_dir / '.env').write_text('BERNARD_MAIN_PROVIDER=custom\n')
+            mixed_values = launcher.load_profile_env(root, 'google-ultra')
+            env_mixed, _ = launcher.prepare(root, mixed_values, profile='google-ultra')
+            models_mixed = json.loads((ultra_pi_dir / 'models.json').read_text())['providers']
+            self.assertEqual(set(models_mixed), {'bernard'})
+            self.assertEqual(env_mixed['BERNARD_MAIN_MODEL_API_KEY'], 'anthropic-secret')
+            self.assertNotIn('BERNARD_BRANCH_MODEL_API_KEY', env_mixed)
+
+            # Validation rejects unsupported builtin providers and slash-qualified model IDs.
+            with self.assertRaisesRegex(ValueError, '内置 OAuth 提供方'):
+                launcher.validate({**base_values, 'BERNARD_MAIN_PROVIDER': 'unknown-oauth'})
+            with self.assertRaisesRegex(ValueError, '不要包含 /'):
+                launcher.validate({**base_values, 'BERNARD_MAIN_PROVIDER': 'google-ai-ultra', 'BERNARD_MAIN_MODEL': 'google-ai-ultra/gemini-4-neon'})
+
+            # Native pi env isolates PI_CODING_AGENT_DIR per profile, keeps sessions shared, clears PI_OFFLINE, and forwards BERNARD_LLM_PROXY with loopback NO_PROXY.
+            pi_env = launcher.native_environment(root, base_values, 'pi', profile='google-ultra')
+            self.assertEqual(pi_env['PI_CODING_AGENT_DIR'], str(ultra_pi_dir))
+            self.assertEqual(pi_env['PI_CODING_AGENT_SESSION_DIR'], str(root / '.bernard/pi/sessions'))
+            self.assertNotIn('PI_OFFLINE', pi_env)
+            self.assertEqual(pi_env['NODE_USE_ENV_PROXY'], '1')
+            self.assertEqual(pi_env['HTTPS_PROXY'], 'http://127.0.0.1:7897')
+            self.assertEqual(pi_env['HTTP_PROXY'], 'http://127.0.0.1:7897')
+            self.assertIn('127.0.0.1', pi_env['NO_PROXY'])
+            # Blank BERNARD_LLM_PROXY preserves explicit host NODE_USE_ENV_PROXY=1 and merges loopback NO_PROXY.
+            no_llm_proxy_values = {**base_values, 'BERNARD_LLM_PROXY': ''}
+            with patch.dict(os.environ, {'NODE_USE_ENV_PROXY': '1', 'HTTPS_PROXY': 'http://127.0.0.1:7899', 'NO_PROXY': '10.0.0.1'}):
+                inherited_pi_env = launcher.native_environment(root, no_llm_proxy_values, 'pi', profile='base')
+                self.assertEqual(inherited_pi_env['NODE_USE_ENV_PROXY'], '1')
+                self.assertEqual(inherited_pi_env['HTTPS_PROXY'], 'http://127.0.0.1:7899')
+                self.assertEqual(inherited_pi_env['NO_PROXY'], '10.0.0.1,127.0.0.1,localhost,::1')
+            # Without BERNARD_LLM_PROXY or NODE_USE_ENV_PROXY=1, stray host proxy is not inherited.
+            with patch.dict(os.environ, {'HTTPS_PROXY': 'http://stray.invalid:7899'}):
+                os.environ.pop('NODE_USE_ENV_PROXY', None)
+                direct_pi_env = launcher.native_environment(root, no_llm_proxy_values, 'pi', profile='base')
+                self.assertNotIn('NODE_USE_ENV_PROXY', direct_pi_env)
+                self.assertNotIn('HTTPS_PROXY', direct_pi_env)
+            base_pi_env = launcher.native_environment(root, base_values, 'pi', profile='base')
+            self.assertEqual(base_pi_env['PI_CODING_AGENT_DIR'], str(root / '.bernard/pi/profiles/base'))
+            with self.assertRaisesRegex(ValueError, '--agent-dir'):
+                launcher.run_native(root, 'pi', ['--agent-dir', '/tmp'], profile='google-ultra')
 
     def test_role_models_inherit_shared_defaults_and_validate_overrides(self):
         values = self.values()
@@ -1055,7 +1171,7 @@ console.log(JSON.stringify({catalog_digest:value.catalog_digest,profile_digest:v
                                   'input': ['text', 'image'], 'contextWindow': 262144, 'maxTokens': 24576,
                                   'cost': {'input': 0, 'output': 0, 'cacheRead': 0, 'cacheWrite': 0},
                                   'compat': {'supportsDeveloperRole': False}}
-                models = json.loads((root / '.bernard/pi/models.json').read_text())['providers']
+                models = json.loads((root / '.bernard/pi/profiles/base/models.json').read_text())['providers']
                 self.assertEqual(set(models), {'bernard', 'bernard-branch'})
                 for role in launcher.MODEL_ROLES:
                     provider = 'bernard' if role == 'MAIN' else 'bernard-' + role.lower()
@@ -1072,7 +1188,7 @@ console.log(JSON.stringify({catalog_digest:value.catalog_digest,profile_digest:v
                       'BERNARD_MODEL': 'deepseek-flash', 'BERNARD_API': 'openai-responses'}
             self.pi_branch(root, base_url='https://api.deepseek.com', model='deepseek-flash', api='openai-completions')
             launcher.prepare(root, values)
-            models = json.loads((root / '.bernard/pi/models.json').read_text())['providers']
+            models = json.loads((root / '.bernard/pi/profiles/base/models.json').read_text())['providers']
             self.assertEqual(models['bernard']['models'][0]['compat'], {'supportsDeveloperRole': False})
             self.assertNotIn('compat', models['bernard-branch']['models'][0])
             self.assertEqual(models['bernard-branch']['models'][0]['id'], 'deepseek-flash')
@@ -1342,6 +1458,10 @@ console.log(JSON.stringify({catalog_digest:value.catalog_digest,profile_digest:v
             _, im_cfg = launcher.prepare(root, self.im_values())
             self.assertEqual(im_cfg, root / '.bernard/config/connect.toml')
             self.assertTrue((root / '.bernard/config/connect.toml').is_file())
+            connect_toml = (root / '.bernard/config/connect.toml').read_text()
+            self.assertIn('name = "profile"', connect_toml)
+            self.assertIn('name = "login-google"', connect_toml)
+            self.assertIn('prompt = "/login-google {{args}}"', connect_toml)
             self.assertTrue((root / '.bernard/config/pi-connect-adapter').is_file())
             # Switch to Webchat-only (no IM, no BERNARD_WEB_TOKEN).
             launcher.validate(values)
@@ -1446,7 +1566,7 @@ console.log(JSON.stringify({catalog_digest:value.catalog_digest,profile_digest:v
             main_cfg = json.loads(config.read_text())
             self.assertEqual(main_cfg['routes'], [])
             self.assertNotIn('history', main_cfg)
-            settings = json.loads((root / '.bernard/pi/settings.json').read_text())
+            settings = json.loads((root / '.bernard/pi/profiles/base/settings.json').read_text())
             self.assertFalse(any(path.endswith('/core/extensions/main-ingress.ts') for path in settings['extensions']))
             self.assertFalse((root / '.bernard/config/webchat.json').exists())
             self.assertFalse((root / '.bernard/config/connect.toml').exists())

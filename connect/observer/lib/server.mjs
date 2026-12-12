@@ -5,12 +5,13 @@ import {createCatalog} from './catalog.mjs';
 import {createNativeReaders} from './native-readers.mjs';
 import {createMemoryCatalog} from './memory-catalog.mjs';
 import {createFlowCatalog} from './flow-catalog.mjs';
+import {createMainHealthCatalog} from './main-health-catalog.mjs';
 import {classifyObserverSource,createObserverEndpoint,validateObserverAdvertisedOrigin} from './endpoint.mjs';
 import {validInstanceToken} from '../../lib/instance-token.mjs';
 import {javascriptLiteral,normalizeInstanceName} from '../../lib/instance-name.mjs';
 
 export const LIMITS = Object.freeze({tasks:20, items:30, records:20, previewChars:600, detailChars:16000, memoryDocuments:20, topics:20, bodyChars:16000, responseBytes:512*1024});
-const assets = new Map([['/', ['index.html','text/html; charset=utf-8']], ['/app.js',['app.js','text/javascript; charset=utf-8']], ['/memory.js',['memory.js','text/javascript; charset=utf-8']], ['/flows.js',['flows.js','text/javascript; charset=utf-8']], ['/timeline.js',['timeline.js','text/javascript; charset=utf-8']], ['/style.css',['style.css','text/css; charset=utf-8']], ['/theme.css',['theme.css','text/css; charset=utf-8']], ['/theme.js',['theme.js','text/javascript; charset=utf-8']]]);
+const assets = new Map([['/', ['index.html','text/html; charset=utf-8']], ['/app.js',['app.js','text/javascript; charset=utf-8']], ['/memory.js',['memory.js','text/javascript; charset=utf-8']], ['/flows.js',['flows.js','text/javascript; charset=utf-8']], ['/main-health.js',['main-health.js','text/javascript; charset=utf-8']], ['/timeline.js',['timeline.js','text/javascript; charset=utf-8']], ['/style.css',['style.css','text/css; charset=utf-8']], ['/theme.css',['theme.css','text/css; charset=utf-8']], ['/main-health.css',['main-health.css','text/css; charset=utf-8']], ['/theme.js',['theme.js','text/javascript; charset=utf-8']]]);
 const publicDirectory = new URL('../public/', import.meta.url);
 const attemptRefPrefix='native-attempt:';
 const failure = (code, message, status=400) => Object.assign(new Error(message), {code,status});
@@ -62,7 +63,7 @@ const summary = task => ({id:task.id,title:String(task.title||'').slice(0,120),e
   cwd:String(task.cwd||'').slice(0,4096),created:task.created,updated:task.updated,has_session:task.has_session??!!task.session_file});
 
 /** Only the fixed broker health query is available through this read-only server. */
-export function createObserverServer({root,memoryRoot,token,catalog,readers,memory,flows,instanceName,demo=false,advertisedOrigin,endpointGeneration,diagnostic}={}) {
+export function createObserverServer({root,memoryRoot,token,catalog,readers,memory,flows,mainHealth,instanceName,demo=false,advertisedOrigin,endpointGeneration,diagnostic}={}) {
   if(token===undefined&&demo)token=randomBytes(32).toString('hex');
   if(!validInstanceToken(token))throw failure('OBSERVER_TOKEN_INVALID','观察台访问码须为 24 到 256 个非空白 ASCII 字符。');
   instanceName=normalizeInstanceName(instanceName);
@@ -71,6 +72,7 @@ export function createObserverServer({root,memoryRoot,token,catalog,readers,memo
   readers ||= createNativeReaders({root:catalog.root||root});
   memory ||= createMemoryCatalog(catalog.root||root,{memoryRoot:memoryRoot||process.env.BERNARD_MEM_MEMORY_ROOT});
   flows ||= createFlowCatalog(catalog.root||root);
+  mainHealth ||= createMainHealthCatalog(catalog.root||root);
   const browserSessions=new Map(),sessionAge=86400;
   let nativeBusy=false,closing=false,endpoint;
   diagnostic=typeof diagnostic==='function'?diagnostic:value=>console.warn(value);
@@ -150,13 +152,26 @@ export function createObserverServer({root,memoryRoot,token,catalog,readers,memo
       if(!url.pathname.startsWith('/api/'))throw failure('OBSERVER_NOT_FOUND',messages.OBSERVER_NOT_FOUND,404);
       if(!browserRequest)authorize(req,token);
       if(url.pathname==='/api/status'){
-        json(res,200,{name:'Bernard Observer',instanceName,version:'0.1.0',mode:'read-only',connected:true,demo,limits:LIMITS,features:{memory:true,flows:true,router:true,main:true},
+        json(res,200,{name:'Bernard Observer',instanceName,version:'0.1.0',mode:'read-only',connected:true,demo,limits:LIMITS,features:{memory:true,flows:true,router:true,main:true,mainHealth:true},
           notice:demo?'合成预览数据；未连接运行实例。':'历史过程按页读取；页面刷新不会启动、恢复或重跑任务。'});return;
       }
       if(url.pathname==='/api/tasks'){
         const page=await catalog.listTasks({query:url.searchParams.get('query')||'',executor:url.searchParams.get('executor')||'',status:url.searchParams.get('status')||'',
           cursor:url.searchParams.get('cursor'),limit:integer(url.searchParams.get('limit'),LIMITS.tasks)});
         json(res,200,{...page,tasks:page.tasks.slice(0,LIMITS.tasks).map(summary)});return;
+      }
+      if(url.pathname==='/api/main-health/summary'){
+        json(res,200,mainHealth.summary({window:url.searchParams.get('window')||'24h'}));return;
+      }
+      if(url.pathname==='/api/main-health/turns'){
+        const flag=name=>url.searchParams.get(name)==='1';
+        json(res,200,mainHealth.turns({limit:url.searchParams.has('limit')?integer(url.searchParams.get('limit'),100):undefined,cursor:url.searchParams.get('cursor')||undefined,
+          kind:url.searchParams.get('kind')||undefined,miss:flag('miss'),compacted:flag('compacted'),cause:url.searchParams.get('cause')||undefined,window:url.searchParams.get('window')||'all'}));return;
+      }
+      const healthMatch=url.pathname.match(/^\/api\/main-health\/turns\/([^/]+)$/);
+      if(healthMatch){
+        let id;try{id=decodeURIComponent(healthMatch[1]);}catch{throw failure('OBSERVER_INVALID_ID','轮次编号无效。');}
+        json(res,200,mainHealth.turn(id));return;
       }
       if(url.pathname==='/api/router-topology'){
         json(res,200,await catalog.getRouterTopology());return;
@@ -234,6 +249,6 @@ export function createObserverServer({root,memoryRoot,token,catalog,readers,memo
   });
   server.requestTimeout=15000;server.headersTimeout=10000;server.maxHeadersCount=32;
   const observer={server,token,instanceName,get endpoint(){endpoint??=createObserverEndpoint({address:server.address(),advertisedOrigin,generation:endpointGeneration});return endpoint;},
-    async close(){closing=true;browserSessions.clear();server.closeAllConnections();if(server.listening)await new Promise(resolve=>server.close(()=>resolve()));await readers.close?.();await flows.close?.();await memory.close?.();await catalog.close?.();}};
+    async close(){closing=true;browserSessions.clear();server.closeAllConnections();if(server.listening)await new Promise(resolve=>server.close(()=>resolve()));await readers.close?.();await flows.close?.();await mainHealth.close?.();await memory.close?.();await catalog.close?.();}};
   return observer;
 }

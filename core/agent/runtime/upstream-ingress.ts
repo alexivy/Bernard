@@ -410,7 +410,7 @@ export class UpstreamIngress {
    `你正在承接来自上级 Bernard 的领域任务（work_id=${work.work_id}）。同一上级来源的多个任务共享你的长期领域主会话，请始终以 work_id 区分归属。\n`+
    rolePrompt+
    `- 可按需查自身记忆、读附带文档/路径，并用 tada_tasks 拆分给本实例的普通执行分支（Pi/Codex/Claude）。\n`+
-   `- 向上级汇报进展/提问/产物/跨领域协作/最终完成或失败时，调用 bernard_upstream_report 并显式填写 work_id。\n`+
+   `- 向上级汇报进展/提问/产物/跨领域协作/最终完成或失败时，调用 bernard_upstream_report 并显式填写 work_id；有在途子任务或跨领域协作时，仅调用 bernard_upstream_report 会向上级发事件，普通正文不会自动转为阶段进展推送给上级，子分支常规进度也无需向上级转发。\n`+
    `- 若本轮已派发子任务或发起了跨领域协作（peer_request），结束本轮时任务保持 running 等待回报，待完成领域内实质验收（对齐原目标、核对验证覆盖与缺口、必要时抽检一手文件，禁止未经核验直接转发子分支摘要）后再调用 bernard_upstream_report(op="complete") 显式交卷，并在交卷正文与 path_refs 中保留验证边界、关键假设与可抽检锚点。\n`+
    `- 若无需派发子任务可直接回答，调用 bernard_upstream_report(op="complete") 或直接回复最终正文即可完成本任务。\n`+
    (body.background?`\n背景：${body.background}\n`:'\n')+
@@ -699,6 +699,21 @@ export class UpstreamIngress {
   return {work_id:work.work_id};
  }
 
+ private hasPendingUpstreamTurns(workId:string,excludeTurnId:string):boolean{
+  if(this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='main_turns'").get()){
+   if(this.store.db.prepare(`SELECT 1 FROM upstream_turn_bindings b
+    JOIN main_turns m ON m.id=b.turn_id
+    WHERE b.work_id=? AND b.turn_id!=? AND m.status IN ('pending','running') LIMIT 1`).get(workId,excludeTurnId))return true;
+  }
+  if(this.store.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='team_deliveries'").get()){
+   if(this.store.db.prepare(`SELECT 1 FROM upstream_subtasks s
+    JOIN team_messages m ON m.source_task_id=s.task_id AND m.source_revision=s.revision
+    JOIN team_deliveries d ON d.message_id=m.message_id
+    WHERE s.work_id=? AND d.target_kind='main' AND d.status IN ('pending','inflight') AND d.receiver_key!=? LIMIT 1`).get(workId,excludeTurnId))return true;
+  }
+  return false;
+ }
+
  /** Called when an upstream-bound main turn fails terminally. */
  onMainTurnFailed(turnId:string,routeChannel:string,errorText:string){
   const bound=this.workForTurn(turnId);
@@ -708,7 +723,7 @@ export class UpstreamIngress {
   const turnEvents=this.store.db.prepare('SELECT kind FROM upstream_events WHERE work_id=? AND event_id LIKE ?').all(work.work_id,turnId+':%');
   const kinds=new Set(turnEvents.map(r=>String(r.kind)));
   if(kinds.has('completed')||kinds.has('failed')||kinds.has('question')||kinds.has('peer_request'))return;
-  if(this.activeSubtasks(work.work_id).length>0||this.hasPendingDownstreamWork(work.work_id,turnId))return;
+  if(this.activeSubtasks(work.work_id).length>0||this.hasPendingDownstreamWork(work.work_id,turnId)||this.hasPendingUpstreamTurns(work.work_id,turnId))return;
   const msg=(errorText||'领域实例主回合执行失败。').slice(0,8000);
   this.emitEvent(work.work_id,work.parent_revision,`${turnId}:turn-failed`,'failed',{error:msg,path_refs:[]});
   this.store.db.prepare("UPDATE upstream_works SET status='failed',error=?,latest_question_id=NULL,updated=? WHERE work_id=?").run(msg,Date.now(),work.work_id);
@@ -733,8 +748,6 @@ export class UpstreamIngress {
    const event=this.emitEvent(work.work_id,work.parent_revision,`${turnId}:auto-complete`,'completed',{message:text,path_refs:[]});
    this.store.db.prepare("UPDATE upstream_works SET status='completed',summary=?,error=NULL,latest_question_id=NULL,updated=? WHERE work_id=?").run(text.slice(0,16000),Date.now(),work.work_id);
    void event;
-  }else if(!kinds.has('progress')){
-   this.emitEvent(work.work_id,work.parent_revision,`${turnId}:auto-progress`,'progress',{background:'领域阶段进展',message:text,path_refs:[]});
   }
  }
 }
