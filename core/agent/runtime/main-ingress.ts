@@ -26,7 +26,6 @@ import {request} from 'node:http';
 import type {Frame,MainRunner} from './main-pi.ts';
 import {parseMainDecision,parseMainActions,type MainTeamMessage} from './main-decision.ts';
 import {MainNotifications,type NotificationDelivery} from './main-notifications.ts';
-import {promptFile} from '../src/prompt-files.ts';
 import {safeErrorText} from '../src/tool-errors.ts';
 import {ExecutionContexts,type ExecutionBinding} from './execution-context.ts';
 import {MainSteer} from './main-steer.ts';
@@ -132,11 +131,10 @@ export class MainIngress {
  readonly notifications:MainNotifications;
  readonly artifacts:Artifacts;
  readonly documents:Documents;readonly readingContexts:ReadingContextService;
- private reviewRules:string;
  private dynamicRoutes=new Map<string,Route>();
  constructor(o:Options){
   if(o.routes.some(route=>route.delivery!==undefined&&route.delivery!=='catalog'&&route.delivery!=='upstream'))throw Error('invalid_main_route_delivery');
-  this.o=o;this.webInputs=createWebInputStore(o.root);this.team=new TeamMessages(o.db);this.executionContexts=new ExecutionContexts(o.db);this.reviewRules=promptFile('main/review.md');
+  this.o=o;this.webInputs=createWebInputStore(o.root);this.team=new TeamMessages(o.db);this.executionContexts=new ExecutionContexts(o.db);
   o.db.exec(`CREATE TABLE IF NOT EXISTS main_turns(id TEXT PRIMARY KEY,route TEXT NOT NULL,kind TEXT NOT NULL,payload TEXT NOT NULL,status TEXT NOT NULL,result TEXT,error TEXT,due INTEGER NOT NULL DEFAULT 0,created INTEGER NOT NULL);
    CREATE INDEX IF NOT EXISTS main_parent_text_request ON main_turns(json_extract(payload,'$.parentId')) WHERE kind='parent_text';
    CREATE TABLE IF NOT EXISTS main_state(id INTEGER PRIMARY KEY CHECK(id=1),session_file TEXT,session_id TEXT);
@@ -1211,7 +1209,7 @@ export class MainIngress {
       catch{throw Error('web_input_changed');}
      }
      if(payload.readingRequestId){const dispatch=this.readingContexts.beforeDispatch({ownerPrincipal:route.origin,project:this.o.project},payload.readingRequestId,id);if(dispatch.receiptStatus==='rejected')throw Error(dispatch.error?.code||'MESSAGE_REQUEST_REJECTED');payload.readingContext=dispatch.readingContext;}
-     const prompt=(envelopes?envelopes+'\n\n':'')+(input?((projected?.message??payload.message)||'')+readingContextNote(payload.readingContext)+deliveryNote:this.reviewRules+deliveryNote+'\n'+JSON.stringify({...facts,background:n.background}));
+     const prompt=(envelopes?envelopes+'\n\n':'')+(input?((projected?.message??payload.message)||'')+readingContextNote(payload.readingContext)+deliveryNote:'[BERNARD_MAIN_EVENT]'+deliveryNote+'\n'+JSON.stringify({...facts,background:n.background}));
      this.o.prepare(route,prompt,{id,mode,execution,historyScope,parentBound,readingReference:payload.readingContext?.artifactId?{artifactId:payload.readingContext.artifactId,revision:payload.readingContext.revision}:undefined,...(scheduled?{scheduled:true as const}:{}),...(payload.upstream?{upstream:payload.upstream}:{})});
      this.o.telemetry?.mark(id,'prepared');this.o.telemetry?.mark(id,'sent');
      let readingSettled=false;const run=this.o.runner.run({type:'prompt',message:prompt,images:projected?.images??payload.images??[]},frame=>{

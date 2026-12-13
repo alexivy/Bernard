@@ -247,7 +247,7 @@ A2A 的协议回复不经过飞书桥，也不自动成为给你的飞书通知�
 | 上游组件 | 当前版本 | 二次修改情况 | 我们保留的适配 |
 | --- | --- | --- | --- |
 | `@bacnh85/pi-a2a` | 0.9.0 | 历史导入源码与 npm 发布包仅 README 换行差异；当前使用原版依赖 | A2A 工具可见性扩展、Termux 常驻服务、Bernard A2A 等待/结果契约 |
-| `@tintinweb/pi-subagents` | 0.25.0 | 历史导入时 193 文件与发布包字节相同；当前使用原版依赖 | subagent-worker/status、名额控制、依赖定位与会话关联 |
+| `@tintinweb/pi-subagents` | 0.26.3 | 历史导入时 193 文件与发布包字节相同；当前使用原版依赖 | subagent-worker/status、名额控制、依赖定位与会话关联 |
 | `pi-openai-toolkit` | 0.25.2 | 历史导入时有修改，现已移除修改版，配置改为原版依赖 | 独立 Pi Guard、Termux WebSocket 实现准备、broker 加载路径 |
 
 “原版依赖”描述源码与声明，不表示已经安装或通过当前环境的真实模型验收。发布包比较记录见 [pi-plugin-audit.json](../docs/provenance/pi-plugin-audit.json)。

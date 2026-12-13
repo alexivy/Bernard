@@ -145,7 +145,7 @@ test('Claude untracked native input stays isolated through disposal, restart and
     f.start();await f.followup();f.release();await f.idle();assert.equal(f.store.get(f.job.id).status,'completed');
     assert.deepEqual(f.context().origin,unknown);await f.restart();assert.deepEqual(f.context().origin,unknown);f.notify();
     assert.deepEqual(JSON.parse(f.team.get(f.notices[0]).origin),unknown);
-    const outcome=await f.review(f.notices[0]);assert.equal(outcome.route,'internal:main');assert.equal(outcome.status,'failed');assert.equal(outcome.error,'main_external_route_unbound');
+    const outcome=await f.review(f.notices[0]);assert.equal(outcome.route,'internal:main');assert.equal(outcome.status,'suppressed');assert.equal(outcome.error,null);
     assert.equal(f.deliveries.length,0);assert.equal(f.counts.workerRuns,1);assert.equal(f.counts.businessSends,2);
   }finally{await f.close();}
 });
@@ -162,7 +162,7 @@ for(const untrackedUser of [false,true])test(`Claude lazy registry recovery pres
     assert.deepEqual(f.context().origin,untrackedUser?unknown:nextSource);f.notify();
     assert.deepEqual(JSON.parse(f.team.get(f.notices[0]).origin),untrackedUser?unknown:nextSource);
     const outcome=await f.review(f.notices[0]);
-    if(untrackedUser){assert.equal(outcome.route,'internal:main');assert.equal(outcome.error,'main_external_route_unbound');assert.equal(f.deliveries.length,0);}
+    if(untrackedUser){assert.equal(outcome.route,'internal:main');assert.equal(outcome.status,'suppressed');assert.equal(outcome.error,null);assert.equal(f.deliveries.length,0);}
     else{assert.equal(outcome.route,nextSource.channel);assert.equal(outcome.status,'delivered');assert.equal(f.deliveries.length,1);assert.equal(f.deliveries[0].route,nextSource.channel);}
     assert.equal(f.counts.workerRuns,1);assert.equal(f.counts.businessSends,2);assert.equal(f.counts.clientCreations,clientCreations);
   }finally{await f.close();}

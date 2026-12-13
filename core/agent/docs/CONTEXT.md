@@ -1,12 +1,12 @@
 # main 上下文管理
 
-broker 唯一 main 的 Bernard 系统提示由 `src/main-prompt.ts` 统一装配：`main/role.md`、`main/tasks.md`、`common/delivery.md`、`main/reply.md` 按固定顺序放入 `bernard_main`，运行环境、SOUL、USER 的每轮快照放入 `bernard_instance`。这些宿主提示位于 Agent 包内 `prompts/`；固定文件在启动时读取，实例内容在每轮开始读取，工具循环沿用同一快照，下一轮刷新。`main/review.md` 与业务事实只进入当轮审阅消息。记忆方法论不再复用宿主 `common/memory.md`：独立 `@bernard/mem` 的 `assemblePrompt({root})` 将随包 charter 原则、evolution-policy 完整原文及独立公共 API bindings 放入 `bernard_memory`，每轮按实际记忆根装配。
+broker 唯一 main 的 Bernard 系统提示由 `src/main-prompt.ts` 统一装配：`main/role.md`、`main/tasks.md`、`common/delivery.md`、`main/reply.md`、`main/review.md` 按固定顺序放入 `bernard_main`，运行环境、SOUL、USER 的每轮快照放入 `bernard_instance`。这些宿主提示位于 Agent 包内 `prompts/`；固定文件在启动时读取（跨用户轮与审阅轮保持前缀稳定），实例内容在每轮开始读取，工具循环沿用同一快照，下一轮刷新。后台审阅回合的输入消息仅携带 `[BERNARD_MAIN_EVENT]` 标记、必要渠道说明与结构化事件事实，不再每轮重复拷贝 `main/review.md` 正文。记忆方法论不再复用宿主 `common/memory.md`：独立 `@bernard/mem` 的 `assemblePrompt({root})` 将随包 charter 原则、evolution-policy 完整原文及独立公共 API bindings 放入 `bernard_memory`，每轮按实际记忆根装配。
 
 正常启动先按运行根 `config/.env` 重新生成 Pi 四角色模型配置；main 启动命令显式指定模型和推理级别，恢复原会话时不沿用历史推理设置。`bernard_runtime` 每轮从实际 Pi 会话提取 provider/model、API、推理级别、上下文窗口和最大输出，不注入密钥或原始配置。旧对话和摘要继续保留，但其中的模型自述与旧回复协议不能覆盖当前运行事实。命名段替换而不追加历史消息，内容不变时保持稳定。
 
 `--prepare` 还会把源码 `docs/BERNARD.md`、版本化兼容清单和规范化实例显示名原子投影到实例 `.bernard/`。`bernard_instance` 每轮注入清晰的实例显示名事实，并明确它不等同于 SOUL 身份或内部稳定 ID；同时只注入固定路径、版本、digest、schema 版本、只读控制面状态和兼容门禁，不注入完整手册正文。main 在用户询问安装、配置、维护、模型选择或排障时再按需读取匹配版本的手册。投影不匹配仍允许只读诊断，但 `mutation_allowed` 固定为 false；本版 `bernard_config` 仅向唯一 main 暴露 describe/get/list_profiles/explain/validate/plan，不提供配置写入、绑定、回滚、热切或重启。Runtime Profile 只决定模型与推理，始终与权限承载的 `native_options` 分离。
 
-使用 Pi 1.9.1 公开 `systemPromptOptions.customPrompt`、`sections` 和 `skills`，以简洁的 Bernard main 开场白替换 Pi 原生 coding assistant preamble 并省略原生 `<tools>`/`<rules>`/`<docs>` 段，同时保留结构化命名段、`<cwd>` 和角色技能目录；不再用正则裁剪原生段或 `forceSystemPrompt` 整段覆盖 main 系统提示。角色 Skill 目录按配置选择，正文按需读取；Router 配置了 Skill 时提供原生 read，避免 Pi 因缺少读取工具而省略目录。VISION 保留为设计文档，main 不再加载 voice 或运行副本 BERNARD_ENTRY，风格由 SOUL 承载。记忆规则由公共包提供完整 charter 原则、evolution-policy 原文和独立 bindings 映射，不再加载或校验实例的旧 AGENTS/charter/WORKSHOP/BERNARD_ENTRY；旧文件保留但不作为本轮规则下发证据。Codex 和 Claude Code 通过适配器附加同一公共规则，不因 MCP 连通就推定 Hook 已注入或模型已遵守。
+使用 Pi 1.10.0 公开 `systemPromptOptions.customPrompt`、`sections` 和 `skills`，以简洁的 Bernard main 开场白替换 Pi 原生 coding assistant preamble 并省略原生 `<tools>`/`<rules>`/`<docs>` 段，同时保留结构化命名段、`<cwd>` 和角色技能目录；不再用正则裁剪原生段或 `forceSystemPrompt` 整段覆盖 main 系统提示。角色 Skill 目录按配置选择，正文按需读取；Router 配置了 Skill 时提供原生 read，避免 Pi 因缺少读取工具而省略目录。VISION 保留为设计文档，main 不再加载 voice 或运行副本 BERNARD_ENTRY，风格由 SOUL 承载。记忆规则由公共包提供完整 charter 原则、evolution-policy 原文和独立 bindings 映射，不再加载或校验实例的旧 AGENTS/charter/WORKSHOP/BERNARD_ENTRY；旧文件保留但不作为本轮规则下发证据。Codex 和 Claude Code 通过适配器附加同一公共规则，不因 MCP 连通就推定 Hook 已注入或模型已遵守。
 
 装配失败会阻止工具。broker 另核对本轮来源与装配回执，成功写入原生会话/轮次关联后才允许受信工具操作；无工具调用的回合也必须通过同样校验才能保存最终决定。实例文件恢复后下一轮可恢复。空 SOUL/USER 合法，现有路径、32KiB 和环境非空约束保持。
 
@@ -18,11 +18,13 @@ Bernard-mem 不再在每次模型请求末尾追加来源编号消息。message_
 
 模型接收稳定原则和工具、本阶段检查点、近期原始往返和必要的最新信息。知识检索由 AI 按需调用，返回内容作为工具结果追加，不逐轮换一份正文列表。阶段检查点关注当前焦点、用户目标与约束、已确认约定及理由、未决问题、未完成承诺与恢复线索。
 
-本版 main 的后台摘要由 `src/main-context/` 在安全生命周期边界管理。预算按 main 模型窗口比例计算，默认 compact/keep/summary 比例为 0.48/0.12/0.037，并受可用输入与最大输出限制；使用 `BERNARD_MAIN_*` 配置，不由独立记忆 CLI 或公共 Pi 记忆适配器接管。Bernard-mem 不负责自动压缩或启动摘要模型。
+本版 main 的上下文治理分为当轮尾部折叠（`src/main-context/fold.ts`）与后台全局检查点（`src/main-context/checkpoint.ts` + `summarizer.ts`）两层，均通过 Pi 公开边界接口实现、不修改原始 JSONL：
+- **当轮尾部折叠**：仅在回合正常完成（`outcome === 'completed'`）时的 `agent_before_settle` 编辑本轮新产生的尾部条目，不触碰此前已缓存的历史前缀。纯静默且无写操作/协调工具调用的 `[BERNARD_MAIN_EVENT]` 审阅轮整轮折为单行事件存根与简短静默应答；有对外发言或写操作的审阅轮仅精简冗长事件头并折叠超过 1,200 字的成功只读抽检返回；普通用户对话轮仅折叠超过 3,000 字的成功只读工具返回（`read`、`bernard_artifacts`、`bernard_documents`、`bernard_chat_history`、`bernard_mem_memory` 只读操作、`tada_tasks` 只读操作、`bernard_config`），保留工具名、关键参数与简短预览，报错、图片及写操作结果不折叠。
+- **后台全局检查点**：使用面向 Bernard 长期私人助理的独立中文摘要器与消息序列化（直接通过 `@earendil-works/pi-ai` 公开接口调用当前 main 模型，不再委托 Pi 原生面向编程任务的 `SUMMARIZATION_PROMPT`）。预算按 main 模型窗口比例计算，默认 compact/keep/summary 比例为 0.48/0.12/0.037，并受可用输入与最大输出限制；软阈值触发结合 provider 真实 `ctx.getContextUsage()` 与中文感知估算，修正纯 `chars / 4` 对中文的低估；使用 `BERNARD_MAIN_*` 配置，不由独立记忆 CLI 或公共 Pi 记忆适配器接管。Bernard-mem 不负责自动压缩或启动摘要模型。
 
-候选记录已摘要原始前缀的哈希、上下文编辑/压缩版本与 firstKeptEntryId。新消息追加在边界后不使候选失效；旧记录、上下文编辑或分支发生变化则拒用。候选就绪后，在下一次 agent_before_settle 安全边界提交 Pi 原生 compaction draft，不再调用模型，也不打断当前回复；因此可能多保留一轮原上下文。切换保留边界之后的所有消息，原始会话条目不删除。失败时保留原文，短时间内不反复重试。退出时中止摘要；完整生成的候选持久保存，恢复后校验来源才能复用。
+候选记录已摘要原始前缀的哈希、作用于该前缀的编辑/压缩指纹与 firstKeptEntryId（切点之后的尾部折叠不使已就绪候选失效）；二次及以上压缩显式抽取前序检查点并与增量对话合并淘汰过时支线，同时在序列化时剥离后台审阅固定规则样板并区分用户发言与后台事件。新消息追加在边界后不使候选失效；切点前旧记录、作用于前缀的上下文编辑或新压缩发生变化则拒用。候选就绪后，在下一次 agent_before_settle 安全边界提交 Pi 原生 compaction draft，不再调用模型，也不打断当前回复；因此可能多保留一轮原上下文。切换保留边界之后的所有消息，原始会话条目不删除。失败时保留原文，短时间内不反复重试。退出时中止摘要；完整生成的候选持久保存，恢复后校验来源才能复用。
 
-Pi 1.3.0 的手动 compact 入口先中断当前操作，且在自定义摘要钩子之前受原生 keepRecentTokens 准备条件限制；本版使用官方会话边界 draft 接口，避免为插件改写用户的全局 Pi 设置。更多高并发消息源下的极端竞态仍需后续验证。session_before_compact 也可提供已就绪候选；Pi 原生窗口阈值压缩继续作为兜底，没有可用候选时走原生摘要。
+Pi 1.3.0 的手动 compact 入口先中断当前操作，且在自定义摘要钩子之前受原生 keepRecentTokens 准备条件限制；本版使用官方会话边界 draft 接口，避免为插件改写用户的全局 Pi 设置。更多高并发消息源下的极端竞态仍需后续验证。`session_before_compact` 优先交出已就绪候选；若触发手动 `/compact`、窗口阈值或溢出恢复时暂无就绪候选，则在同一钩子内同步使用上述 main 专属中文摘要器生成检查点并接管，不再回退到 Pi 原生 Coding 摘要模板，失败或中止时取消该次压缩并保留原文。
 
 检查点与长期知识分开。本版主模型或任务模型自主调用 remember 审校并沉淀知识；压缩作业本身不把摘要直接写入 Knowledge。原始对话保留在原生会话层；Bernard-mem不提供聊天原文检索。知识写入不要求来源ID或预期版本：来源可选且不校验数量、存在性、有效性或角色，事实依据由AI审校；同一id后提交的完整内容覆盖当前内容。修订编号在事务内自动递增，历史仍可查询和恢复，恢复不要求匹配当前版本。
 

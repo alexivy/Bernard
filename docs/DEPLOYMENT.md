@@ -262,7 +262,7 @@ Pi、Codex 和 Claude Code 分支经公共库访问选定记忆根；是否共�
 
 Codex 模型请求由原版运行时直接连接实例原生配置的 provider；不经过 Bernard relay，不覆盖模型地址或推断内置认证的上游。公开 `config/read` 仅解析有效集成范围和 provider 环境变量引用。Bernard 不再提供 Codex 48 MiB 模型请求拦截及请求传输统计，不保留 relay 开关或兼容路径；已有统计文件不自动删除。图片、压缩及模型传输交原生 Codex 管理；业务工具、Hook、来源、ACK 与唯一 main 审阅继续保留。具体配置见 [Codex 插件说明](../connect/codex/plugins/bernard-codex/README.md)，本机合成验证范围见 REVIEW；不代表真实账号、供应商或设备验收。
 
-Claude Code 的适配入口为 `connect/claude-code/lib/claude-executor.mjs`，执行器 ID 为 `claude-code`，原生引用为 `claude-native://<UUID>`。自有 helper 子进程使用固定官方 `@anthropic-ai/claude-agent-sdk@0.3.316` 的 query 流式输入、interrupt、getSessionMessages 和 forkSession；helper 与运行时都在实例私有环境中执行，不切换 broker 的全局 HOME。SDK 使用原生 `claude_code` preset，不替换原生模板，不传模型/provider/effort 覆盖参数。
+Claude Code 的适配入口为 `connect/claude-code/lib/claude-executor.mjs`，执行器 ID 为 `claude-code`，原生引用为 `claude-native://<UUID>`。自有 helper 子进程使用固定官方 `@anthropic-ai/claude-agent-sdk@0.3.346` 的 query 流式输入、interrupt、getSessionMessages 和 forkSession；helper 与运行时都在实例私有环境中执行，不切换 broker 的全局 HOME。SDK 使用原生 `claude_code` preset，不替换原生模板，不传模型/provider/effort 覆盖参数。
 
 运行中输入由 SDK 队列接收，原生写入或回显不等于业务完成。接收确认由公开历史查询核对输入 UUID 和完整冻结信封后保存；业务结算同时检查原生结果覆盖的输入与队列状态。查不到确定证据的已尝试输入保持待核对，不自动重送。正常业务完成后先交回原正文，在上级持久接收入口受理后才 fork 独立会话复盘；复盘失败保留已交付业务结果，提问、失败、中断不触发复盘。Claude 业务保留原生工具、Skills、MCP 和插件发现，只追加 Bernard 内部 MCP、原生提示附加与 Hook，不再读取 Pi branch 的业务能力清单。审批和澄清由宿主交互交给真实用户，未答复不自动批准；内部复盘仍单独限制工具。各原生执行器的传输保护与 Pi 图片投影不同，不声称三者完全相同。
 
@@ -391,7 +391,7 @@ main 与 Pi branch 各用独立 provider，可配置不同地址、模型、协�
 | main 对话与通知审阅 | BERNARD_MAIN_BASE_URL | BERNARD_MAIN_MODEL | BERNARD_MAIN_API | BERNARD_MAIN_API_KEY |
 | Pi branch 执行 | `config/pi-branch.json` 的 base_url | model | api | api_key |
 
-`.env` 中 `BERNARD_MAIN_*` 留空时使用公共 BERNARD_BASE_URL、BERNARD_MODEL、BERNARD_API、BERNARD_API_KEY。API 可选 `openai-responses`、`openai-completions`、`anthropic-messages`、`google-generative-ai` 或 `google-interactions`（Pi 1.9.1 Google AI Ultra 同款 Interactions 协议，使用 `POST <baseUrl>/interactions:createPerUserQuota` 并自动开启 `authHeader: true` 以 `Authorization: Bearer` 鉴权），各组可以混用。也可设置 `BERNARD_PROVIDER=google-ai-ultra` / `BERNARD_MAIN_PROVIDER=google-ai-ultra`（以及 `config/pi-branch.json` 的 `"provider": "google-ai-ultra"`）直接使用 Pi 1.9.1 内置 Google AI Ultra OAuth 登录（免填 `base_url` 与 `api_key`，可通过命令行 `start.sh [--profile <名>] --native pi -- auth login google-ai-ultra` 或在已认证的 Webchat/IM 会话内发送 `/login-google [profile]` 远程登录与续签；异地浏览器授权后复制最终 `http://127.0.0.1:<端口>/oauth2callback?...` 链接发送 `/login-google <回调链接>` 即可免重启即时生效，回调链接不会以明文保存在对话账本中；支持 `/login-google status [profile]` 与 `/login-google cancel`；所有 profile（含默认 `base`）的 Pi 运行配置与 OAuth 凭据均统一隔离在 `.bernard/pi/profiles/<名>/`，而对话会话 `.bernard/pi/sessions/`、任务库与共享记忆仍保持实例级共享；在 `config/profiles/<名>/` 中覆盖为 `google-ai-ultra` 时无需清空基础 `.env` 的 URL/Key，切回自定义提供方可留空或显式设 `custom`）。也可设置 BERNARD_MAIN_THINKING、_CONTEXT_WINDOW、_MAX_OUTPUT_TOKENS，留空继承对应公共设置。Pi branch 只从 `config/pi-branch.json` 读取，生成后不再继承 `.env`；Codex 与 Claude Code 使用各自实例原生配置；领域 Bernard 实例（`bernard:<id>`）使用其自身实例配置。配置变更后重新启动实例生效；已有 `config/.env` 不自动插入新字段，按模板补充即可。
+`.env` 中 `BERNARD_MAIN_*` 留空时使用公共 BERNARD_BASE_URL、BERNARD_MODEL、BERNARD_API、BERNARD_API_KEY。API 可选 `openai-responses`、`openai-completions`、`anthropic-messages`、`google-generative-ai` 或 `google-interactions`（Pi 1.10.0 Google AI Ultra 同款 Interactions 协议，使用 `POST <baseUrl>/interactions:createPerUserQuota` 并自动开启 `authHeader: true` 以 `Authorization: Bearer` 鉴权），各组可以混用。也可设置 `BERNARD_PROVIDER=google-ai-ultra` / `BERNARD_MAIN_PROVIDER=google-ai-ultra`（以及 `config/pi-branch.json` 的 `"provider": "google-ai-ultra"`）直接使用 Pi 1.10.0 内置 Google AI Ultra OAuth 登录（免填 `base_url` 与 `api_key`，可通过命令行 `start.sh [--profile <名>] --native pi -- auth login google-ai-ultra` 或在已认证的 Webchat/IM 会话内发送 `/login-google [profile]` 远程登录与续签；异地浏览器授权后复制最终 `http://127.0.0.1:<端口>/oauth2callback?...` 链接发送 `/login-google <回调链接>` 即可免重启即时生效，回调链接不会以明文保存在对话账本中；支持 `/login-google status [profile]` 与 `/login-google cancel`；所有 profile（含默认 `base`）的 Pi 运行配置与 OAuth 凭据均统一隔离在 `.bernard/pi/profiles/<名>/`，而对话会话 `.bernard/pi/sessions/`、任务库与共享记忆仍保持实例级共享；在 `config/profiles/<名>/` 中覆盖为 `google-ai-ultra` 时无需清空基础 `.env` 的 URL/Key，切回自定义提供方可留空或显式设 `custom`）。也可设置 BERNARD_MAIN_THINKING、_CONTEXT_WINDOW、_MAX_OUTPUT_TOKENS，留空继承对应公共设置。Pi branch 只从 `config/pi-branch.json` 读取，生成后不再继承 `.env`；Codex 与 Claude Code 使用各自实例原生配置；领域 Bernard 实例（`bernard:<id>`）使用其自身实例配置。配置变更后重新启动实例生效；已有 `config/.env` 不自动插入新字段，按模板补充即可。
 
 生成的 Pi 配置仅保存环境变量引用，API Key 留在进程环境，不把密钥正文写入 models.json。Pi 1.4 使用 `$变量名` 解析环境引用，普通变量名字符串会被当作密钥字面量。每组独立 provider 也允许使用相同模型名而连接不同服务。选定模型不存在时直接报错，不回退到其他角色模型。
 
@@ -592,7 +592,7 @@ main 会话检查点由 `core/agent/src/main-context/` 管理，只加载于唯�
 
 main 使用 `bernard_main_context` 查看状态或后台准备（status 返回当前预算）；`prepare` 异步运行，初始返回不表示摘要完成，`status` 含 `state`、`skip_reason`、`last_error`，失败保留原因和恢复提示，原始会话保留。各执行分支的 `bernard_mem_context` 只报告记忆根与复盘状态，`prepare` 明确报不支持；Codex、Claude Code 仍由原生宿主管理上下文。
 
-第三方错误标记通过自有 Pi 扩展的公开 `tool_result` 钩子补齐：识别固定版本 Subagents 0.25.0 的已知请求失败格式，不根据任意成果正文中的 error 字样判断失败。Pi 循环保护使用上文的原版 0.1.2，不再使用两批失败硬停；外部 MCP 自身返回的业务字段仍由其服务端契约决定。未修改 Pi 或第三方包，也未改变任务执行与投递职责。
+第三方错误标记通过自有 Pi 扩展的公开 `tool_result` 钩子补齐：识别固定版本 Subagents 0.26.3 的已知请求失败格式，不根据任意成果正文中的 error 字样判断失败。Pi 循环保护使用上文的原版 0.1.2，不再使用两批失败硬停；外部 MCP 自身返回的业务字段仍由其服务端契约决定。未修改 Pi 或第三方包，也未改变任务执行与投递职责。
 
 Codex适配的错误响应保留上述恢复元数据；MCP启动器区分配置、工作目录和执行阶段并输出安全的错误码。同步更新本项目Codex插件与后端源码，`backend-contract.json` 继续执行精确指纹校验；旧契约不会自动接受变更后的后端。
 

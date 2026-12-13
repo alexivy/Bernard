@@ -1,20 +1,61 @@
-import { buildSessionProjection, estimateTokens, findCutPoint, generateSummaryWithUsage,
-  type ExtensionContext, type SessionEntry } from '@earendil-works/pi-coding-agent';
+import { estimateTokens, findCutPoint,
+  type ExtensionContext, type SessionBeforeCompactEvent, type SessionEntry } from '@earendil-works/pi-coding-agent';
 import type { Usage } from '@earendil-works/pi-ai';
 import { createHash } from 'node:crypto';
 import {safeErrorText} from '../tool-errors.ts';
 import { mainContextBudget,type MainContextConfig } from './config.ts';
 import type { CheckpointStore } from './store.ts';
+import { CHECKPOINT_INSTRUCTIONS, MAIN_CHECKPOINT_FORMAT, serializeMainMessages, summarizeMainContext } from './summarizer.ts';
 
-export const CHECKPOINT_INSTRUCTIONS = `为Bernard长期私人助理整理简洁的中文会话检查点。必须保留：当前焦点和指代、用户目标及约束、已确认约定和必要理由、未决问题和AI建议、未完成承诺及事项引用、原文/知识恢复线索。
-用户目标以最近一条用户消息为准：后来的纠正覆盖之前的说法，用户撤回或否定的要求不再写进目标，只在必要时注明已撤回。
-明确区分用户已确认、AI建议、已受理和实际完成。关键纠正、日期、金额保留准确来源；没有证据不能把任务改成已完成。已存台账和知识只保留相关索引，不能将所有历史塞进摘要。保留来源消息引用，避免把推测变成长期事实。`;
+export { CHECKPOINT_INSTRUCTIONS, MAIN_CHECKPOINT_FORMAT };
 const sha=(value:unknown)=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
 export type Candidate = { prefixHash:string; editsHash:string; firstKeptEntryId:string; summary:string; usage?:Usage; created:number };
-const editsHash=(entries:SessionEntry[])=>sha(entries.filter(entry=>entry.type==='context_edit'||entry.type==='compaction'));
+const CJK_CHAR=/[\u3400-\u9fff\uf900-\ufaff\u3000-\u303f\uff00-\uffef]/g;
+const ESTIMATED_IMAGE_TOKENS=1200;
+function estimateTextTokens(text:string):number{
+  if(!text)return 0;
+  const cjk=text.match(CJK_CHAR)?.length??0;
+  return cjk+Math.ceil((text.length-cjk)/4);
+}
+function estimateContentTokens(content:unknown):number{
+  if(typeof content==='string')return estimateTextTokens(content);
+  if(!Array.isArray(content))return 0;
+  let tokens=0;
+  for(const block of content){
+    if(!block||typeof block!=='object')continue;
+    const item=block as {type?:string;text?:string;thinking?:string;name?:string;arguments?:unknown};
+    if(item.type==='text'&&typeof item.text==='string')tokens+=estimateTextTokens(item.text);
+    else if(item.type==='thinking'&&typeof item.thinking==='string')tokens+=estimateTextTokens(item.thinking);
+    else if(item.type==='toolCall')tokens+=estimateTextTokens(String(item.name||''))+estimateTextTokens(JSON.stringify(item.arguments??{}));
+    else if(item.type==='image')tokens+=ESTIMATED_IMAGE_TOKENS;
+  }
+  return tokens;
+}
+export function estimateMainMessageTokens(message:unknown):number{
+  if(!message||typeof message!=='object')return 0;
+  const m=message as Record<string,unknown>;
+  if(m.role==='system'){
+    let tokens=estimateContentTokens(m.content);
+    if(m.sections&&typeof m.sections==='object'){
+      for(const section of Object.values(m.sections as Record<string,unknown>)){
+        if(typeof section==='string')tokens+=estimateTextTokens(section);
+      }
+    }
+    if(m.toolsAdded)tokens+=estimateTextTokens(JSON.stringify(m.toolsAdded));
+    return tokens;
+  }
+  if(m.role==='user'||m.role==='assistant'||m.role==='custom'||m.role==='toolResult')return estimateContentTokens(m.content);
+  if(m.role==='compactionSummary'||m.role==='branchSummary')return estimateTextTokens(String(m.summary||''));
+  if(m.role==='bashExecution'&&m.excludeFromContext!==true)return estimateTextTokens(String(m.command||''))+estimateTextTokens(String(m.output||''));
+  return estimateTokens(message as Parameters<typeof estimateTokens>[0]);
+}
+const prefixEditsHash=(entries:SessionEntry[],cutIndex:number)=>{
+  const prefixIds=new Set(entries.slice(0,cutIndex).map(entry=>entry.id));
+  return sha(entries.filter(entry=>entry.type==='compaction'||(entry.type==='context_edit'&&prefixIds.has(entry.targetId))));
+};
 export function candidateMatches(candidate:Candidate, entries:SessionEntry[]) {
   const index=entries.findIndex(entry=>entry.id===candidate.firstKeptEntryId);
-  return index>0 && sha(entries.slice(0,index))===candidate.prefixHash && editsHash(entries)===candidate.editsHash;
+  return index>0 && sha(entries.slice(0,index))===candidate.prefixHash && prefixEditsHash(entries,index)===candidate.editsHash;
 }
 export class Checkpoints {
   private candidate?:Candidate;
@@ -33,7 +74,7 @@ export class Checkpoints {
     return candidateMatches(candidate,entries);
   }
   private details(candidate:Candidate){
-    return {main_context:true,prefixHash:candidate.prefixHash,sourceCut:candidate.firstKeptEntryId};
+    return {main_context:true,format:MAIN_CHECKPOINT_FORMAT,prefixHash:candidate.prefixHash,sourceCut:candidate.firstKeptEntryId};
   }
   get status(){return {preparing:!!this.preparing,ready:!!this.candidate,applying:this.applying,
     state:this.closed?'closed':this.applying?'applying':this.preparing?'preparing':this.candidate?'ready':this.lastError?'failed':this.skipReason?'skipped':'idle',
@@ -51,9 +92,12 @@ export class Checkpoints {
     if(this.closed)return skip('CHECKPOINT_CLOSED');
     if(this.preparing||this.applying)return;
     if(!ctx.model)return skip('CHECKPOINT_MODEL_UNAVAILABLE');
-    const entries=ctx.sessionManager.buildContextEntries();
-    const messages=ctx.sessionManager.buildSessionProjection().messages;
-    const tokens=messages.reduce((total,message)=>total+estimateTokens(message),0);
+    const projection=ctx.sessionManager.buildSessionProjection();
+    const entries=projection.entries.map(item=>item.sourceEntry);
+    const messages=projection.messages;
+    const estimated=messages.reduce((total,message)=>total+estimateMainMessageTokens(message),0);
+    const reported=typeof ctx.getContextUsage==='function'?ctx.getContextUsage()?.tokens:null;
+    const tokens=typeof reported==='number'&&Number.isFinite(reported)&&reported>0?Math.max(reported,estimated):estimated;
     const budget=mainContextBudget(this.config,ctx.model,ctx.getSystemPrompt().length);
     if(!force&&(tokens<budget.soft||budget.soft<=budget.keep))return skip('CHECKPOINT_BELOW_THRESHOLD');
     if(!force&&Date.now()-this.failedAt<30000)return skip('CHECKPOINT_FAILURE_COOLDOWN');
@@ -61,13 +105,14 @@ export class Checkpoints {
     if(this.candidate&&this.matches(this.candidate,raw))return;
     const cut=findCutPoint(entries,0,entries.length,budget.keep).firstKeptEntryIndex;
     if(cut<=0||cut>=entries.length)return skip('CHECKPOINT_NOT_ENOUGH_HISTORY');
-    const prefix=entries.slice(0,cut);
-    const toSummarize=buildSessionProjection(prefix).messages;
-    if(!toSummarize.length)return skip('CHECKPOINT_NO_MESSAGES');
+    const prefixProjected=projection.entries.slice(0,cut);
+    const previousSummary=prefixProjected[0]?.sourceEntry.type==='compaction'?prefixProjected[0].sourceEntry.summary:undefined;
+    const toSummarize=prefixProjected.flatMap(item=>item.messages).filter(message=>message.role!=='system'&&message.role!=='compactionSummary');
+    if(!toSummarize.length||!serializeMainMessages(toSummarize).trim())return skip('CHECKPOINT_NO_MESSAGES');
     const firstKeptEntryId=entries[cut].id;
     const rawCut=raw.findIndex(entry=>entry.id===firstKeptEntryId);
     if(rawCut<=0)return skip('CHECKPOINT_SOURCE_CHANGED');
-    const prefixHash=sha(raw.slice(0,rawCut));const sourceEdits=editsHash(raw);
+    const prefixHash=sha(raw.slice(0,rawCut));const sourceEdits=prefixEditsHash(raw,rawCut);
     const generation=++this.generation;
     this.aborter=new AbortController();
     this.lastError=undefined;this.skipReason=undefined;
@@ -75,16 +120,23 @@ export class Checkpoints {
       const auth=await ctx.modelRegistry.getApiKeyAndHeaders(ctx.model!);
       if(!auth.ok)throw new Error(auth.error);
       const headers=Object.fromEntries(Object.entries(auth.headers||{}).filter((v):v is [string,string]=>typeof v[1]==='string'));
-      // Pi 1.4 ignores reserveTokens for summaries. Bound only this isolated
-      // summary model; never mutate the user's main/worker model configuration.
+      // Bound only this isolated summary model; never mutate the user's main/worker model configuration.
       const summaryModel={...ctx.model!,maxTokens:budget.summary};
-      const result=await generateSummaryWithUsage(toSummarize,summaryModel,budget.summary,auth.apiKey,headers,
-        this.aborter!.signal,CHECKPOINT_INSTRUCTIONS,undefined,'low',undefined,undefined,{enabled:false,maxRetries:0,baseDelayMs:0},undefined,ctx.sessionManager.getSessionId());
+      const result=await summarizeMainContext({
+        messages:toSummarize,
+        previousSummary,
+        model:summaryModel,
+        apiKey:auth.apiKey,
+        headers,
+        signal:this.aborter!.signal,
+        thinkingLevel:'low',
+        retry:{enabled:false,maxRetries:0,baseDelayMs:0},
+        sessionId:ctx.sessionManager.getSessionId(),
+      });
       if(this.closed||generation!==this.generation)return;
-      if(!result.text.trim()||result.text.length>40000)throw new Error('候选检查点为空或过长');
       const candidate:Candidate={prefixHash,editsHash:sourceEdits,firstKeptEntryId,summary:result.text,usage:result.usage,created:Date.now()};
       this.store.checkpoint(ctx.sessionManager.getSessionId(),candidate);
-      this.store.metric({kind:'checkpoint_prepared',tokensBefore:tokens,usage:result.usage});
+      this.store.metric({kind:'checkpoint_prepared',format:MAIN_CHECKPOINT_FORMAT,tokensBefore:tokens,usage:result.usage});
       this.candidate=candidate;
     })().catch(error=>this.failed(error,ctx))
       .finally(()=>{this.preparing=undefined;this.aborter=undefined;});
@@ -110,12 +162,52 @@ export class Checkpoints {
     }
     this.applying=false;
   }
-  hook(ctx:ExtensionContext) {
-    const branch=ctx.sessionManager.getBranch();
-    if(!this.candidate||!this.matches(this.candidate,branch))return;
-    return {compaction:{summary:this.candidate.summary,firstKeptEntryId:this.candidate.firstKeptEntryId,
-      tokensBefore:ctx.sessionManager.buildSessionProjection().messages.reduce((n,m)=>n+estimateTokens(m),0),usage:this.candidate.usage,
-      details:this.details(this.candidate)}};
+  async hook(event:SessionBeforeCompactEvent,ctx:ExtensionContext) {
+    const branch=event.branchEntries||ctx.sessionManager.getBranch();
+    if(this.candidate&&this.matches(this.candidate,branch)){
+      const tokensBefore=event.preparation?.tokensBefore
+        ??ctx.sessionManager.buildSessionProjection().messages.reduce((n,m)=>n+estimateTokens(m),0);
+      return {compaction:{summary:this.candidate.summary,firstKeptEntryId:this.candidate.firstKeptEntryId,
+        tokensBefore,usage:this.candidate.usage,details:this.details(this.candidate)}};
+    }
+    if(this.closed||!ctx.model||!event.preparation)return {cancel:true};
+    if(event.signal?.aborted)return {cancel:true};
+    // Abort any stale background draft before running a synchronous fallback compaction.
+    this.generation++;
+    this.aborter?.abort();
+    try{
+      const auth=await ctx.modelRegistry.getApiKeyAndHeaders(ctx.model);
+      if(!auth.ok)throw new Error(auth.error);
+      const headers=Object.fromEntries(Object.entries(auth.headers||{}).filter((v):v is [string,string]=>typeof v[1]==='string'));
+      const budget=mainContextBudget(this.config,ctx.model,ctx.getSystemPrompt().length);
+      const summaryModel={...ctx.model,maxTokens:budget.summary};
+      const result=await summarizeMainContext({
+        messages:event.preparation.messagesToSummarize,
+        turnPrefixMessages:event.preparation.turnPrefixMessages,
+        previousSummary:event.preparation.previousSummary,
+        customInstructions:event.customInstructions,
+        model:summaryModel,
+        apiKey:auth.apiKey,
+        headers,
+        signal:event.signal,
+        thinkingLevel:'low',
+        retry:{enabled:true,maxRetries:2,baseDelayMs:1000},
+        sessionId:ctx.sessionManager.getSessionId(),
+      });
+      this.candidate=undefined;
+      this.store.checkpoint(ctx.sessionManager.getSessionId(),null);
+      this.store.metric({kind:'checkpoint_fallback_compact',format:MAIN_CHECKPOINT_FORMAT,reason:event.reason,tokensBefore:event.preparation.tokensBefore,usage:result.usage});
+      return {compaction:{
+        summary:result.text,
+        firstKeptEntryId:event.preparation.firstKeptEntryId,
+        tokensBefore:event.preparation.tokensBefore,
+        usage:result.usage,
+        details:{main_context:true,format:MAIN_CHECKPOINT_FORMAT,source:'session_before_compact',reason:event.reason},
+      }};
+    }catch(error){
+      if(!event.signal?.aborted)this.failed(error,ctx);
+      return {cancel:true};
+    }
   }
   async close(){this.closed=true;this.generation++;this.aborter?.abort();await this.preparing;}
 }

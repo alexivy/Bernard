@@ -3,6 +3,7 @@ import { Type } from 'typebox';
 import { defineTool,type ExtensionAPI,type ExtensionContext,type ExtensionFactory } from '@earendil-works/pi-coding-agent';
 import { mainContextConfig,mainContextBudget,type MainContextConfig } from './config.ts';
 import { Checkpoints } from './checkpoint.ts';
+import { foldSettledTurn } from './fold.ts';
 import { CheckpointStore } from './store.ts';
 import { toolFailure } from '../tool-errors.ts';
 import { reportCheckpoint } from '../main-telemetry-bus.ts';
@@ -32,10 +33,12 @@ export function createMainContext(options:{stateRoot:string|((cwd:string)=>strin
     });
     pi.on('agent_before_settle',(event,context)=>{
       if(event.entries.some(entry=>entry.type==='context_edit'||entry.type==='compaction'))return;
+      const edits=foldSettledTurn(event,context);
       const draft=checkpoints?.draft(context);
-      if(draft)return {entries:[...event.entries,draft]};
+      const appended=[...edits,...(draft?[draft]:[])];
+      if(appended.length)return {entries:[...event.entries,...appended]};
     });
-    pi.on('session_before_compact',(_event,context)=>checkpoints?.hook(context));
+    pi.on('session_before_compact',(event,context)=>checkpoints?.hook(event,context));
     pi.registerTool(defineTool({name:'bernard_main_context',label:'main上下文',description:'查看main会话检查点状态或在后台准备候选摘要；prepare不阻塞等待摘要完成。',
       parameters:Type.Object({op:Type.Union([Type.Literal('status'),Type.Literal('prepare')])}),
       async execute(_id,p){try{

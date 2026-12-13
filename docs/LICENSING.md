@@ -6,7 +6,7 @@
 | --- | --- | --- |
 | 原版 pi-connect | 固定归档作为外部依赖安装；旧本地分叉已删除 | 安装及再分发时核对并保留原版对应许可；移除本地副本不消除依赖许可义务 |
 | Pi 本体与原版插件 | 作为固定 npm 依赖安装，源码分发不包含其代码 | 安装及再分发时遵循对应包许可；历史核心补丁不分发 |
-| Claude Agent SDK | 固定 npm 依赖 `@anthropic-ai/claude-agent-sdk@0.3.316`；包声明 `SEE LICENSE IN README.md`，README 指向 Anthropic Commercial Terms | 遵循官方包及其捆绑运行时条款，不将其视为 Bernard 自有源码或统一开源许可 |
+| Claude Agent SDK | 固定 npm 依赖 `@anthropic-ai/claude-agent-sdk@0.3.346`；包声明 `SEE LICENSE IN README.md`，README 指向 Anthropic Commercial Terms | 遵循官方包及其捆绑运行时条款，不将其视为 Bernard 自有源码或统一开源许可 |
 | 其他自维护模块、集成与 Bernard-mem 兼容规则模板 | 未发现明确的统一授权文本 | 由权利人确认可授权范围并选定许可证 |
 
 第三方运行依赖仍受各自许可约束，顶层表格不是完整传递依赖清单。本轮仅本地检查，没有联网补取文件，也没有为任何权利人擅自签发许可。

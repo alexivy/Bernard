@@ -1,6 +1,6 @@
 # Bernard 0.7.3
 
-Pi 1.9.1 的任务与记忆调度组件。集成入口为 runtime/extension.ts，broker 入口为 runtime/broker.ts，由根目录 start.sh 统一启动；platform/termux 下提供平台专用服务包装。src/bernard.ts 和 bin 下的命令是独立 CLI 入口，不能与同一实例的 broker 叠加启动。
+Pi 1.10.0 的任务与记忆调度组件。集成入口为 runtime/extension.ts，broker 入口为 runtime/broker.ts，由根目录 start.sh 统一启动；platform/termux 下提供平台专用服务包装。src/bernard.ts 和 bin 下的命令是独立 CLI 入口，不能与同一实例的 broker 叠加启动。
 
 任务读取的 `result` 仅返回真实成果正文，没有成果时保持 `null`；失败诊断在 `error`。分页仅针对成果正文。任务目录的 `summary` 是展示摘要，可能来自错误，不能作为成果或成功凭据。broker 与独立 CLI 使用同一读取规则；调用方应按 `status`、`error` 与 `result` 分别判断，不再依赖错误冒充 `result` 的旧行为。此调整不改写历史任务。
 

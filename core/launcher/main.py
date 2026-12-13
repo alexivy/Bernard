@@ -30,8 +30,8 @@ from urllib.parse import urlsplit
 
 SOURCE = Path(__file__).resolve().parents[2]
 PLUGIN_VERSIONS = {
-    '@earendil-works/pi-coding-agent': '1.9.1',
-    '@tintinweb/pi-subagents': '0.25.0',
+    '@earendil-works/pi-coding-agent': '1.10.0',
+    '@tintinweb/pi-subagents': '0.26.3',
     'pi-openai-toolkit': '0.25.2',
     'pi-death-loop-guard': '0.1.2',
 }

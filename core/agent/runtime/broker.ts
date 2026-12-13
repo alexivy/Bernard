@@ -358,7 +358,7 @@ async function api(data:any){
  }
  if(data.op==='execution_tool_finished'){executionContexts.toolFinished(data.execution,String(data.receipt));return {recorded:true};}
  if(data.op==='dispatch_policy')return {...controller.executionPolicy(),specialists:controller.specialists(),native_options:controller.nativeOptionDescriptions()};
- if(data.op==='health')return {ready:true,instance_id:instanceId,upstream_enabled:upstream.enabled(),host_activity:activity.status(),pi:'1.9.1',model:`${provider}/${modelId}`,tasks:store.count(),
+ if(data.op==='health')return {ready:true,instance_id:instanceId,upstream_enabled:upstream.enabled(),host_activity:activity.status(),pi:'1.10.0',model:`${provider}/${modelId}`,tasks:store.count(),
   executor:executionPolicy.default_executor,optional_executors:executionPolicy.allowed_branch_executors.filter((x:string)=>x!==executionPolicy.default_executor),
   branch_instances:executor.specialists(),max_active_branches:config.maxConcurrent,occupied_slots:controller.occupiedSlots,
   waiting_new_branches:controller.waitingNewBranches,waiting_admission_operations:controller.pendingOperations};

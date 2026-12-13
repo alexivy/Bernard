@@ -2,7 +2,7 @@
   "packages": [
     "~/src/bernard/core/agent",
     {
-      "source": "npm:@tintinweb/pi-subagents@0.25.0"
+      "source": "npm:@tintinweb/pi-subagents@0.26.3"
     },
     {
       "source": "npm:pi-openai-toolkit@0.25.2",

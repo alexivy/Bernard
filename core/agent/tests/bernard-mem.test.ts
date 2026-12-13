@@ -148,8 +148,16 @@ test('background main compaction preserves messages arriving while a candidate i
   const session=await open(cwd,server.baseUrl,[createBernardMem({root:join(cwd,'memory')}),createMainContext({stateRoot:join(cwd,'state'),softRatio:.01,keepRatio:.001,summaryRatio:.004})]);
   try{
     const original='项目Bernard代号Phantom，预算10000。'+ '讨论背景'.repeat(1800);
-    await session.prompt(original);await until(()=>summaryStarted);
-    assert.equal(server.requests.find(p=>rawText(p).includes('为Bernard长期私人助理整理简洁的中文会话检查点'))?.max_output_tokens,512);
+    await session.prompt(original);
+    await session.prompt('先把前文背景整理一下。'+'后续讨论'.repeat(200));
+    await until(()=>summaryStarted);
+    const summaryReq=server.requests.find(p=>rawText(p).includes('为Bernard长期私人助理整理简洁的中文会话检查点'));
+    assert.equal(summaryReq?.max_output_tokens,512);
+    const summaryPayload=JSON.stringify(summaryReq);
+    assert.match(summaryPayload,/项目Bernard代号Phantom，预算10000/);
+    assert.ok(!summaryPayload.includes('Use this EXACT format:'));
+    assert.ok(!summaryPayload.includes('Preserve exact file paths'));
+    assert.ok(!summaryPayload.includes('## Next Steps'));
     await session.prompt('纠正：预算改成5000，标记KITE-NEW，其他要求保留。');
     const store=new CheckpointStore(join(cwd,'state','main-context.sqlite'));
     try{await until(()=>!!store.checkpoint(session.sessionId));}finally{store.close();}

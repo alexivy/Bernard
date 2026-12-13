@@ -1,6 +1,6 @@
 # Bernard 的 Pi 插件配置
 
-Bernard 目标宿主为 Pi 1.9.1。三个第三方插件均通过固定版本安装，不在仓库中保留源码（原 `@bacnh85/pi-a2a` 已退役下线，当前版本不内置 A2A 支持）。图片上下文和完整请求预检由 Bernard 自己的 Pi Guard 扩展负责。不要把全局 Pi 的版本或配置视为本工程的已验收环境。
+Bernard 目标宿主为 Pi 1.10.0。三个第三方插件均通过固定版本安装，不在仓库中保留源码（原 `@bacnh85/pi-a2a` 已退役下线，当前版本不内置 A2A 支持）。图片上下文和完整请求预检由 Bernard 自己的 Pi Guard 扩展负责。不要把全局 Pi 的版本或配置视为本工程的已验收环境。
 
 工具参数结构显式使用 `typebox@1.3.27`，不依赖 Pi 扩展加载器对 `pi-ai` 的兼容导出，使 broker 和独立 SDK 入口使用相同的公开导入。Pi 1.5 使用 `pi-schema` 验证工具参数；普通 JSON Schema/MCP 参数也会做类型转换，原生执行权限及宿主能力仍由 Bernard 适配器在准入前严格校验。
 
@@ -14,7 +14,7 @@ Connect 已按用户 2026-10-29 最新要求改用未修改的原版。固定提
 
 | 插件 | 固定版本 | 用途 | 源码管理 |
 | --- | --- | --- | --- |
-| `@tintinweb/pi-subagents` | `0.25.0` | Bernard 持久执行分支，直接调用 AgentManager | npm 安装，移除 vendor 副本 |
+| `@tintinweb/pi-subagents` | `0.26.3` | Bernard 持久执行分支，直接调用 AgentManager | npm 安装，移除 vendor 副本 |
 | `pi-openai-toolkit` | `0.25.2` 原版 | 仅加载 Responses WebSocket 模块 | npm 安装，移除 vendor 修改版 |
 | `pi-death-loop-guard` | `0.1.2` 原版 | Pi 角色的连续重复调用保护 | npm 安装，无本地补丁 |
 
