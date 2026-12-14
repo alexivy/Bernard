@@ -4,7 +4,6 @@ import {withHostActivity,type HostActivity} from './host-activity.ts';
 export type Frame=Record<string,any>;
 export type MainPiObservation={correlation_id:string;phase:string;state:string;elapsed_ms:number};
 const observationPrefix='[BERNARD_OBSERVATION]';
-const telemetryPrefix='[BERNARD_MAIN_TELEMETRY]';
 function childObservation(value:unknown):MainPiObservation|undefined{
  if(!value||typeof value!=='object'||Array.isArray(value))return;
  const event=value as Record<string,unknown>;
@@ -36,7 +35,7 @@ export class MainPi implements MainRunner {
  private active?:ActiveRun;
  private closing=false;
  private scope='default';
- private options:{command:string[];cwd:string;env:NodeJS.ProcessEnv;resume:(scope:string)=>string|undefined;save:(scope:string,state:Frame)=>void;select?:(scope:string)=>void;acceptTimeoutMs?:number;maintenanceTimeoutMs?:number;retireTimeoutMs?:number;observe?:(event:MainPiObservation)=>void;telemetryLine?:(line:string)=>void;activity?:HostActivity};
+ private options:{command:string[];cwd:string;env:NodeJS.ProcessEnv;resume:(scope:string)=>string|undefined;save:(scope:string,state:Frame)=>void;select?:(scope:string)=>void;acceptTimeoutMs?:number;maintenanceTimeoutMs?:number;retireTimeoutMs?:number;observe?:(event:MainPiObservation)=>void;activity?:HostActivity};
  constructor(options:MainPi['options']){this.options=options;}
  private emitObservation(event:MainPiObservation){try{this.options.observe?.(event);}catch{}}
  private observe(phase:string,state='ok',active=this.active){
@@ -62,7 +61,6 @@ export class MainPi implements MainRunner {
    child.stderr.on('data',chunk=>{
     stderr+=chunk;if(stderr.length>64*1024)stderr=stderr.slice(-64*1024);
     for(let end;(end=stderr.indexOf('\n'))>=0;){const line=stderr.slice(0,end);stderr=stderr.slice(end+1);
-     if(this.options.telemetryLine&&line.startsWith(telemetryPrefix)){try{this.options.telemetryLine(line);}catch{}continue;}
      if(!line.startsWith(observationPrefix))continue;
      try{const event=childObservation(JSON.parse(line.slice(observationPrefix.length)));if(event)this.emitObservation(event);}catch{}
     }

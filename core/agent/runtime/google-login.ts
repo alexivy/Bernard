@@ -1,15 +1,14 @@
 import {spawn,type ChildProcess} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
-import {existsSync,lstatSync,mkdirSync,readFileSync,realpathSync} from 'node:fs';
+import {existsSync,lstatSync,mkdirSync,readFileSync,statSync} from 'node:fs';
 import {dirname,join,resolve} from 'node:path';
 import {createInterface} from 'node:readline';
 import {fileURLToPath} from 'node:url';
 import {applyNodeLLMProxyEnv,validateLLMProxy} from '../../dependencies/model-proxy.mjs';
-import {BASE_PROFILE} from './profile-switch.ts';
+import {parseNativeEnv} from './native-environment.mjs';
+import {BASE_PROFILE,PROFILE_NAME,profileExistsOnDisk,readCurrentProfileName,readJsonObject} from './profile-utils.ts';
 
-const PROFILE_NAME=/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
 const GOOGLE_AI_ULTRA_PROVIDER='google-ai-ultra';
-const MAX_ENV_BYTES=1024*1024;
 const MAX_AUTH_BYTES=1024*1024;
 const DEFAULT_LOGIN_TTL_MS=10*60*1000;
 const DEFAULT_STARTUP_TIMEOUT_MS=15*1000;
@@ -143,93 +142,16 @@ export function parseGoogleLoginCommand(text:string):GoogleLoginCommand|undefine
  return {kind:'invalid',message:USAGE};
 }
 
-function readSafeJson(filename:string,maxBytes=MAX_AUTH_BYTES):Record<string,any>|undefined{
+function readEnvFile(filename:string):Record<string,string>|undefined{
  if(!existsSync(filename))return undefined;
- try{
-  const info=lstatSync(filename);
-  if(info.isSymbolicLink()||!info.isFile()||info.nlink!==1||info.size>maxBytes)return undefined;
-  const parsed=JSON.parse(readFileSync(filename,'utf8'));
-  return parsed&&typeof parsed==='object'&&!Array.isArray(parsed)?parsed:undefined;
- }catch{return undefined;}
-}
-
-function readCurrentProfileName(root:string,state:string):string{
- const fromEnv=process.env.BERNARD_ACTIVE_PROFILE?.trim();
- if(fromEnv&&PROFILE_NAME.test(fromEnv))return fromEnv;
- const projected=readSafeJson(join(state,'active-profile.json'),65536);
- if(typeof projected?.active_profile==='string'&&PROFILE_NAME.test(projected.active_profile))return projected.active_profile;
- const file=join(root,'config','active-profile');
- if(existsSync(file)){
-  try{
-   const info=lstatSync(file);
-   if(!info.isSymbolicLink()&&info.isFile()&&info.size<=256){
-    const raw=readFileSync(file,'utf8').trim();
-    if(raw&&PROFILE_NAME.test(raw))return raw;
-   }
-  }catch{}
- }
- return BASE_PROFILE;
-}
-
-function profileExistsOnDisk(root:string,name:string):boolean{
- if(name===BASE_PROFILE)return true;
- if(!PROFILE_NAME.test(name))return false;
- const parent=join(root,'config','profiles');
- const dir=join(parent,name);
- if(!existsSync(dir))return false;
- try{
-  if(lstatSync(parent).isSymbolicLink())return false;
-  const info=lstatSync(dir);
-  if(info.isSymbolicLink()||!info.isDirectory())return false;
-  return realpathSync(dir)===join(realpathSync(parent),name);
- }catch{return false;}
-}
-
-function parseEnvContent(content:string):Record<string,string>{
- const values:Record<string,string>={};
- const lines=content.replace(/^\ufeff/,'').split(/\r?\n/);
- for(let index=0;index<lines.length;index++){
-  const line=lines[index].trim();
-  if(!line||line.startsWith('#'))continue;
-  const match=/^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/.exec(line);
-  if(!match)throw new Error(`.env 第 ${index+1} 行格式错误`);
-  const key=match[1];
-  let value=match[2];
-  if(value.startsWith('"')){
-   try{
-    const parsed=JSON.parse(value);
-    if(typeof parsed!=='string')throw new Error();
-    value=parsed;
-   }catch{
-    throw new Error(`.env 第 ${index+1} 行双引号未正确闭合`);
-   }
-  }else if(value.startsWith("'")){
-   if(value.length<2||!value.endsWith("'"))throw new Error(`.env 第 ${index+1} 行单引号未正确闭合`);
-   value=value.slice(1,-1);
-  }else{
-   value=value.split(/\s+#/,1)[0].trim();
-  }
-  values[key]=value;
- }
- return values;
-}
-
-function readSafeEnvFile(filename:string):Record<string,string>|undefined{
- if(!existsSync(filename))return undefined;
- const info=lstatSync(filename);
- if(info.isSymbolicLink()||!info.isFile()||info.nlink!==1||info.size>MAX_ENV_BYTES){
-  throw new Error('环境配置文件必须是至多 1MiB 的独立普通文件');
- }
- return parseEnvContent(readFileSync(filename,'utf8'));
+ return parseNativeEnv(readFileSync(filename,'utf8'));
 }
 
 function resolveProfileProxy(root:string,targetProfile:string,activeProfile:string):string{
- const baseFile=join(root,'config','.env');
- const baseValues=readSafeEnvFile(baseFile);
+ const baseValues=readEnvFile(join(root,'config','.env'));
  let merged:Record<string,string>|undefined=baseValues?{...baseValues}:undefined;
  if(targetProfile!==BASE_PROFILE){
-  const overlayFile=join(root,'config','profiles',targetProfile,'.env');
-  const overlayValues=readSafeEnvFile(overlayFile);
+  const overlayValues=readEnvFile(join(root,'config','profiles',targetProfile,'.env'));
   if(overlayValues)merged={...(merged||{}),...overlayValues};
  }
  const rawProxy=merged!==undefined
@@ -240,24 +162,10 @@ function resolveProfileProxy(root:string,targetProfile:string,activeProfile:stri
 
 function resolveProfileAuthPath(root:string,targetProfile:string,ensureDir:boolean):string{
  if(!PROFILE_NAME.test(targetProfile))throw new Error('配置预设名称无效');
- const bernardDir=join(root,'.bernard');
- const piDir=join(bernardDir,'pi');
- const profilesDir=join(piDir,'profiles');
- const profileDir=join(profilesDir,targetProfile);
+ const profileDir=join(root,'.bernard','pi','profiles',targetProfile);
+ if(ensureDir)mkdirSync(profileDir,{recursive:true,mode:0o700});
  const authPath=join(profileDir,'auth.json');
- const dirs=[bernardDir,piDir,profilesDir,profileDir];
- for(const dir of dirs){
-  if(existsSync(dir)){
-   const info=lstatSync(dir);
-   if(info.isSymbolicLink()||!info.isDirectory())throw new Error('Pi 凭据目录路径无效（不允许符号链接）');
-  }else if(ensureDir){
-   mkdirSync(dir,{recursive:true,mode:0o700});
-  }
- }
- if(existsSync(authPath)){
-  const info=lstatSync(authPath);
-  if(info.isSymbolicLink()||!info.isFile()||info.nlink!==1)throw new Error('Pi 凭据文件无效（必须是实例内独立普通文件）');
- }
+ if(existsSync(authPath)&&lstatSync(authPath).isSymbolicLink())throw new Error('Pi 凭据文件无效（不允许符号链接）');
  return authPath;
 }
 
@@ -272,12 +180,6 @@ function formatLocalTime(timestampMs:number):string{
  return `${date.getFullYear()}-${pad(date.getMonth()+1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())} (${tz})`;
 }
 
-function hasValidDpopKey(value:unknown):boolean{
- if(!value||typeof value!=='object'||Array.isArray(value))return false;
- const key=value as Record<string,unknown>;
- return ['kty','crv','x','y','d'].every(field=>typeof key[field]==='string'&&String(key[field]).length>0);
-}
-
 function describeAuthStatus(authPath:string,targetProfile:string,activeProfile:string,nowMs:number,pendingHere:boolean):string{
  const activeTag=targetProfile===activeProfile?'（当前激活）':'';
  const pendingLine=pendingHere?'\n• 登录会话：当前有进行中的登录等待回调（可粘贴回调链接或发送 `/login-google cancel` 取消）':'';
@@ -286,17 +188,14 @@ function describeAuthStatus(authPath:string,targetProfile:string,activeProfile:s
  }
  let mtimeMs=0;
  try{
-  const info=lstatSync(authPath);
-  if(info.isSymbolicLink()||!info.isFile()||info.nlink!==1){
-   return `Google AI Ultra 登录状态（profile: ${targetProfile}${activeTag}）：凭据文件异常（非独立普通文件）。${pendingLine}`;
-  }
-  mtimeMs=info.mtimeMs;
+  if(lstatSync(authPath).isSymbolicLink())return `Google AI Ultra 登录状态（profile: ${targetProfile}${activeTag}）：凭据文件异常（不允许符号链接）。${pendingLine}`;
+  mtimeMs=statSync(authPath).mtimeMs;
  }catch{
   return `Google AI Ultra 登录状态（profile: ${targetProfile}${activeTag}）：无法读取凭据文件状态。${pendingLine}`;
  }
- const data=readSafeJson(authPath,MAX_AUTH_BYTES);
+ const data=readJsonObject(authPath,MAX_AUTH_BYTES);
  const cred=data?.[GOOGLE_AI_ULTRA_PROVIDER];
- if(!cred||typeof cred!=='object'||cred.type!=='oauth'||typeof cred.access!=='string'||!cred.access||typeof cred.refresh!=='string'||!cred.refresh||!hasValidDpopKey(cred.dpopKey)){
+ if(!cred||typeof cred!=='object'||cred.type!=='oauth'||typeof cred.access!=='string'||!cred.access||typeof cred.refresh!=='string'||!cred.refresh){
   return `Google AI Ultra 登录状态（profile: ${targetProfile}${activeTag}）：未登录（或缺少有效 OAuth 凭据）\n• 发送 \`/login-google${targetProfile===activeProfile?'':' '+targetProfile}\` 可重新登录。${pendingLine}`;
  }
  const expires=typeof cred.expires==='number'&&Number.isFinite(cred.expires)?cred.expires:undefined;

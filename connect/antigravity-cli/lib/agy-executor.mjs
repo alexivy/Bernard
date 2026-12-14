@@ -12,9 +12,9 @@ import {deliveryText} from '../../../core/agent/runtime/team-receiver.ts';
 import {pendingBranchDeliveries,bindBranchDeliveries,resumeWaitingReply} from '../../../core/agent/runtime/branch-delivery.ts';
 import {sameWorkOrigin} from '../../../core/agent/runtime/work-orders.ts';
 import {instanceContext} from '../../../core/agent/src/instance-context.ts';
-import {readNativeExecutorOptions,readTaskNativeExecutorOptions,bindNativeExecutorOptions,getBoundNativeExecutorOptions,getPriorBoundNativeOptionKeys} from '../../../core/agent/runtime/native-execution-options.mjs';
+import {readNativeExecutorOptions,readTaskNativeExecutorOptions,bindNativeExecutorOptions,getBoundNativeExecutorOptions} from '../../../core/agent/runtime/native-execution-options.mjs';
 import {nativeInteraction} from './native-interaction.mjs';
-import {agyModes,validateAgyNativeOptions,validateAgyTaskNativeOptions,taskNativeOptionsDescription,resolveNativeOptions,validateNativeOptionTransition} from './native-options.mjs';
+import {validateAgyNativeOptions,validateAgyTaskNativeOptions,taskNativeOptionsDescription,resolveNativeOptions} from './native-options.mjs';
 import {assertUuid,readTranscriptExcerpt} from './transcript.mjs';
 
 const id='antigravity-cli',prefix='agy-native://';
@@ -148,15 +148,6 @@ export function createAgyExecutor({store,config,state=join(config.stateRoot,'..'
       const entry=live.get(job.id);
       return entry?{...entry.nativeStatus,pending_interactions:entry.interactionAborts.size,...(entry.review?{review:entry.review}:{})}:undefined;
     },
-    async setMode(job,mode){
-      const entry=live.get(job.id);
-      if(!entry||entry.job.revision!==job.revision||entry.phase!=='business')throw Error('agy_live_session_required');
-      if(!agyModes.has(mode))throw Error('agy_mode_invalid');
-      if(mode==='bypass'&&entry.nativeOptions.allowDangerouslySkipPermissions!==true)throw Error('agy_bypass_capability_required');
-      const result=await entry.client.request('setMode',{mode});
-      entry.nativeStatus.mode=mode;
-      return result;
-    },
     beginBatch:deliveries=>({deliveries,groups:new Map()}),
     async inspectDelivery(d,batch){
       if(!d.target_session||d.target_session.startsWith(prefix+'pending/'))return;
@@ -229,9 +220,9 @@ export function createAgyExecutor({store,config,state=join(config.stateRoot,'..'
       saveContext(entry);
       try{
         adapter.validate(job);mkdirSync(job.cwd,{recursive:true,mode:0o700});mkdirSync(output,{recursive:true,mode:0o700});
-        const bound=getBoundNativeExecutorOptions(store,job,id),context={hasSession:!!job.session_file,priorOptionKeys:getPriorBoundNativeOptionKeys(store,job,id)};
-        entry.nativeOptions=bound?validateNativeOptionTransition(bound,context):
-          bindNativeExecutorOptions(store,job,id,resolveNativeOptions(readNativeExecutorOptions(config.cwd,id),readTaskNativeExecutorOptions(store,job),context));
+        const bound=getBoundNativeExecutorOptions(store,job,id);
+        entry.nativeOptions=bound?validateAgyNativeOptions(bound):
+          bindNativeExecutorOptions(store,job,id,resolveNativeOptions(readNativeExecutorOptions(config.cwd,id),readTaskNativeExecutorOptions(store,job)));
         entry.sessionId=job.session_file?parseAgySession(job.session_file):undefined;
         entry.nativeRef=entry.sessionId?prefix+entry.sessionId:undefined;
         entry.recorded=!!job.session_file;
@@ -474,7 +465,7 @@ export function createAgyExecutor({store,config,state=join(config.stateRoot,'..'
           }});
           await untilStopped(Promise.race([reviewClient.start(),reviewed]),signal);checkReview();
           const reviewApproved=tools.definitions('review').map(tool=>tool.name);
-          const reviewInstructions='你正在执行 Bernard 隔离只读复盘。仅允许使用 bernard_branch 提供的知识与已验证工具管理接口；如需查阅本次业务对话记录，可调用 bernard_review_read(path="@transcript") 分页读取。禁止调用任何其他原生文件、终端或联网工具。';
+          const reviewInstructions='你正在执行 Bernard 隔离只读复盘。仅允许使用 bernard_branch 提供的只读共享记忆检索与复盘文件读取接口；如需查阅本次业务对话记录，可调用 bernard_review_read(path="@transcript") 分页读取。不直接写入记忆库或磁盘，最终输出面向 main 的复盘/总结/记忆候选报告（无可沉淀候选时仅回复 NO_REVIEW_CANDIDATES）。';
           // Live agy acp does not implement session/fork (-32601); run an isolated
           // read-only ACP session bound only to review MCP tools.
           const reviewNativeOptions=entry.nativeOptions?.allowSharedOsKeyring===true?{allowSharedOsKeyring:true}:{};
@@ -489,6 +480,7 @@ export function createAgyExecutor({store,config,state=join(config.stateRoot,'..'
           entry.review.last_result={subtype:completed.subtype,is_error:!!completed.is_error};
           if(completed.is_error||completed.subtype!=='success')throw Error(`Antigravity CLI复盘未正常完成（subtype=${completed.subtype||'unknown'}）`);
           entry.review.state='completed';
+          return typeof completed.result==='string'?completed.result.trim():undefined;
         }catch(error){
           entry.review.state=signal.aborted?'aborted':'failed';entry.review.last_error=safeError(reviewError||error);
           throw Error(entry.review.last_error);

@@ -1,7 +1,7 @@
 import { createElement, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ChatClient, ChatState, DocumentCatalogItem, HtmlArtifact, StaticNode } from './client.mjs';
 import { MarkdownMessage } from './markdown';
-import { HtmlArtifactPreview, LocalHtmlPreview } from './html-artifact';
+import { LocalHtmlPreview } from './html-artifact';
 import { navigationBlockReason } from './navigation-guard.mjs';
 export { navigationBlockReason } from './navigation-guard.mjs';
 
@@ -10,7 +10,7 @@ export function Icon({name}:{name:string}){return <svg className="icon" viewBox=
 
 const staticTags=new Set('h1 h2 h3 h4 h5 h6 p div section article main header footer aside blockquote ul ol li dl dt dd table caption thead tbody tfoot tr th td pre code kbd samp em strong b i s del u small sup sub span hr br'.split(' '));
 function StaticHtml({artifact}:{artifact:HtmlArtifact}){let remaining=4096;function render(node:StaticNode,index:number,depth=0):React.ReactNode{if(--remaining<0||depth>48)return null;if(typeof node==='string')return node;if(!node||!staticTags.has(node.tag)||!Array.isArray(node.children))return null;return createElement(node.tag,{key:index},node.tag==='br'||node.tag==='hr'?undefined:node.children.map((child,position)=>render(child,position,depth+1)));}const body=artifact.staticBody,nodes=Array.isArray(body?.nodes)?body.nodes:[];return <>{!nodes.length?<p role="status">没有可安全显示的正文，可下载此版本。</p>:<div className="static-plan markdown-content">{nodes.map((node,index)=>render(node,index))}</div>}{body?.limited&&<p className="static-plan-note">静态查看，交互不可用</p>}</>;}
-function HtmlPlan({artifact,client}:{artifact:HtmlArtifact;client:ChatClient}){return <>{artifact.localPreview?<LocalHtmlPreview artifact={artifact}/>:<StaticHtml artifact={artifact}/>} {artifact.preview==='available'&&<details className="explicit-preview"><summary>联网预览选项</summary><HtmlArtifactPreview artifact={artifact} client={client}/></details>}</>;}
+function HtmlPlan({artifact}:{artifact:HtmlArtifact;client?:ChatClient}){return artifact.localPreview?<LocalHtmlPreview artifact={artifact}/>:<StaticHtml artifact={artifact}/>;}
 export function handleLibraryEscape(event:Pick<KeyboardEvent,'key'|'isComposing'|'defaultPrevented'|'preventDefault'>,closeLibrary:()=>void){if(event.key!=='Escape'||event.isComposing||event.defaultPrevented)return;event.preventDefault();closeLibrary();}
 
 function referencedAssets(body:string){return [...new Set([...body.matchAll(/!\[[^\]]*\]\(asset:([0-9a-f-]{36})\)/g)].map(match=>match[1]))].sort();}

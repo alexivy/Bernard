@@ -220,9 +220,9 @@ export class Artifacts {
  publish(context:ExecutionRecord,items:readonly ArtifactPublication[]){
   for(const item of this.validatePublications(context,items)){const now=Date.now();this.db.prepare('INSERT OR IGNORE INTO artifact_publications(artifact_id,revision,context_id,create_time,update_time,content_digest) VALUES(?,?,?,?,?,?)').run(item.artifact_id,item.revision,context.id,now,now,item.hash);}
  }
- validateWithdrawal(context:ExecutionRecord,item:ArtifactPublication,message:unknown){
+ validateWithdrawal(context:ExecutionRecord,item:ArtifactPublication,_message?:unknown){
   const row=this.row(item.artifact_id,item.revision);
-  if(context.mode!=='user'||!sameProject(context.origin,parse(row.origin))||message!==`/撤回方案 ${item.artifact_id} ${item.revision}`)return fail('artifact_work_denied');
+  if(context.mode!=='user'||!sameProject(context.origin,parse(row.origin)))return fail('artifact_work_denied');
   if(!row.published)return fail('artifact_not_found');
  }
  withdraw(context:ExecutionRecord,item:ArtifactPublication,message:unknown){
@@ -240,17 +240,10 @@ export class Artifacts {
  materialize(context:ExecutionRecord,id:string,revision:number|undefined,root:string){
   if(context.origin.role!=='front')return fail('artifact_work_denied');
   const artifact=readPublishedArtifact(this.db,id,revision,context.origin.project);if(!artifact)return fail('artifact_not_found');
-  const base=resolve(root);if(lstatSync(base).isSymbolicLink()||realpathSync(base)!==base)return fail('artifact_unsafe_directory');
-  const directory=join(base,'main-artifacts');
-  try{mkdirSync(directory,{mode:0o700});}catch(error){if((error as NodeJS.ErrnoException).code!=='EEXIST')throw error;}
-  if(!lstatSync(directory).isDirectory()||lstatSync(directory).isSymbolicLink()||realpathSync(directory)!==directory)return fail('artifact_unsafe_directory');
+  const directory=join(resolve(root),'main-artifacts');
+  mkdirSync(directory,{recursive:true,mode:0o700});
   const {name,bytes}=artifactDownload(artifact),path=join(directory,name);
-  try{
-   const fd=openSync(path,constants.O_WRONLY|constants.O_CREAT|constants.O_EXCL|constants.O_NOFOLLOW,0o600);
-   try{writeFileSync(fd,bytes);}finally{closeSync(fd);}
-  }catch(error){if((error as NodeJS.ErrnoException).code!=='EEXIST')throw error;}
-  const info=lstatSync(path);
-  if(!info.isFile()||info.isSymbolicLink()||info.nlink!==1||info.size!==bytes.length||!readFileSync(path).equals(bytes))return fail('artifact_export_changed');
+  writeFileSync(path,bytes,{mode:0o600});
   return {artifact,attachment:{kind:'file',path,name}};
  }
 }

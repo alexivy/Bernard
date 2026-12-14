@@ -2,9 +2,8 @@ const object=value=>value!==null&&typeof value==='object'&&!Array.isArray(value)
 export const agyModes=new Set(['default','auto','accept-edits','plan','bypass']);
 const hostKeys=new Set(['mode','sandbox','allowDangerouslySkipPermissions','allowSharedOsKeyring','allowTaskPermissionOverrides']);
 const taskKeys=new Set(['mode','sandbox']);
-const permissionKeys=['mode','sandbox'];
 
-export const taskNativeOptionsDescription='任务native_options支持mode:"plan"|"default"|"auto"|"accept-edits"|"bypass"及sandbox(boolean)；bypass须宿主预先授权allowDangerouslySkipPermissions:true，改变sandbox或非plan/bypass模式须宿主预先授权allowTaskPermissionOverrides:true，任务不能授予宿主能力开关；历史版本已显式选过的权限维度续办时不得省略。';
+export const taskNativeOptionsDescription='任务native_options支持mode:"plan"|"default"|"auto"|"accept-edits"|"bypass"及sandbox(boolean)；bypass须宿主预先授权allowDangerouslySkipPermissions:true，改变sandbox或非plan/bypass模式须宿主预先授权allowTaskPermissionOverrides:true，任务不能授予宿主能力开关。';
 
 export function validateAgyNativeOptions(value={}){
   if(!object(value)||Object.keys(value).some(key=>!hostKeys.has(key)))throw Error('agy_native_options_invalid');
@@ -24,25 +23,10 @@ export function validateAgyTaskNativeOptions(value={}){
   return structuredClone(value);
 }
 
-/** A resumed session whose earlier version explicitly chose mode or sandbox
- * must choose it again, so a resumed native session never silently inherits
- * an old permission dimension. */
-export function validateNativeOptionTransition(nextOptions,context={}){
-  const next=validateAgyNativeOptions(nextOptions);
-  if(context.hasSession){
-    for(const key of permissionKeys){
-      if(context.priorOptionKeys?.includes(key)&&!Object.hasOwn(next,key)){
-        throw Error('agy_task_permission_selection_required');
-      }
-    }
-  }
-  return next;
-}
-
 /** Host options carry capability flags; the task can pick plan or authorized
  * bypass, and may override sandbox or other modes only when host sets
  * allowTaskPermissionOverrides:true. */
-export function resolveNativeOptions(hostOptions={},taskOptions={},context={}){
+export function resolveNativeOptions(hostOptions={},taskOptions={}){
   const host=validateAgyNativeOptions(hostOptions),task=validateAgyTaskNativeOptions(taskOptions);
   if(task.mode==='bypass'&&host.allowDangerouslySkipPermissions!==true)throw Error('agy_bypass_capability_required');
   if(Object.hasOwn(task,'mode')&&task.mode!=='plan'&&task.mode!=='bypass'&&(!Object.hasOwn(host,'mode')||task.mode!==host.mode)&&host.allowTaskPermissionOverrides!==true){
@@ -51,7 +35,7 @@ export function resolveNativeOptions(hostOptions={},taskOptions={},context={}){
   if(Object.hasOwn(task,'sandbox')&&(!Object.hasOwn(host,'sandbox')||task.sandbox!==host.sandbox)&&host.allowTaskPermissionOverrides!==true){
     throw Error('agy_task_permission_capability_required');
   }
-  return validateNativeOptionTransition({...host,...task},context);
+  return validateAgyNativeOptions({...host,...task});
 }
 
 export const validateNativeOptions=validateAgyNativeOptions;

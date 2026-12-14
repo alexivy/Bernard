@@ -773,23 +773,10 @@ export function createChatClient(options = {}) {
     removeReadingSelection(){if(state.unsettledSend)return false;emit({readingReferenceEnabled:false,draftSnapshotCandidate:null});return true;},
     includeReadingSelection(){emit({readingReferenceEnabled:true});},
     toggleReadingReference(){emit({readingReferenceEnabled:!state.readingReferenceEnabled});},
-    async prepareArtifactPreview(id, revision, mode) {
-      const data = await request(`/api/artifacts/${encodeURIComponent(id)}/preview?revision=${revision}`, {
-        method: 'POST', headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ acknowledgePublic: true, mode }),
-      });
-      const action = new URL(data.action);
-      if (!/^[0-9a-f]{40}$/.test(data.id) || !/^[0-9a-f]{64}$/.test(data.code) || !Number.isSafeInteger(data.expires)
-        || action.protocol !== 'https:' || !action.hostname.startsWith(data.id + '.') || action.pathname !== '/_bernard_preview/launch'
-        || action.username || action.password || action.search || action.hash) throw new ChatApiError('预览许可响应格式无效');
-      return { id: data.id, code: data.code, action: action.href, expires: data.expires };
-    },
-    async artifactPreviewStatus(id, revision, grant) {
-      return request(`/api/artifacts/${encodeURIComponent(id)}/preview/${encodeURIComponent(grant)}?revision=${revision}`);
-    },
     closeArtifact() {
       artifactViewVersion++;
-      if(accessArtifact)scheduleArtifactCheck(accessArtifact);
+      clearTimeout(accessTimer);
+      accessArtifact = null;
       emit({readerOpen:false,artifactLoading:false,document:null,artifact:null,activeSelection:null,editorSession:null,draftSnapshotCandidate:null,latestArtifact:null});
     },
     async retryArtifact() {

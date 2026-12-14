@@ -58,8 +58,9 @@ export function branchToolGuard(mode,approvedTools=[],state={businessActive:true
     // provenance when deciding: an MCP tool with that name is not the builtin.
     const internalMessage=input.tool_name==='SendMessage'&&!input.mcp_server;
     if(!internalMessage&&directMessageDelivery(name,args)||/(?:^|__)tada_tasks$/i.test(name)||/^(?:SendUserMessage|SendUserFile|PushNotification)$/.test(name))reason='分支只交内部结果，不直接外发Web/IM或递归创建Bernard任务。';
-    if(mode==='review'&&!/^(?:ToolSearch|bernard_mem_memory|bernard_mem_context|bernard_review_read|bernard_verified_tool)$/.test(name))reason='隔离复盘只允许知识与已验证工具管理。';
-    if(mode==='review'&&name==='bernard_mem_memory'&&['restore','delete','delete_topic','replace_topic'].includes(args.op))reason='隔离复盘不执行历史恢复、删除或 Topic 替换维护操作。';
+    if(name==='bernard_mem_memory'&&!['topics','search','read','revisions'].includes(String(args.op)))reason='当前分支共享记忆只读，仅允许 topics/search/read/revisions；待沉淀候选请交由 main 写入。';
+    if(name==='bernard_mem_context'||name==='bernard_verified_tool')reason='当前分支共享记忆只读，不开放上下文统计或工具目录写入。';
+    if(mode==='review'&&!/^(?:ToolSearch|bernard_mem_memory|bernard_review_read)$/.test(name))reason='隔离只读复盘仅允许检索共享记忆与读取复盘文件，请输出复盘报告交由 main 处理。';
     // Like Codex businessActive: once the business turn settles or pauses, a
     // still-running native subagent cannot keep acting on the task.
     if(mode!=='review'&&state.businessActive===false)reason='Bernard业务轮次已经结束或暂停；此工具调用未执行。';

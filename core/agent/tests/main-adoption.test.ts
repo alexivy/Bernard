@@ -1,27 +1,10 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtempSync,mkdirSync,writeFileSync} from 'node:fs';
+import {mkdtempSync,writeFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
-import {createHash} from 'node:crypto';
-import {previousMainSession,scopedPreviousMainSession,createMainService,writeMainObservation} from '../runtime/main-service.ts';
+import {createMainService,writeMainObservation} from '../runtime/main-service.ts';
 import {DatabaseSync} from 'node:sqlite';
-
-test('adoption uses the persisted owner main rather than the newest native session',()=>{
- const root=mkdtempSync(join(tmpdir(),'main-adoption-')),id='00000000-0000-4000-8000-000000000001';
- mkdirSync(join(root,'.bernard/connect/sessions'),{recursive:true});mkdirSync(join(root,'.bernard/pi/sessions'),{recursive:true});
- const name='bernard_'+createHash('sha256').update(root).digest('hex').slice(0,8)+'.json';
- writeFileSync(join(root,'.bernard/connect/sessions',name),JSON.stringify({active_session:{'feishu:owner':'s1'},sessions:{s1:{agent_session_id:id}}}));
- const native=join(root,'.bernard/pi/sessions','old_'+id+'.jsonl');
- writeFileSync(native,JSON.stringify({type:'session',id})+'\n');
- writeFileSync(join(root,'.bernard/pi/sessions','new_00000000-0000-4000-8000-000000000002.jsonl'),JSON.stringify({type:'session',id:'00000000-0000-4000-8000-000000000002'})+'\n');
- assert.equal(previousMainSession(root,'feishu:owner'),native);
- assert.equal(scopedPreviousMainSession(root,'feishu:owner'),native);
- assert.equal(previousMainSession(root,'other-owner'),undefined);
- writeFileSync(native,JSON.stringify({type:'session',id,version:3})+'\n'+JSON.stringify({type:'custom',id:'legacy-private',parentId:null,customType:'bernard-main-private-turn',data:{userEntryId:'legacy-user'}})+'\n');
- assert.equal(scopedPreviousMainSession(root,'feishu:owner'),undefined);
- writeFileSync(native,JSON.stringify({type:'session',id:'different'})+'\n');assert.throws(()=>previousMainSession(root,'feishu:owner'),/mismatch/);
-});
 
 test('production main observations contain only correlation, phase, state, and elapsed duration',()=>{
  const lines:string[]=[];writeMainObservation({correlation_id:'run-1',phase:'agent_settled',state:'settled',elapsed_ms:12},line=>{lines.push(line);});

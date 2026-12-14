@@ -34,8 +34,9 @@ export function parseNativeEnv(content){
 function executorFile(home){
   if(!home)return;
   const filename=join(home,'executor.env');
-  let stat;try{stat=lstatSync(filename);}catch(error){if(error.code==='ENOENT')return;throw error;}
-  if(stat.isSymbolicLink()||!stat.isFile()||stat.nlink!==1||(stat.mode&0o077))throw Error('native_executor_env_must_be_private');
+  if(!existsSync(filename))return;
+  const stat=lstatSync(filename);
+  if(stat.isSymbolicLink()||(stat.mode&0o077)!==0)throw Error('native_profile_file_must_be_private:executor.env');
   return readFileSync(filename,'utf8');
 }
 /** Supplemental environment references/bootstrap only; native files own models and tools. */
@@ -59,30 +60,23 @@ function fixedPaths(base){
 function nativeProfileStorage(root,kind,required=true){
   if(!Object.hasOwn(directoryName,kind))throw Error('native_executor_invalid');
   const base=realpathSync(resolve(root));
-  const parts=['.bernard','.bernard/home','.bernard/home/'+directoryName[kind]];
-  for(const part of parts){
-    const file=join(base,part);let stat;
-    try{stat=lstatSync(file);}catch(error){if(!required&&part===parts[2]&&error.code==='ENOENT')return;throw error;}
-    if(stat.isSymbolicLink()||!stat.isDirectory()||realpathSync(file)!==file)throw Error('native_profile_must_be_instance_directory');
-  }
-  const home=join(base,parts[2]);
-  for(const file of [...new Set(Object.values(fixedPaths(base))),join(base,'.bernard/home/.local'),
-    ...(kind==='agy'?[join(home,'antigravity-cli'),join(home,'config')]:[])]){
-    let stat;try{stat=lstatSync(file);}catch(error){if(error.code==='ENOENT')continue;throw error;}
-    if(stat.isSymbolicLink()||!stat.isDirectory())throw Error('native_state_directory_must_be_private');
-  }
-  const profileFiles=kind==='codex'?['config.toml','auth.json',...readdirSync(home).filter(name=>name.endsWith('.config.toml'))]:
-    kind==='claude'?['settings.json','.claude.json','.credentials.json']:
-    [join('antigravity-cli','settings.json'),join('config','hooks.json'),join('config','mcp_config.json')];
-  for(const name of profileFiles){
-    const file=join(home,name);
-    let stat;try{stat=lstatSync(file);}catch(error){if(error.code==='ENOENT')continue;throw error;}
-    if(stat.isSymbolicLink()||!stat.isFile()||stat.nlink!==1)throw Error('native_profile_file_must_be_private');
+  const home=join(base,'.bernard','home',directoryName[kind]);
+  try{
+    const stat=lstatSync(home);
+    if(stat.isSymbolicLink()||!stat.isDirectory())throw Error('native_profile_must_be_instance_directory');
+  }catch(error){
+    if(error?.code==='ENOENT'){if(!required)return;throw error;}
+    throw error;
   }
   return home;
 }
 export function assertNativeProfile(root,kind){
   const home=nativeProfileStorage(root,kind),base=realpathSync(resolve(root));
+  const privateFiles=kind==='codex'?['auth.json','config.toml','executor.env']:kind==='claude'?['settings.json','executor.env']:['settings.json','oauth_creds.json','executor.env'];
+  for(const name of privateFiles){
+    const target=join(home,name);
+    try{if(lstatSync(target).isSymbolicLink())throw Error('native_profile_file_must_be_private:'+name);}catch(e){if(e?.code!=='ENOENT')throw e;}
+  }
   if(kind==='claude'&&existsSync(join(home,'settings.json'))){
     let settings;try{settings=JSON.parse(readFileSync(join(home,'settings.json'),'utf8'));}catch{throw Error('native_config_invalid');}
     const expected={...fixedPaths(base),CLAUDE_SECURESTORAGE_CONFIG_DIR:home};

@@ -364,8 +364,8 @@ export function createBernardBranchExecutor(options:BernardBranchExecutorOptions
        const polled=await branchRpc<{events:BranchUpstreamEvent[];latest_seq:number}>(entry.transport.socket,{
         op:'branch_poll_events',version:BRANCH_PROTOCOL_VERSION,token:token(),
         parent_instance_id:parentInstanceId,parent_task_id:job.id,parent_revision:revision,
-        after_seq:run.lastSeq,limit:50,
-       },15000,run.abort.signal);
+        after_seq:run.lastSeq,limit:50,wait_ms:10000,
+       },20000,run.abort.signal);
        for(const event of polled.events||[]){
         run.lastSeq=Math.max(run.lastSeq,event.seq);
         store.db.prepare('UPDATE bernard_branch_runs SET last_event_seq=? WHERE task_id=? AND revision=?').run(run.lastSeq,job.id,revision);
@@ -410,12 +410,14 @@ export function createBernardBranchExecutor(options:BernardBranchExecutorOptions
          throw Error(err);
         }
        }
-       await new Promise<void>(resolve=>{
-        const timer=setTimeout(resolve,pollMs);
-        timer.unref();
-        const onAbort=()=>{clearTimeout(timer);resolve();};
-        run.abort.signal.addEventListener('abort',onAbort,{once:true});
-       });
+       if(!polled.events?.length&&pollMs>0){
+        await new Promise<void>(resolve=>{
+         const timer=setTimeout(resolve,Math.min(pollMs,50));
+         timer.unref();
+         const onAbort=()=>{clearTimeout(timer);resolve();};
+         run.abort.signal.addEventListener('abort',onAbort,{once:true});
+        });
+       }
       }
       throw Error('bernard_instance_aborted');
      }finally{

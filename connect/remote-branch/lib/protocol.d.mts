@@ -1,5 +1,6 @@
 export const REMOTE_BRANCH_PROTOCOL_VERSION: 1;
 export const PHASE1_SUPPORTED_EXECUTORS: readonly string[];
+export const SUPPORTED_REMOTE_EXECUTORS: readonly string[];
 export type RemoteRunnerEntry = {
   id: string;
   enabled: boolean;
@@ -11,6 +12,7 @@ export type RemoteRunnerEntry = {
   executors: string[];
   workspaces: string[];
   max_inflight: number;
+  memory_read?: boolean;
 };
 export function workIdFor(parentInstanceId: string, taskId: string): string;
 export function formatRemoteExecutorId(runnerId: string, executor: string): string;

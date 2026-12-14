@@ -95,10 +95,6 @@ export function createChatClient(options?: {
   refreshArtifact(): Promise<void>; retryArtifact(): Promise<void>; closeArtifact(): void; showArtifacts():boolean;
   authorizeArtifactDownload(id:string,revision:number):Promise<boolean>;
   removeReadingSelection():boolean;includeReadingSelection():void;toggleReadingReference():void; hideArtifactData():void;
-  prepareArtifactPreview(id: string, revision: number, mode: 'embed'|'page'): Promise<PreviewLaunch>;
-  artifactPreviewStatus(id: string, revision: number, grant: string): Promise<{
-    state:'issued'|'waiting'|'served'|'unsafe'|'expired';expires?:number;
-  }>;
   readingSnapshot(): ReadingSelection | undefined;
   cancelRun(requestId: string): Promise<boolean>; retry(message: ChatMessage): Promise<boolean>;
 };

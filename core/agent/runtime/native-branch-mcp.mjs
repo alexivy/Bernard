@@ -1,4 +1,4 @@
-import { existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { nativeLaunch } from '../../../connect/codex/plugins/bernard-codex/lib/native-launch.mjs';
@@ -23,10 +23,6 @@ function resolveInstanceFile(base, defaultRel, overrideValue) {
       }
     }
     return undefined;
-  }
-  const info = lstatSync(target);
-  if (info.isSymbolicLink() || !info.isFile() || info.nlink !== 1) {
-    throw Error('native_branch_mcp_config_must_be_private');
   }
   const realTarget = realpathSync(target);
   if (override) {

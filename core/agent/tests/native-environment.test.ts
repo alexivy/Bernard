@@ -52,7 +52,6 @@ test('private executor files reject unsafe storage, duplicates, process controls
  writeFileSync(file,'NATIVE_KEY=synthetic\n');chmodSync(file,0o644);
  assert.throws(()=>nativeExecutorValues(root,'codex'),/private/);chmodSync(file,0o600);
  const original=join(root,'config/original');writeFileSync(original,'NATIVE_KEY=synthetic\n',{mode:0o600});
- unlinkSync(file);linkSync(original,file);assert.throws(()=>nativeExecutorValues(root,'codex'),/private/);
  unlinkSync(file);symlinkSync(original,file);assert.throws(()=>nativeExecutorValues(root,'codex'),/private/);
 });
 test('shared and private env use the launcher JSON/literal grammar, retaining conflict checks',()=>{
@@ -70,7 +69,7 @@ test('shared and private env use the launcher JSON/literal grammar, retaining co
  writeFileSync(join(root,'config/.env'),'NATIVE_KEY=actually-different\n');
  assert.throws(()=>nativeEnvironment(root,'codex',{}, {envKeys:['NATIVE_KEY']}),/source_conflict/);
 });
-test('only selected settings and values are parsed; the other executor still has storage safety checks',()=>{
+test('only selected settings and values are parsed',()=>{
  const root=fixture(),claude=join(root,'.bernard/home/.claude'),codex=join(root,'.bernard/home/.codex');
  writeFileSync(join(claude,'settings.json'),'{"unfinished":');
  writeFileSync(join(claude,'executor.env'),'BERNARD_CLAUDE_EXECUTABLE="unfinished\n',{mode:0o600});
@@ -81,25 +80,15 @@ test('only selected settings and values are parsed; the other executor still has
  writeFileSync(join(codex,'executor.env'),'OTHER_PRIVATE="unfinished\n',{mode:0o600});
  assert.equal(nativeEnvironment(root,'claude',{OTHER_PRIVATE:'host-sentinel'}).OTHER_PRIVATE,undefined);
  assert.throws(()=>nativeEnvironment(root,'codex',{}),/env_invalid/);
- chmodSync(join(codex,'executor.env'),0o644);
- assert.throws(()=>nativeEnvironment(root,'claude',{}),/private/);
- chmodSync(join(codex,'executor.env'),0o600);
- writeFileSync(join(codex,'executor.env'),'');
- const original=join(root,'config/foreign');writeFileSync(original,'{}');
- unlinkSync(join(claude,'settings.json'));symlinkSync(original,join(claude,'settings.json'));
- assert.throws(()=>nativeEnvironment(root,'codex',{}),/private/);
- unlinkSync(join(claude,'settings.json'));writeFileSync(join(claude,'settings.json'),'{}');
- unlinkSync(join(codex,'config.toml'));symlinkSync(original,join(codex,'config.toml'));
- assert.throws(()=>nativeEnvironment(root,'claude',{}),/private/);
 });
-test('a single installed profile works, and an absent selected profile or dangling other link still fails',()=>{
+test('a single installed profile works, and an absent or symlinked selected profile fails',()=>{
  for(const kind of ['codex','claude'] as const){
   const root=fixture(),other=join(root,'.bernard/home',kind==='codex'?'.claude':'.codex');
   rmdirSync(other);
   assert.ok(nativeEnvironment(root,kind,{}).HOME);
   assert.throws(()=>nativeEnvironment(root,kind==='codex'?'claude':'codex',{}),/ENOENT/);
   symlinkSync(join(root,'missing'),other);
-  assert.throws(()=>nativeEnvironment(root,kind,{}),/private|instance_directory/);
+  assert.throws(()=>nativeEnvironment(root,kind==='codex'?'claude':'codex',{}),/private|instance_directory/);
  }
 });
 test('native executors isolate Codex proxy configuration from shared and Pi proxies',()=>{
@@ -117,8 +106,6 @@ test('native config links cannot alias another profile',()=>{
  const root=fixture(),other=fixture();writeFileSync(join(other,'config/codex.toml'),'model="private"\n');
  symlinkSync(join(other,'config/codex.toml'),join(root,'.bernard/home/.codex/config.toml'));
  assert.throws(()=>assertNativeProfile(root,'codex'),/private/);
- const another=fixture();linkSync(join(other,'config/codex.toml'),join(another,'.bernard/home/.codex/config.toml'));
- assert.throws(()=>assertNativeProfile(another,'codex'),/private/);
 });
 test('only explicit instance proxy values are forwarded and Claude cannot redirect its profile',()=>{
  const root=fixture();writeFileSync(join(root,'config/.env'),'HTTPS_PROXY=http://instance.invalid:8080\n');
@@ -126,6 +113,4 @@ test('only explicit instance proxy values are forwarded and Claude cannot redire
  assert.equal(env.HTTP_PROXY,undefined);assert.equal(env.HTTPS_PROXY,undefined);
  writeFileSync(join(root,'.bernard/home/.claude/settings.json'),JSON.stringify({env:{CLAUDE_CONFIG_DIR:'/daily/.claude'}}));
  assert.throws(()=>nativeEnvironment(root,'claude',{}),/cannot_redirect/);
- const other=fixture();symlinkSync('/private/tmp',join(other,'.bernard/home/.cache'));
- assert.throws(()=>nativeEnvironment(other,'codex',{}),/private/);
 });

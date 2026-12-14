@@ -10,7 +10,7 @@ import { MemoryStore,sha,type MemoryWrite } from '@bernard/mem';
 import { candidateMatches,type Candidate } from '../src/main-context/checkpoint.ts';
 import { createMainContext } from '../src/main-context/index.ts';
 import { CheckpointStore } from '../src/main-context/store.ts';
-import { createBernardMem,BERNARD_MEM_TOOLS } from '../src/bernard-mem/index.ts';
+import { createBernardMem,BERNARD_MEM_TOOLS,BERNARD_MEM_READONLY_TOOLS } from '../src/bernard-mem/index.ts';
 import bernard from '../src/bernard.ts';
 import { fakeResponses,type Payload } from './fake-responses.ts';
 
@@ -208,7 +208,8 @@ test('Bernard direct dispatch creates multiple tasks and reopens completed branc
     const main=server.requests.find(p=>p.model==='mock-main')!;
     assert.equal(JSON.stringify(main.tools).includes('"task_id"'),true);
     const worker=server.requests.find(p=>p.model==='mock-worker')!;
-    for(const name of ['read','write','edit','bash','grep','find','ls',...BERNARD_MEM_TOOLS])assert.ok(worker.tools?.some(tool=>tool.name===name),name);
+    for(const name of ['read','write','edit','bash','grep','find','ls',...BERNARD_MEM_READONLY_TOOLS])assert.ok(worker.tools?.some(tool=>tool.name===name),name);
+    assert.equal(worker.tools?.some(tool=>tool.name==='bernard_mem_context'),false);
     const directory=createHash('sha256').update(session.sessionId).digest('hex').slice(0,24);
     const database=new DatabaseSync(join(cwd,'.bernard','pi',directory,'tasks.sqlite'));
     const before=database.prepare('SELECT id,session_file FROM tasks ORDER BY id').all();

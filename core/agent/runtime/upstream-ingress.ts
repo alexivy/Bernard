@@ -66,6 +66,14 @@ export class UpstreamIngress {
  private main?:MainIngress;
  private artifacts?:Artifacts;
  private parentGrants=new Map<string,ParentGrant>();
+ private eventWaiters=new Map<string,Set<()=>void>>();
+
+ private wakeEventWaiters(workId:string){
+  const set=this.eventWaiters.get(workId);
+  if(!set)return;
+  this.eventWaiters.delete(workId);
+  for(const fn of set)fn();
+ }
 
  constructor(options:{store:TaskStore;stateDir:string;memoryRoot:string;token?:string;instanceId?:string}){
   this.store=options.store;
@@ -253,7 +261,7 @@ export class UpstreamIngress {
 
  emitEvent(workId:string,parentRevision:number,eventId:string,kind:BranchUpstreamEventKind,payload:Record<string,unknown>):BranchUpstreamEvent{
   const now=Date.now(),serialized=JSON.stringify(payload);
-  return transaction(this.store.db,()=>{
+  const event=transaction(this.store.db,()=>{
    const existing=this.store.db.prepare('SELECT * FROM upstream_events WHERE event_id=?').get(eventId);
    if(existing){
     if(String(existing.payload)!==serialized||String(existing.kind)!==kind)throw Error('upstream_event_conflict');
@@ -263,6 +271,8 @@ export class UpstreamIngress {
     .run(workId,parentRevision,eventId,kind,serialized,now);
    return {seq:Number(inserted.lastInsertRowid),event_id:eventId,work_id:workId,parent_revision:parentRevision,kind,payload,created:now};
   });
+  this.wakeEventWaiters(workId);
+  return event;
  }
 
  /** Parent-side helper: issue a scoped read-only grant for child instances to fetch materials & frozen context resources. */
@@ -567,7 +577,19 @@ export class UpstreamIngress {
   if(data.op==='branch_poll_events'){
    const afterSeq=Math.max(0,Number(data.after_seq)||0);
    const limit=Math.min(100,Math.max(1,Number(data.limit)||50));
-   const rows=this.store.db.prepare('SELECT * FROM upstream_events WHERE work_id=? AND seq>? ORDER BY seq ASC LIMIT ?').all(workId,afterSeq,limit);
+   const waitMs=Math.min(15000,Math.max(0,Number(data.wait_ms)||0));
+   const readRows=()=>this.store.db.prepare('SELECT * FROM upstream_events WHERE work_id=? AND seq>? ORDER BY seq ASC LIMIT ?').all(workId,afterSeq,limit);
+   let rows=readRows();
+   if(!rows.length&&waitMs>0){
+    await new Promise<void>(resolve=>{
+     let set=this.eventWaiters.get(workId);
+     if(!set){set=new Set();this.eventWaiters.set(workId,set);}
+     const done=()=>{clearTimeout(timer);set!.delete(done);if(!set!.size)this.eventWaiters.delete(workId);resolve();};
+     const timer=setTimeout(done,waitMs);timer.unref?.();
+     set.add(done);
+    });
+    rows=readRows();
+   }
    const events:BranchUpstreamEvent[]=rows.map(r=>({
     seq:Number(r.seq),event_id:String(r.event_id),work_id:String(r.work_id),
     parent_revision:Number(r.parent_revision),kind:String(r.kind) as BranchUpstreamEventKind,

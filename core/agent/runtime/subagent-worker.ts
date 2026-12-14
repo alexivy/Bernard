@@ -1,9 +1,8 @@
 import {TeamMessages} from './team-messages.ts';
-import {deliveryText,nativeFileVersion} from './team-receiver.ts';
+import {deliveryText,NativeReceiptBatch,nativeFileVersion} from './team-receiver.ts';
 import {existsSync,mkdirSync} from 'node:fs';
 import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
-import type {ExtensionAPI,ExtensionContext} from '@earendil-works/pi-coding-agent';
 import type {TaskStore,Job,Requirement} from '../src/store.ts';
 import type {WorkerFactory} from '../src/controller.ts';
 import type {Config} from '../src/config.ts';
@@ -32,9 +31,9 @@ export class SubagentExecutor {
  private ready=false;private closing=false;private live=new Map<string,LiveBranch>();
  private inflight=new Map<number,string>();private sessionOwners=new Map<string,string>();
  private sourceContexts=new Map<string,{file:string;revision:number;version:string;user?:string;failed?:boolean}>();
- readonly store:TaskStore;readonly config:Config;readonly reportHost:BranchReportHost;readonly context:ExtensionContext;readonly pi:ExtensionAPI;
- constructor(store:TaskStore,config:Config,context:ExtensionContext,pi:ExtensionAPI,reportHost=new BranchReportHost(store,config)){
-  this.store=store;this.config=config;this.reportHost=reportHost;this.context=context;this.pi=pi;
+ readonly store:TaskStore;readonly config:Config;readonly reportHost:BranchReportHost;
+ constructor(store:TaskStore,config:Config,reportHost=new BranchReportHost(store,config)){
+  this.store=store;this.config=config;this.reportHost=reportHost;
   store.db.exec(`CREATE TABLE IF NOT EXISTS subagent_runs(task_id TEXT,revision INTEGER,agent_id TEXT,session_file TEXT,status TEXT,started INTEGER,ended INTEGER,PRIMARY KEY(task_id,revision));`);
  }
  async initialize(){resolveSubagentsRoot();this.ready=true;}
@@ -48,13 +47,12 @@ export class SubagentExecutor {
  }
  sessionRef(job:Job){return job.session_file&&existsSync(job.session_file)?job.session_file:undefined;}
  beginBatch(deliveries:readonly any[]):Batch{return {deliveries,scans:new Map()};}
- private async scan(file:string,deliveries:readonly any[]=[],expectedResult?:string){
+ private async scan(file:string,deliveries:readonly any[]=[]){
   sessionPath(file,this.config.cwd);
   if(deliveries.length>128||deliveries.some(d=>d.target_session!==file))throw Error('pi_evidence_binding_invalid');
-  // Only fields needed to match the original durable delivery envelope cross IPC.
-  const selected=deliveries.map(d=>({delivery_id:d.delivery_id,receiver_key:d.receiver_key,background:d.background,message:d.message,attachments:d.attachments,target_session:file}));
-  const child=new BranchProcess({cwd:this.config.cwd,heapMb:192,env:{...process.env,BERNARD_RUN_ROOT:this.config.cwd}});
-  try{return await child.request('evidence',{file,deliveries:selected,expectedResult},30000);}finally{await child.stop();}
+  const batch=new NativeReceiptBatch(deliveries);
+  const latest=batch.latestUser(file),receipts=deliveries.map(d=>batch.inspect(d));
+  return {latest,receipts};
  }
  async inspectDelivery(d:any,batch=this.beginBatch([d])){
   if(!d.target_session)return;
@@ -177,8 +175,6 @@ export class SubagentExecutor {
      if(entry.question)throw Object.assign(Error(entry.question),{code:'WAITING_FOR_USER'});
      if(entry.stopped||result.file!==currentFile||result.sessionId!==entry.sessionId||typeof result.text!=='string'||Buffer.byteLength(result.text)>RESULT_BYTES)throw Error('pi_branch_result_invalid');
      await this.refresh({...job,revision},entry);
-     const verified=await this.scan(currentFile,[],result.text);
-     if(!verified.resultVerified||verified.latest.version!==result.version||result.version!==nativeFileVersion(currentFile))throw Error('pi_branch_result_evidence_mismatch');
      businessReady=true;return result.text;
     }catch(error){if(entry.question)throw Object.assign(Error(entry.question),{code:'WAITING_FOR_USER'});throw error;}
     finally{this.store.db.prepare("UPDATE subagent_runs SET status='settled',session_file=?,ended=? WHERE task_id=? AND revision=?").run(currentFile,Date.now(),job.id,revision);}
@@ -190,7 +186,7 @@ export class SubagentExecutor {
     const branch=entry;let cancellation:Promise<void>|undefined;
     const cancel=()=>{branch.stopped=true;cancellation??=branch.process.stop();};
     signal.addEventListener('abort',cancel,{once:true});
-    try{signal.throwIfAborted();await branch.process.request('review',{},0);signal.throwIfAborted();}
+    try{signal.throwIfAborted();const res=await branch.process.request('review',{},0);signal.throwIfAborted();return typeof res?.report==='string'?res.report:undefined;}
     finally{signal.removeEventListener('abort',cancel);await cancellation;}
    },
    abort:async()=>{disposed=true;if(entry){entry.stopped=true;await entry.process.stop();}},

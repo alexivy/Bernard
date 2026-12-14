@@ -99,7 +99,7 @@ test('worker startup also excludes deliveries whose admission is pending or fail
    const id=f.team.accept({producer_key:body,sender_kind:'main',origin,kind:'message',background:'existing work',message:body});
    f.team.acceptPlan(id,{deliveries:[{target_kind:'task',target_id:job.id,target_revision:1,background:'work',message:body,depends_on_op:`route:startup:admit:${i}`}],task_actions:[]},'direct',{});
   }
-  const executor=new SubagentExecutor(f.store,{cwd:f.root,stateRoot:f.root} as any,{cwd:f.root} as any,{} as any);
+  const executor=new SubagentExecutor(f.store,{cwd:f.root,stateRoot:f.root} as any);
   const selected=await (executor as any).initialDeliveries(job);
   assert.deepEqual(selected.map((d:any)=>d.message),['READY_DELIVERY']);
  }finally{await f.controller.close();}

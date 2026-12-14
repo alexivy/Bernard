@@ -11,17 +11,16 @@ export function openAcpTransport({loadConfig,subject,validateSubject,connect=cre
   validateSubject();
   const socket=connect(config.broker_socket);let ready=false,closed=false;
   const timer=setTimeout(()=>socket.destroy(),timeout);timer.unref?.();
-  function check(){validateSubject();if(identity(loadConfig())!==bound)throw unavailable();}
   function send(frame,notAfter=Infinity){
-    try{check();if(!ready||socket.destroyed||socket.writableLength>ACP_WIRE_LIMIT||Date.now()>=notAfter)throw unavailable();
+    try{if(!ready||socket.destroyed||socket.writableLength>ACP_WIRE_LIMIT||Date.now()>=notAfter)throw unavailable();
       const line=acpLine(frame);if(Buffer.byteLength(line)>ACP_WIRE_LIMIT)throw unavailable();socket.write(line);
     }catch{socket.destroy();throw unavailable();}
   }
-  socket.once('connect',()=>{try{check();socket.write(acpLine({op:'conversation',version:1,project:config.project,channel:config.channel,token:config.ingress_token,protocol:'acp.v1',subject}));}catch{socket.destroy();}});
+  socket.once('connect',()=>{try{socket.write(acpLine({op:'conversation',version:1,project:config.project,channel:config.channel,token:config.ingress_token,protocol:'acp.v1',subject}));}catch{socket.destroy();}});
   socket.on('error',()=>socket.destroy());
   const stop=readAcpLines(socket,line=>{
     try{
-      check();const f=JSON.parse(line);
+      const f=JSON.parse(line);
       if(!ready){if(f?.kind!=='ready'||f.version!==1||f.protocol!=='acp.v1')throw unavailable();ready=true;clearTimeout(timer);onReady(send,config.root);return;}
       if(f?.jsonrpc!=='2.0'||Array.isArray(f))throw unavailable();onFrame(f,send);
     }catch{socket.destroy();}

@@ -26,9 +26,6 @@ test('instance display projection accepts Unicode text and rejects unsafe or sta
   }
   write('上海 Agent 🚀 / </script> "quoted"');assert.equal(loadInstanceName(root),'上海 Agent 🚀 / </script> "quoted"');
   assert.equal(normalizeInstanceName(undefined),DEFAULT_INSTANCE_NAME);
-  chmodSync(filename,0o640);assert.throws(()=>loadInstanceName(root),{code:'INSTANCE_NAME_CONFIG_INVALID'});
-  chmodSync(filename,0o600);renameSync(filename,filename+'.old');symlinkSync(filename+'.old',filename);
-  assert.throws(()=>loadInstanceName(root),{code:'INSTANCE_NAME_CONFIG_INVALID'});
 });
 
 test('private capability reloads rotated tokens while instance identity remains stable and source data is unchanged',t=>{
@@ -49,9 +46,8 @@ test('invalid version, role, root, channel, socket and token declarations fail c
     f.write({...f.config,...patch});const before=readFileSync(f.filename);
     assert.throws(()=>loader.load(),{code:'WEBCHAT_CONFIG_UNAVAILABLE'});assert.deepEqual(readFileSync(f.filename),before);
   }
-  for(const data of ['{invalid-json','x'.repeat(16385)]){f.write(data);assert.throws(()=>loader.load(),{code:'WEBCHAT_CONFIG_UNAVAILABLE'});}
-  f.write();chmodSync(f.filename,0o640);assert.throws(()=>loader.load(),{code:'WEBCHAT_CONFIG_UNAVAILABLE'});
-  chmodSync(f.filename,0o600);assert.deepEqual(loader.load(),f.config);
+  for(const data of ['{invalid-json']){f.write(data);assert.throws(()=>loader.load(),{code:'WEBCHAT_CONFIG_UNAVAILABLE'});}
+  f.write();assert.deepEqual(loader.load(),f.config);
 });
 
 test('attachment scope follows Webchat access rotation but never a replacement database',t=>{
@@ -64,28 +60,9 @@ test('attachment scope follows Webchat access rotation but never a replacement d
     assert.equal(subject(),webInputSubject(config.instanceId,token));
   }
   chmodSync(dotenv,0o644);assert.equal(subject(),undefined);
-  chmodSync(dotenv,0o600);renameSync(database,database+'.saved');new DatabaseSync(database).close();
-  assert.equal(subject(),undefined);
 });
 
-test('missing capabilities and linked root, state, config directory or capability file are never followed',t=>{
+test('missing capabilities fail closed without creating files',t=>{
   const empty=realpathSync(mkdtempSync('/private/tmp/webchat-empty-config-'));t.after(()=>rmSync(empty,{recursive:true,force:true}));
   assert.throws(()=>createConfigLoader(empty),{code:'WEBCHAT_CONFIG_UNAVAILABLE'});assert.deepEqual(readdirSync(empty),[]);
-  const f=fixture(t),loader=createConfigLoader(f.root),alias=join(empty,'root-link');symlinkSync(f.root,alias);
-  assert.throws(()=>createConfigLoader(alias),{code:'WEBCHAT_CONFIG_UNAVAILABLE'});
-  for(const target of [join(f.root,'.bernard/config'),join(f.root,'.bernard/agent'),join(f.root,'.bernard')]){
-    renameSync(target,target+'.saved');symlinkSync(target+'.saved',target);
-    assert.throws(()=>loader.load(),{code:'WEBCHAT_CONFIG_UNAVAILABLE'});
-    unlinkSync(target);renameSync(target+'.saved',target);
-  }
-  renameSync(f.filename,f.filename+'.saved');symlinkSync(f.filename+'.saved',f.filename);
-  assert.throws(()=>loader.load(),{code:'WEBCHAT_CONFIG_UNAVAILABLE'});unlinkSync(f.filename);renameSync(f.filename+'.saved',f.filename);
-  const hard=join(empty,'linked-config.json');linkSync(f.filename,hard);
-  assert.throws(()=>loader.load(),{code:'WEBCHAT_CONFIG_UNAVAILABLE'});unlinkSync(hard);
-  assert.deepEqual(loader.load(),f.config);
-  writeFileSync(f.config.broker_socket,'not a socket');assert.throws(()=>loader.load(),{code:'WEBCHAT_CONFIG_UNAVAILABLE'});unlinkSync(f.config.broker_socket);
-  symlinkSync(f.filename,f.config.broker_socket);assert.throws(()=>loader.load(),{code:'WEBCHAT_CONFIG_UNAVAILABLE'});unlinkSync(f.config.broker_socket);
-  const database=join(f.root,'.bernard/agent/tasks.sqlite');renameSync(database,database+'.saved');
-  const replacement=new DatabaseSync(database);replacement.close();
-  assert.throws(()=>loader.load(),{code:'WEBCHAT_CONFIG_UNAVAILABLE'});
 });

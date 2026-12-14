@@ -1,9 +1,11 @@
 import {existsSync,readFileSync,renameSync,writeFileSync} from 'node:fs';
-import {pathToFileURL} from 'node:url';
+import {resolve} from 'node:path';
+import {fileURLToPath} from 'node:url';
 import {directMessageDelivery} from '../../../core/agent/src/outbound-policy.ts';
 
 const BERNARD_PREFIX=/^(?:mcp__bernard_branch__|mcp_bernard_branch_|bernard_branch[:/.])/;
-const REVIEW_TOOLS=new Set(['bernard_mem_memory','bernard_mem_context','bernard_review_read','bernard_verified_tool']);
+const REVIEW_TOOLS=new Set(['bernard_mem_memory','bernard_review_read']);
+const READ_ONLY_MEM_OPS=new Set(['topics','search','read','revisions']);
 
 const object=value=>value!==null&&typeof value==='object'&&!Array.isArray(value);
 const stable=value=>Array.isArray(value)?value.map(stable):
@@ -70,10 +72,15 @@ export function branchToolGuard(mode='branch',approvedTools=[],state={businessAc
       /^(?:SendUserMessage|SendUserFile|PushNotification)$/.test(toolName)){
       reason='分支只交内部结果，不直接外发Web/IM或递归创建Bernard任务。';
     }
+    if(toolName==='bernard_mem_memory'&&!READ_ONLY_MEM_OPS.has(String(args.op))){
+      reason='当前分支共享记忆只读，仅允许 topics/search/read/revisions；待沉淀候选请交由 main 写入。';
+    }
+    if(toolName==='bernard_mem_context'||toolName==='bernard_verified_tool'){
+      reason='当前分支共享记忆只读，不开放上下文统计或工具目录写入。';
+    }
     if(mode==='review'){
       const allowed=isBernardTool&&REVIEW_TOOLS.has(toolName);
-      if(!allowed)reason='隔离复盘只允许知识与已验证工具管理。';
-      else if(toolName==='bernard_mem_memory'&&['restore','delete','delete_topic','replace_topic'].includes(args.op))reason='隔离复盘不执行历史恢复、删除或 Topic 替换维护操作。';
+      if(!allowed)reason='隔离只读复盘仅允许检索共享记忆与读取复盘文件，请输出复盘报告交由 main 处理。';
     }
     if(mode!=='review'&&state.businessActive===false){
       reason='Bernard业务轮次已经结束或暂停；此工具调用未执行。';
@@ -122,7 +129,13 @@ function saveState(file,state,counters){
   }
 }
 
-if(import.meta.url===pathToFileURL(process.argv[1]||'').href){
+const isMainEntry=Boolean(process.argv[1])&&(
+  process.platform==='win32'
+    ?resolve(fileURLToPath(import.meta.url)).toLowerCase()===resolve(process.argv[1]).toLowerCase()
+    :resolve(fileURLToPath(import.meta.url))===resolve(process.argv[1])
+);
+
+if(isMainEntry){
   const raw=readFileSync(0,'utf8').trim();
   const payload=raw?JSON.parse(raw):{};
   // When invoked outside a Bernard-managed ACP session (e.g. `--native agy`),

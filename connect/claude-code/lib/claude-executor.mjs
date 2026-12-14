@@ -12,10 +12,10 @@ import {deliveryText} from '../../../core/agent/runtime/team-receiver.ts';
 import {pendingBranchDeliveries,bindBranchDeliveries,resumeWaitingReply} from '../../../core/agent/runtime/branch-delivery.ts';
 import {sameWorkOrigin} from '../../../core/agent/runtime/work-orders.ts';
 import {instanceContext} from '../../../core/agent/src/instance-context.ts';
-import {readNativeExecutorOptions,readTaskNativeExecutorOptions,bindNativeExecutorOptions,getBoundNativeExecutorOptions,getPriorBoundNativeOptionKeys} from '../../../core/agent/runtime/native-execution-options.mjs';
+import {readNativeExecutorOptions,readTaskNativeExecutorOptions,bindNativeExecutorOptions,getBoundNativeExecutorOptions} from '../../../core/agent/runtime/native-execution-options.mjs';
 import {nativeInteraction} from './native-interaction.mjs';
 import {injectedUserMessage} from './sdk-host.mjs';
-import {permissionModes,validateClaudeNativeOptions,validateClaudeTaskNativeOptions,taskNativeOptionsDescription,resolveNativeOptions,validateNativeOptionTransition} from './native-options.mjs';
+import {validateClaudeNativeOptions,validateClaudeTaskNativeOptions,taskNativeOptionsDescription,resolveNativeOptions} from './native-options.mjs';
 
 const id='claude-code',prefix='claude-native://';
 // Like Codex, a new task has no resumable native session until the CLI has
@@ -185,12 +185,6 @@ export function createClaudeCodeExecutor({store,config,state=join(config.stateRo
     validate(job){if(closing)throw Error('claude_executor_unavailable');env();if(job?.session_file&&!isPending(job))parseClaudeSession(job.session_file);},
     sessionRef:job=>isPending(job)?undefined:job.session_file||undefined,
     nativeStatus(job){const entry=live.get(job.id);return entry?{...entry.nativeStatus,pending_interactions:entry.interactionAborts.size,...(entry.review?{review:entry.review}:{})}:undefined;},
-    async setPermissionMode(job,permissionMode){
-      const entry=live.get(job.id);if(!entry||entry.job.revision!==job.revision||entry.phase!=='business')throw Error('claude_live_session_required');
-      if(!permissionModes.has(permissionMode))throw Error('claude_permission_mode_invalid');
-      if(permissionMode==='bypassPermissions'&&entry.nativeOptions.allowDangerouslySkipPermissions!==true)throw Error('claude_bypass_capability_required');
-      const result=await entry.client.request('setPermissionMode',{permissionMode});entry.nativeStatus.permissionMode=permissionMode;return result;
-    },
     beginBatch:deliveries=>({deliveries,groups:new Map()}),
     async inspectDelivery(d,batch){
       if(!d.target_session||d.target_session.startsWith(prefix+'pending/'))return;
@@ -269,9 +263,9 @@ export function createClaudeCodeExecutor({store,config,state=join(config.stateRo
       saveContext(entry);
       try{
         adapter.validate(job);mkdirSync(job.cwd,{recursive:true,mode:0o700});mkdirSync(output,{recursive:true,mode:0o700});
-        const bound=getBoundNativeExecutorOptions(store,job,id),context={hasSession:!!job.session_file,priorOptionKeys:getPriorBoundNativeOptionKeys(store,job,id)};
-        entry.nativeOptions=bound?validateNativeOptionTransition(bound,context):
-          bindNativeExecutorOptions(store,job,id,resolveNativeOptions(readNativeExecutorOptions(config.cwd,id),readTaskNativeExecutorOptions(store,job),context));
+        const bound=getBoundNativeExecutorOptions(store,job,id);
+        entry.nativeOptions=bound?validateClaudeNativeOptions(bound):
+          bindNativeExecutorOptions(store,job,id,resolveNativeOptions(readNativeExecutorOptions(config.cwd,id),readTaskNativeExecutorOptions(store,job)));
         entry.sessionId=job.session_file?parseClaudeSession(job.session_file):randomUUID();
         entry.nativeRef=prefix+entry.sessionId;entry.recorded=!!job.session_file;
         entry.sessionRef=entry.recorded?entry.nativeRef:pendingRef(job.id);
@@ -523,6 +517,7 @@ export function createClaudeCodeExecutor({store,config,state=join(config.stateRo
           entry.review.last_result={subtype:completed.subtype,is_error:!!completed.is_error};
           if(completed.is_error||completed.subtype!=='success')throw Error(nativeResultError(completed,'Claude Code复盘未正常完成'));
           entry.review.state='completed';
+          return typeof completed.result==='string'?completed.result.trim():undefined;
         }catch(error){
           entry.review.state=signal.aborted?'aborted':'failed';entry.review.last_error=safeError(reviewError||error);
           // The controller handles this outside business finalization. Never

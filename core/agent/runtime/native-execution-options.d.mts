@@ -12,5 +12,4 @@ export function bindAdmissionNativeExecutorOptions(store:Store,operationId:strin
 export function recordTaskNativeExecutorOptions(store:Store,job:Job,options:unknown):void;
 export function readTaskNativeExecutorOptions(store:Store,job:Job):NativeExecutorOptions;
 export function getBoundNativeExecutorOptions(store:Store,job:Job,executor:string):NativeExecutorOptions|undefined;
-export function getPriorBoundNativeOptionKeys(store:Store,job:Job,executor:string):string[];
 export function bindNativeExecutorOptions(store:Store,job:Job,executor:string,options:unknown):NativeExecutorOptions;

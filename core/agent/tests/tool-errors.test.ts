@@ -208,15 +208,17 @@ test('checkpoint status retains asynchronous failures',async()=>{
   assert.match(checkpoints.status.last_error!.recovery,/原会话保留/);assert.ok(!JSON.stringify(checkpoints.status).includes('synthetic-private-token'));
   assert.equal(notices.length,1);await checkpoints.close();
 });
-test('memory context tool marks unsupported prepare as error while status remains readable',async()=>{
-  const root=mkdtempSync(join(tmpdir(),'context-error-'));const tools=new Map<string,any>(),hooks=new Map<string,any>();
-  createBernardMem({root,role:'worker'})({registerTool:(t:any)=>tools.set(t.name,t),on:(name:string,fn:any)=>hooks.set(name,fn),registerCommand(){}} as any);
+test('memory context tool is omitted for read-only worker and readable on main',async()=>{
+  const root=mkdtempSync(join(tmpdir(),'context-error-'));
+  const workerTools=new Map<string,any>(),mainTools=new Map<string,any>(),hooks=new Map<string,any>();
+  createBernardMem({root,role:'worker'})({registerTool:(t:any)=>workerTools.set(t.name,t),on:()=>{},registerCommand(){}} as any);
+  assert.equal(workerTools.get('bernard_mem_context'),undefined);
+  assert.ok(workerTools.get('bernard_mem_memory'));
+  createBernardMem({root,role:'main'})({registerTool:(t:any)=>mainTools.set(t.name,t),on:(name:string,fn:any)=>hooks.set(name,fn),registerCommand(){}} as any);
   const ctx:any={cwd:root,sessionManager:SessionManager.inMemory(),ui:{setStatus(){}}};
   try{
     await hooks.get('session_start')({},ctx);
-    const result=await tools.get('bernard_mem_context').execute('prepare',{op:'prepare'});
-    assert.equal(result.isError,true);assert.equal(JSON.parse(result.content[0].text).error.code,'CHECKPOINT_UNSUPPORTED_ROLE');
-    assert.equal((await tools.get('bernard_mem_context').execute('status',{op:'status'})).isError,undefined);
+    assert.equal((await mainTools.get('bernard_mem_context').execute('status',{op:'status'})).isError,undefined);
   }finally{await hooks.get('session_shutdown')();rmSync(root,{recursive:true,force:true});}
 });
 test('external normalization matches pinned failure formats and leaves ordinary output unchanged',()=>{

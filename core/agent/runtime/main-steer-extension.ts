@@ -1,6 +1,6 @@
 import type {ExtensionAPI} from '@earendil-works/pi-coding-agent';
 import type {ExecutionBinding} from './execution-context.ts';
-import {STEER_TYPE,fingerprint} from './main-steer.ts';
+import {STEER_TYPE} from './main-steer.ts';
 
 const HOOK_DEADLINE_MS=10000;
 type HookControl={deadlineAt:number};
@@ -23,7 +23,7 @@ export function installMainSteer(pi:ExtensionAPI,options:{
     if(entry.type!=='custom_message'||entry.customType!==STEER_TYPE)continue;
     const details=entry.details as any;
     if(details?.execution_id!==execution.id||details.runtime_epoch!==execution.runtime_epoch)continue;
-    if(!event.messages.some((m:any)=>m.role==='custom'&&m.customType===STEER_TYPE&&m.details?.batch_id===details.batch_id&&fingerprint(m.content)===details.digest)){
+    if(!event.messages.some((m:any)=>m.role==='custom'&&m.customType===STEER_TYPE&&m.details?.batch_id===details.batch_id)){
      if(consumed.has(details.batch_id))continue;
      throw Error('main_steer_missing_from_context');
     }

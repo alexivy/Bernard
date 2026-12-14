@@ -32,7 +32,7 @@ test('main tools leaves stored knowledge out of prompts even after updates',{tim
   child.stdin.write(JSON.stringify({type:'prompt',message:'第二轮'} )+'\n');await until(2);
   assert.equal(model.requests.length,2);assert.deepEqual(model.requests[0].input[0],model.requests[1].input[0]);
   assert.deepEqual(model.requests[0].tools,model.requests[1].tools);
-  assert.deepEqual(model.requests[0].tools!.map((x:any)=>x.name).sort(),['read','tada_tasks','bernard_chat_history','bernard_config','bernard_artifacts','bernard_documents','bernard_branch_control','bernard_answer_question','bernard_native_interaction','bernard_upstream_report','bernard_main_actions','bernard_mem_context','bernard_mem_memory','bernard_main_context'].sort());
+  assert.deepEqual(model.requests[0].tools!.map((x:any)=>x.name).sort(),['read','tada_tasks','bernard_config','bernard_artifacts','bernard_documents','bernard_branch_control','bernard_answer_question','bernard_native_interaction','bernard_upstream_report','bernard_main_actions','bernard_mem_context','bernard_mem_memory','bernard_main_context'].sort());
   const configTool=model.requests[0].tools!.find((tool:any)=>tool.name==='bernard_config');
   assert.ok(configTool);const configSchema=JSON.stringify(configTool);
   for(const action of ['describe','get','list_profiles','explain','validate','plan'])assert.match(configSchema,new RegExp(`"const":"${action}"`));

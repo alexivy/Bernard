@@ -3,13 +3,14 @@ import { join } from "node:path";
 import { TaskStore, type Action, type Job, type Requirement } from "./store.ts";
 import {randomUUID} from 'node:crypto';
 import {recordBranchActivity,type BranchActivityAction} from '../runtime/display-events.ts';
+import {normalizeReviewReport} from './bernard-mem/review.ts';
 
 export interface Worker {
   /** Opaque persisted native locator; only the executor may interpret it as a path or URI. */
   sessionFile: string;
   appliedRevision: number;
   run(events: Requirement[], revision: number): Promise<string>;
-  review?(signal:AbortSignal):Promise<void>;
+  review?(signal:AbortSignal):Promise<string|void>;
   abort(): Promise<void>;
   /** Positive, revision-bound evidence that the native worker did not start or has exited. */
   verifyStopped?(): Promise<boolean>;
@@ -21,8 +22,8 @@ type Running = { revision: number; cwd: string; runId:string; abort:AbortControl
 export class Controller {
   protected active = new Map<string, Running>();
   protected stopping = false;
-  private resultHandoff?:(job:Job,runId:string,signal:AbortSignal)=>Promise<boolean>;
-  setResultHandoff(handoff:(job:Job,runId:string,signal:AbortSignal)=>Promise<boolean>){this.resultHandoff=handoff;}
+  private reviewReportHandler?:(job:Job,report:string,runId:string)=>void;
+  setReviewReportHandler(handler:(job:Job,report:string,runId:string)=>void){this.reviewReportHandler=handler;}
   serializeCwd = true;
   protected taskConsumesLocalSlot(_taskId: string): boolean { return true; }
   protected actionConsumesLocalSlot(_action: Action): boolean { return true; }
@@ -174,21 +175,20 @@ export class Controller {
     const signal=entry.abort.signal;
     this.reviewMetric(job,entry,'business_ready');
     try{
-      const handoff=this.resultHandoff?.(job,entry.runId,signal);
       this.onChange();
-      if(!handoff){this.reviewMetric(job,entry,'skipped');return;}
-      this.reviewMetric(job,entry,'awaiting_handoff');
-      if(!await handoff){this.reviewMetric(job,entry,signal.aborted?'aborted':'skipped');return;}
       signal.throwIfAborted();
       const current=this.store.get(job.id);
       if(this.stopping||current?.revision!==job.revision||current.status!=='completed'||current.session_file!==job.session_file||current.result_path!==job.result_path){
         this.reviewMetric(job,entry,'superseded');return;
       }
-      this.reviewMetric(job,entry,'handoff_accepted');
       this.reviewMetric(job,entry,'running');
-      await entry.worker!.review!(signal);
+      const rawReport=await entry.worker!.review!(signal);
       signal.throwIfAborted();
       this.reviewMetric(job,entry,'completed');
+      const report=normalizeReviewReport(rawReport);
+      if(report&&this.reviewReportHandler){
+        try{this.reviewReportHandler(job,report,entry.runId);}catch{}
+      }
     }catch{this.reviewMetric(job,entry,signal.aborted?'aborted':'failed');}
   }
   deliver(notify: (job: Job) => void, candidates: readonly Job[] = this.store.pending()): void {

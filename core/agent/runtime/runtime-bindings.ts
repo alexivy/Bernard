@@ -1,22 +1,29 @@
-import {existsSync,lstatSync,readFileSync,realpathSync} from 'node:fs';
+import {existsSync,readFileSync,statSync} from 'node:fs';
 import {join,resolve} from 'node:path';
 import type {TaskStore,Job} from '../src/store.ts';
 import {parseProjectedRuntimeCatalog,parseRuntimeSnapshot,resolveRemoteRuntimeSnapshot,resolveRuntimeSnapshot,validateRuntimeRequest,type RuntimeRequest,type RuntimeSnapshot} from './runtime-profiles.ts';
 
+const installedDbs=new WeakSet();
 function install(store:TaskStore){
+ if(installedDbs.has(store.db))return;
  store.db.exec(`CREATE TABLE IF NOT EXISTS runtime_admission_snapshots(
   operation_id TEXT PRIMARY KEY,executor TEXT NOT NULL,snapshot TEXT NOT NULL,created INTEGER NOT NULL);
  CREATE TABLE IF NOT EXISTS task_runtime_snapshots(
   task_id TEXT NOT NULL,revision INTEGER NOT NULL,executor TEXT NOT NULL,snapshot TEXT NOT NULL,created INTEGER NOT NULL,
   PRIMARY KEY(task_id,revision));`);
+ installedDbs.add(store.db);
 }
+const catalogCache=new Map<string,{mtimeMs:number;size:number;catalog:ReturnType<typeof parseProjectedRuntimeCatalog>}>();
 function projectedCatalog(root:string){
- const base=realpathSync(resolve(root)),directory=join(base,'.bernard','agent'),filename=join(directory,'model-profiles.json');
+ const filename=join(resolve(root),'.bernard','agent','model-profiles.json');
  if(!existsSync(filename))throw Error('runtime_catalog_missing');
- const directoryInfo=lstatSync(directory),info=lstatSync(filename);
- if(directoryInfo.isSymbolicLink()||!directoryInfo.isDirectory()||realpathSync(directory)!==directory||info.isSymbolicLink()||!info.isFile()||info.nlink!==1||info.size>1024*1024)throw Error('runtime_catalog_unsafe');
+ const stat=statSync(filename);
+ const cached=catalogCache.get(filename);
+ if(cached&&cached.mtimeMs===stat.mtimeMs&&cached.size===stat.size)return cached.catalog;
  let value:unknown;try{value=JSON.parse(readFileSync(filename,'utf8'));}catch{throw Error('runtime_catalog_invalid');}
- return parseProjectedRuntimeCatalog(value);
+ const catalog=parseProjectedRuntimeCatalog(value);
+ catalogCache.set(filename,{mtimeMs:stat.mtimeMs,size:stat.size,catalog});
+ return catalog;
 }
 export function resolveRequestedRuntime(store:TaskStore,operationId:string,executor:string,request:RuntimeRequest|undefined,bindingRevision:number):RuntimeSnapshot|undefined{
  if(executor.startsWith('remote:')){

@@ -4,7 +4,7 @@ import type {Worker} from '../src/controller.ts';
 import {TeamMessages} from './team-messages.ts';
 import type {MessageContext} from './branch-reports.ts';
 import type {Origin} from './broker-client.ts';
-import {readNativeExecutorOptions,recordNativeAdmissionOptions,readNativeAdmissionOptions,getPriorBoundNativeOptionKeys} from './native-execution-options.mjs';
+import {readNativeExecutorOptions,recordNativeAdmissionOptions,readNativeAdmissionOptions} from './native-execution-options.mjs';
 import {readRuntimeAdmissionSnapshot,readTaskRuntimeSnapshot,recordRuntimeAdmissionSnapshot,resolveRequestedRuntime} from './runtime-bindings.ts';
 import {canonicalJson} from './runtime-profiles.ts';
 
@@ -148,10 +148,7 @@ export class ExecutorRegistry {
   }
   private resolveNativeOptions(adapter:BranchExecutor,id:string,requested:Record<string,unknown>,job?:Job){
     const host=readNativeExecutorOptions(this.store.projectCwd,id);
-    return adapter.resolveNativeOptions?adapter.resolveNativeOptions(host,requested,{
-      hasSession:!!job?.session_file,
-      priorOptionKeys:job?getPriorBoundNativeOptionKeys(this.store,{id:job.id,revision:job.revision+1},id):[],
-    }):{...host,...requested};
+    return adapter.resolveNativeOptions?adapter.resolveNativeOptions(host,requested,{hasSession:!!job?.session_file}):{...host,...requested};
   }
   private validateTaskNativeOptions(adapter:BranchExecutor,id:string,requested:Record<string,unknown>){
     if(Object.keys(requested).length&&!adapter.validateTaskNativeOptions)throw Error('executor_task_native_options_unsupported:'+id);

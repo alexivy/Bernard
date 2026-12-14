@@ -8,7 +8,19 @@
       "auth_token_env": "BERNARD_REMOTE_DEV_MAC_TOKEN",
       "executors": ["codex-cli"],
       "workspaces": ["my-repo"],
-      "max_inflight": 4
+      "max_inflight": 4,
+      "memory_read": false
+    },
+    {
+      "id": "win-pc",
+      "enabled": false,
+      "description": "局域网 Windows 机器上的 Antigravity CLI 执行器",
+      "url": "http://192.168.1.30:9871",
+      "auth_token_env": "BERNARD_REMOTE_WIN_PC_TOKEN",
+      "executors": ["antigravity-cli"],
+      "workspaces": ["win-repo"],
+      "max_inflight": 2,
+      "memory_read": false
     }
   ]
 }

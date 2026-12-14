@@ -13,6 +13,7 @@ export function createRemoteBranchExecutor(options: {
   reportHost: BranchReportHost;
   interactions?: NativeInteractions;
   parentInstanceId: string;
+  memoryRoot?: string;
   env?: NodeJS.ProcessEnv;
   rpc?: (...args: any[]) => Promise<any>;
   pollWaitMs?: number;

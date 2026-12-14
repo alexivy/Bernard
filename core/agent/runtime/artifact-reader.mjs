@@ -65,11 +65,17 @@ function verified(db,row){
 export function readPublishedArtifact(db,id,revision,project='bernard',{metadataOnly=false}={}){
  artifactReference(id,revision);audience(project);
  if(!artifactTables(db))return null;
+ if(metadataOnly){
+  const row=db.prepare(`SELECT ${artifactMetadataColumns(db)} FROM artifact_versions AS v JOIN artifacts AS a ON a.artifact_id=v.artifact_id
+   JOIN artifact_publications AS p ON p.artifact_id=v.artifact_id AND p.revision=v.revision
+   WHERE ${publicAudience} AND v.artifact_id=? ${revision===undefined?'':'AND v.revision=?'} ORDER BY v.revision DESC LIMIT 1`).get(project,id,...(revision===undefined?[]:[revision]));
+  return row?artifactMetadata(row):null;
+ }
  const rows=db.prepare(`SELECT ${artifactMetadataColumns(db)}${integrityColumns}${publicationHasDigest(db)?',p.content_digest':''} FROM artifact_versions AS v JOIN artifacts AS a ON a.artifact_id=v.artifact_id
   JOIN artifact_publications AS p ON p.artifact_id=v.artifact_id AND p.revision=v.revision
   WHERE ${publicAudience} AND v.artifact_id=? ${revision===undefined?'':'AND v.revision=?'} ORDER BY v.revision DESC`);
  for(const row of rows.iterate(project,id,...(revision===undefined?[]:[revision])))
-  if(verified(db,row))return {...artifactMetadata(row),...(metadataOnly?{}:artifactBody(row))};
+  if(verified(db,row))return {...artifactMetadata(row),...artifactBody(row)};
  return null;
 }
 /** Keyset pagination uses a publication watermark, so updates during paging do not skip or duplicate artifacts. */
@@ -93,7 +99,7 @@ export function listPublishedArtifacts(db,{limit=30,q='',cursor=null}={},source=
   AND (?='' OR instr(lower(v.title),lower(?))>0 OR instr(lower(a.work_title),lower(?))>0)
   ORDER BY a.id DESC LIMIT ?`).all(project,position.last,position.upper,q,q,q,limit+1);
  const selected=rows.slice(0,limit);
- return {artifacts:selected.map(row=>readPublishedArtifact(db,row.artifact_id,Number(row.revision),project,{metadataOnly:true})).filter(Boolean),nextCursor:rows.length>limit?Buffer.from(JSON.stringify({...position,last:Number(selected.at(-1).seq)})).toString('base64url'):null};
+ return {artifacts:selected.map(artifactMetadata),nextCursor:rows.length>limit?Buffer.from(JSON.stringify({...position,last:Number(selected.at(-1).seq)})).toString('base64url'):null};
 }
 /** Only server-frozen metadata is inserted into model context; document prose is read by exact version, never treated as user authorization. */
 export function readingContextNote(context){

@@ -31,8 +31,7 @@ class IMSetupTests(unittest.TestCase):
             (self.source / directory).mkdir(parents=True)
         shutil.copy2(SOURCE / 'core/config/im-platforms.json', self.source / 'core/config/im-platforms.json')
         shutil.copy2(SOURCE / 'core/launcher/im-pairing.py', self.source / 'core/launcher/im-pairing.py')
-        for name in ('pi-connect', 'im-config'):
-            (self.source / '.build/bin' / name).write_text('synthetic executable')
+        (self.source / '.build/bin/pi-connect').write_text('synthetic executable')
         with contextlib.redirect_stdout(io.StringIO()):
             launcher.initialize(self.root)
         self.original = (self.root / 'config/.env').read_text()
@@ -40,8 +39,13 @@ class IMSetupTests(unittest.TestCase):
 
     def subprocess_run(self, command, **kwargs):
         self.calls.append(command)
-        if Path(command[0]).name == 'im-config':
-            return subprocess.CompletedProcess(command, 0, json.dumps([{'type': self.platform, 'options': self.options}]), '')
+        if '--config' in command and 'setup' in command:
+            config_path = Path(command[command.index('--config') + 1])
+            config_path.write_text(
+                config_path.read_text(encoding='utf-8')
+                + launcher.platform_toml(self.platform, self.options),
+                encoding='utf-8',
+            )
         return subprocess.CompletedProcess(command, 0)
 
     def backend(self, command, **kwargs):

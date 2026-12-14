@@ -1,10 +1,10 @@
-import { mkdirSync,existsSync,statSync,openSync,readSync,closeSync,fstatSync } from "node:fs";
+import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { createHash,randomUUID } from "node:crypto";
 import { Type } from "typebox";
 import { defineTool, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { readConfig, providerConfig, responsesPayload, splitModel } from "./config.ts";
-import { TaskStore, type Action,type Job } from "./store.ts";
+import { TaskStore, type Action } from "./store.ts";
 import { Controller } from "./controller.ts";
 import { workerFactory } from "./worker.ts";
 import { MAIN_PROMPT, roster, resultNotice, taskSnapshot, taskResultPage } from "./prompts.ts";
@@ -34,37 +34,6 @@ export default function tada(pi: ExtensionAPI, options: {smart?:boolean} = {}) {
   let generation = 0;
   let startupError: string | undefined;
   let startedAt = 0;
-  type Receipt={file:string;dev:number;ino:number;offset:number;pending:Buffer};
-  type Handoff={job:Job;store:TaskStore;signal:AbortSignal;resolve:(accepted:boolean)=>void;cancel:()=>void;receipt?:Receipt};
-  const handoffs=new Map<string,Handoff>();
-  function finishHandoff(key:string,handoff:Handoff,accepted:boolean){
-    if(handoffs.get(key)!==handoff)return;
-    handoffs.delete(key);handoff.signal.removeEventListener('abort',handoff.cancel);
-    if(accepted)try{handoff.store.notified(handoff.job.id,handoff.job.revision);}catch{}
-    handoff.resolve(accepted);
-  }
-  function persistedResult(handoff:Handoff):boolean|undefined{
-    const receipt=handoff.receipt;if(!receipt)return;
-    const fd=openSync(receipt.file,'r');
-    try{
-      const stat=fstatSync(fd);
-      if(stat.dev!==receipt.dev||stat.ino!==receipt.ino||stat.size<receipt.offset)return false;
-      const end=Math.min(stat.size,receipt.offset+1024*1024);
-      while(receipt.offset<end){
-        const chunk=Buffer.allocUnsafe(Math.min(65536,end-receipt.offset)),size=readSync(fd,chunk,0,chunk.length,receipt.offset);
-        if(!size)break;receipt.offset+=size;
-        const bytes=Buffer.concat([receipt.pending,chunk.subarray(0,size)]);let start=0,newline:number;
-        while((newline=bytes.indexOf(10,start))!==-1){
-          const line=bytes.subarray(start,newline).toString('utf8');start=newline+1;
-          let entry;try{entry=JSON.parse(line);}catch{continue;}
-          const details=entry.details;
-          if(entry.type==='custom_message'&&entry.customType==='tada-result'&&details?.task_id===handoff.job.id&&details.revision===handoff.job.revision&&details.result_path===handoff.job.result_path&&entry.content===resultNotice(handoff.job))return true;
-        }
-        receipt.pending=Buffer.from(bytes.subarray(start));
-        if(receipt.pending.length>2*1024*1024)return false;
-      }
-    }finally{closeSync(fd);}
-  }
 
   function refresh() {
     if (!controller || !context) return;
@@ -74,32 +43,14 @@ export default function tada(pi: ExtensionAPI, options: {smart?:boolean} = {}) {
     context.ui.setStatus("tada", `TADA · ${running}进行中 · ${queued}排队 · ${jobs.length}项`);
     context.ui.setWidget("tada", jobs.slice(-8).map(j => `${j.id.slice(0, 8)}  ${j.title}  ${j.status} · v${j.revision}`));
     if (!context.isIdle()) return;
-    if(handoffs.size){
-      for(const [key,handoff]of handoffs){
-        const current=handoff.store.get(handoff.job.id);
-        if(handoff.signal.aborted||current?.revision!==handoff.job.revision||current.status!=='completed'||current.session_file!==handoff.job.session_file||current.result_path!==handoff.job.result_path||handoff.receipt&&context.sessionManager.getSessionFile()!==handoff.receipt.file){finishHandoff(key,handoff,false);continue;}
-        let received:boolean|undefined;try{received=persistedResult(handoff);}catch{received=false;}
-        if(received!==undefined)finishHandoff(key,handoff,received);
-      }
-    }
     dispatcher?.refreshAdmissions();
     controller.deliver(job=>{
-      for(const [key,handoff]of handoffs){
-        if(handoff.job.id!==job.id||handoff.job.revision!==job.revision)continue;
-        try{
-          const file=context!.sessionManager.getSessionFile(),stat=file&&statSync(file);
-          if(!file||!stat||!stat.isFile()){finishHandoff(key,handoff,false);continue;}
-          // Verify only bytes appended by this delivery, never the front's historical conversation.
-          handoff.receipt={file,dev:stat.dev,ino:stat.ino,offset:stat.size,pending:Buffer.alloc(0)};
-        }catch{finishHandoff(key,handoff,false);}
-      }
       pi.sendMessage({customType:'tada-result',content:resultNotice(job),display:true,
         details:{task_id:job.id,revision:job.revision,result_path:job.result_path}},{triggerTurn:false});
     });
   }
   async function stop() {
     generation++;
-    for(const [key,handoff]of handoffs)finishHandoff(key,handoff,false);
     if (timer) clearInterval(timer);
     timer = undefined;
     const previous = controller; const previousDispatcher=dispatcher;dispatcher=undefined;controller = undefined; context = undefined;
@@ -128,13 +79,6 @@ export default function tada(pi: ExtensionAPI, options: {smart?:boolean} = {}) {
         controller = new (options.smart?OriginController:Controller)(store, factory, config.maxConcurrent, () => {
           try { refresh(); } catch (error) { ctx.ui.notify(`TADA状态更新失败：${String(error)}`, "error"); }
         });
-        controller.setResultHandoff((job,runId,signal)=>new Promise(resolve=>{
-          const file=ctx.sessionManager.getSessionFile();
-          if(signal.aborted||!file||!existsSync(file)){resolve(false);return;}
-          const key=`${job.id}:${job.revision}:${runId}`;
-          const handoff:Handoff={job,store,signal,resolve,cancel:()=>finishHandoff(key,handoff,false)};
-          handoffs.set(key,handoff);signal.addEventListener('abort',handoff.cancel,{once:true});
-        }));
         if(options.smart)dispatcher=new WorkDispatcher(controller);
       } catch (error) { store.close(); throw error; }
       if (generation !== currentGeneration) { await controller.close(); controller = undefined; return; }

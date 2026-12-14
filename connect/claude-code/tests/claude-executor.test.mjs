@@ -98,19 +98,18 @@ test('native mode options validate before opening a session',()=>{
   for(const allowDangerouslySkipPermissions of [true,false])assert.throws(()=>validateClaudeTaskNativeOptions({permissionMode:'bypassPermissions',allowDangerouslySkipPermissions}),/only_plan_or_authorized_bypass/);
   for(const permissionMode of ['default','acceptEdits','dontAsk','auto','unknown'])assert.throws(()=>validateClaudeTaskNativeOptions({permissionMode}),/only_plan_or_authorized_bypass/);
 });
-test('a resumed session that chose permissionMode before must choose it again',()=>{
-  assert.deepEqual(resolveNativeOptions({permissionMode:'default'},{permissionMode:'plan'},{}),{permissionMode:'plan'});
-  assert.deepEqual(resolveNativeOptions({permissionMode:'default'},{},{hasSession:true,priorOptionKeys:[]}),{permissionMode:'default'});
-  assert.throws(()=>resolveNativeOptions({},{},{hasSession:true,priorOptionKeys:['permissionMode']}),/permission_selection_required/);
-  assert.deepEqual(resolveNativeOptions({},{permissionMode:'plan'},{hasSession:true,priorOptionKeys:['permissionMode']}),{permissionMode:'plan'});
-  assert.throws(()=>resolveNativeOptions({},{permissionMode:'bypassPermissions'},{}),/capability_required/);
+test('resolveNativeOptions merges host defaults with task options while enforcing bypass capability',()=>{
+  assert.deepEqual(resolveNativeOptions({permissionMode:'default'},{permissionMode:'plan'}),{permissionMode:'plan'});
+  assert.deepEqual(resolveNativeOptions({permissionMode:'default'},{}),{permissionMode:'default'});
+  assert.deepEqual(resolveNativeOptions({},{permissionMode:'plan'}),{permissionMode:'plan'});
+  assert.throws(()=>resolveNativeOptions({},{permissionMode:'bypassPermissions'}),/capability_required/);
 });
 test('review tool handlers reject restore and branch reports independently of native hooks',async()=>{
   const memoryRoot=mkdtempSync('/private/tmp/claude-review-boundary-'),tools=createBranchTools({memoryRoot});
   try{
-    for(const params of [{tool:'bernard_mem_memory',arguments:{op:'restore'}},{tool:'bernard_branch_status',arguments:{kind:'progress',background:'Synthetic',message:'Synthetic'}}]){
+    for(const params of [{tool:'bernard_mem_memory',arguments:{op:'restore'}},{tool:'bernard_mem_memory',arguments:{op:'remember'}},{tool:'bernard_branch_status',arguments:{kind:'progress',background:'Synthetic',message:'Synthetic'}}]){
       const result=await tools.execute(params,{mode:'review',threadId:randomUUID(),callId:randomUUID()});
-      assert.equal(result.success,false);assert.match(result.contentItems[0].text,/BRANCH_TOOL_FORBIDDEN/);
+      assert.equal(result.success,false);assert.match(result.contentItems[0].text,/BRANCH_TOOL_FORBIDDEN|MEMORY_READ_ONLY/);
     }
   }finally{await tools.close();}
 });
@@ -267,7 +266,6 @@ test('business completion is durable before explicit isolated review and retains
     assert.equal(f.executor.nativeStatus(f.job).review,undefined);
     const businessResult=f.executor.nativeStatus(f.job).last_result;
     await assert.rejects(f.execute({tool:'bernard_mem_memory'},new AbortController().signal),/tool_phase_invalid/);
-    await assert.rejects(f.executor.setPermissionMode(f.job,'plan'),/live_session_required/);
     assert.equal(await f.executor.acceptDelivery(followup(f,worker),()=>{},()=>true),'requires_task_action');
     const reviewed=worker.review(new AbortController().signal);assert.equal(worker.review(new AbortController().signal),reviewed);await reviewed;
     assert.equal(f.starts.length,2);assert.equal(f.starts[1].mode,'review');
@@ -294,26 +292,10 @@ test('a task bypass request requires the host capability and freezes it for live
       f.block();worker=await f.executor.factory(f.job);const running=worker.run(f.store.requirements(f.job.id),f.job.revision);
       await started(f);
       assert.deepEqual(f.starts[0].nativeOptions,{permissionMode:'bypassPermissions',allowDangerouslySkipPermissions:true});
-      writeFileSync(filename,JSON.stringify({'claude-code':{permissionMode:'default',allowDangerouslySkipPermissions:false}}));
-      await f.executor.setPermissionMode(f.job,'plan');
-      assert.deepEqual(await f.executor.setPermissionMode(f.job,'bypassPermissions'),{permissionMode:'bypassPermissions'});
       f.release();assert.equal(await running,'BUSINESS_RESULT');await worker.review(new AbortController().signal);await worker.dispose();worker=undefined;
       assert.equal(f.starts[1].mode,'review');assert.equal(f.starts[1].nativeOptions,undefined,'business bypass capability is not sent to review');
     }finally{await worker?.dispose();await f.close();}
   }
-});
-test('editing host capability cannot expand an already running session',async()=>{
-  const f=fixture();let worker;
-  try{
-    const filename=join(f.root,'config/native-executors.json');
-    writeFileSync(filename,JSON.stringify({'claude-code':{permissionMode:'default',allowDangerouslySkipPermissions:false}}));
-    f.block();worker=await f.executor.factory(f.job);const running=worker.run(f.store.requirements(f.job.id),f.job.revision);
-    await started(f);
-    writeFileSync(filename,JSON.stringify({'claude-code':{permissionMode:'default',allowDangerouslySkipPermissions:true}}));
-    await assert.rejects(f.executor.setPermissionMode(f.job,'bypassPermissions'),/capability_required/);
-    assert.equal(f.executor.nativeStatus(f.job).permissionMode,undefined);
-    f.release();assert.equal(await running,'BUSINESS_RESULT');await worker.dispose();worker=undefined;
-  }finally{await worker?.dispose();await f.close();}
 });
 test('queued native follow-up gets durable ACK from full native user message rather than write acknowledgment',async()=>{
   const f=fixture();try{
@@ -393,7 +375,6 @@ test('native approval keeps the worker alive and uses the same native session af
     assert.equal(f.executor.nativeStatus(f.job).pending_interactions,1);assert.equal(f.starts.length,1);assert.equal(f.store.get(f.job.id).status,'running');
     resolveAnswer({decision:'allow'});while(!f.interactionResponses.length)await new Promise(resolve=>setImmediate(resolve));
     assert.equal(f.interactionResponses[0].result.behavior,'allow');
-    assert.deepEqual(await f.executor.setPermissionMode(f.job,'plan'),{permissionMode:'plan'});
     f.release();assert.equal(await running,'BUSINESS_RESULT');await worker.dispose();
   }finally{await f.close();}
 });

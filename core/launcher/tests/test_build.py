@@ -59,7 +59,7 @@ class BuildTests(unittest.TestCase):
         (self.source / 'core/config/pi-connect.json').write_text(json.dumps({
             'commit': 'fixture', 'archive': 'https://invalid.example/never-used',
             'sha256': hashlib.sha256(archive.read_bytes()).hexdigest()}))
-        for name in ('install.sh', 'start.sh', 'core/launcher/main.py', 'core/launcher/im-config.go'):
+        for name in ('install.sh', 'start.sh', 'core/launcher/main.py'):
             shutil.copy2(SOURCE / name, self.source / name)
         self.tools = self.base / 'tools'
         self.tools.mkdir()
@@ -93,7 +93,7 @@ class BuildTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(list(caller.iterdir()), [])
         calls = [json.loads(line) for line in self.log.read_text().splitlines()]
-        self.assertEqual([call['tool'] for call in calls], ['npm', 'npm', 'go', 'pnpm', 'npm', 'pnpm', 'pnpm', 'go', 'go'] * 2)
+        self.assertEqual([call['tool'] for call in calls], ['npm', 'npm', 'go', 'pnpm', 'npm', 'pnpm', 'pnpm', 'go'] * 2)
         self.assertEqual(calls[0]['args'], ['ci'])
         self.assertEqual(calls[1]['args'], ['run', 'build:memory'])
         self.assertEqual(calls[2]['args'], ['mod', 'download'])

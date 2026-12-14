@@ -3,10 +3,11 @@
  * PreToolUse + permission guardrails, and clean teardown. */
 import {spawn} from 'node:child_process';
 import {createInterface} from 'node:readline';
-import {pathToFileURL,fileURLToPath} from 'node:url';
+import {fileURLToPath} from 'node:url';
 import {randomUUID} from 'node:crypto';
 import {accessSync,constants,existsSync,lstatSync,mkdirSync,readdirSync,readFileSync,renameSync,rmSync,statSync,writeFileSync} from 'node:fs';
-import {isAbsolute,join,resolve} from 'node:path';
+import {tmpdir} from 'node:os';
+import {extname,isAbsolute,join,resolve,win32} from 'node:path';
 import {StringDecoder} from 'node:string_decoder';
 import {branchToolGuard,approvedBernardTool,extractToolInvocation} from '../hooks/pre-tool-guard.mjs';
 import {agyModes,validateAgyNativeOptions} from './native-options.mjs';
@@ -20,60 +21,130 @@ const THOUGHT_SUFFIX=/-(low|medium|high|xhigh|max)$/i;
 
 const object=value=>value!==null&&typeof value==='object'&&!Array.isArray(value);
 const shellQuote=value=>`'${String(value).replace(/'/g,`'\\''`)}'`;
+const winQuote=value=>`"${String(value).replace(/"/g,'\\"')}"`;
 
-function findInPath(binary,pathEnv=''){
-  for(const dir of String(pathEnv).split(process.platform==='win32'?';':':').filter(Boolean)){
-    const candidate=join(dir,binary);
-    try{if(statSync(candidate).isFile()){accessSync(candidate,constants.X_OK);return candidate;}}catch{}
+function readEnvInsensitive(environment,name){
+  if(!environment||typeof environment!=='object')return undefined;
+  if(environment[name]!==undefined)return environment[name];
+  const target=name.toLowerCase();
+  for(const [k,v] of Object.entries(environment)){
+    if(k.toLowerCase()===target)return v;
   }
   return undefined;
 }
 
-export function agyExecutable(environment=process.env){
+function isExecutableFile(candidate,platform=process.platform){
+  try{
+    if(!statSync(candidate).isFile())return false;
+    if(platform!=='win32')accessSync(candidate,constants.X_OK);
+    return true;
+  }catch{
+    return false;
+  }
+}
+
+function winPathExtensions(environment){
+  const raw=String(readEnvInsensitive(environment,'PATHEXT')||'.COM;.EXE;.BAT;.CMD');
+  const exts=[];
+  for(const item of raw.split(';')){
+    const clean=item.trim().toLowerCase();
+    if(clean&&clean.startsWith('.')&&!exts.includes(clean))exts.push(clean);
+  }
+  for(const fallback of ['.exe','.cmd','.bat','.com']){
+    if(!exts.includes(fallback))exts.push(fallback);
+  }
+  return exts;
+}
+
+function findInPath(binary,environment=process.env,platform=process.platform){
+  const pathEnv=typeof environment==='string'?environment:readEnvInsensitive(environment,'PATH')||'';
+  const delim=platform==='win32'?';':':';
+  const hasExt=Boolean(extname(binary));
+  const names=platform==='win32'
+    ?(hasExt?[binary]:[...winPathExtensions(typeof environment==='object'?environment:{}).map(ext=>binary+ext),binary])
+    :[binary];
+  for(const rawDir of String(pathEnv).split(delim)){
+    const dir=platform==='win32'?rawDir.trim().replace(/^"(.*)"$/,'$1'):rawDir;
+    if(!dir)continue;
+    for(const name of names){
+      const candidate=join(dir,name);
+      if(isExecutableFile(candidate,platform))return candidate;
+    }
+  }
+  return undefined;
+}
+
+export function agyExecutable(environment=process.env,platform=process.platform){
   const explicit=environment.BERNARD_AGY_EXECUTABLE;
   if(explicit!==undefined&&explicit!==''){
-    if(!isAbsolute(explicit))throw Error('agy_executable_must_be_absolute');
-    try{if(!statSync(explicit).isFile())throw Error();accessSync(explicit,constants.X_OK);}catch{throw Error('agy_executable_unavailable');}
+    const abs=platform==='win32'?(win32.isAbsolute(explicit)||isAbsolute(explicit)):isAbsolute(explicit);
+    if(!abs)throw Error('agy_executable_must_be_absolute');
+    if(!isExecutableFile(explicit,platform))throw Error('agy_executable_unavailable');
     return explicit;
   }
-  const found=findInPath('agy',environment.PATH);
+  const found=findInPath('agy',environment,platform);
   if(!found)throw Error('agy_executable_unavailable');
   return found;
 }
 
-function hasPrivateOauthFile(home){
+export function acpSpawnSpec(executable,args,environment=process.env,platform=process.platform){
+  if(platform==='win32'&&/\.(?:cmd|bat)$/i.test(String(executable||''))){
+    const comspec=readEnvInsensitive(environment,'COMSPEC')||'cmd.exe';
+    const quoteCmd=value=>`"${String(value).replace(/"/g,'""')}"`;
+    const rendered=[quoteCmd(executable),...args.map(arg=>/[\s"&|<>^()]/.test(String(arg))?quoteCmd(arg):String(arg))].join(' ');
+    return {
+      command:comspec,
+      args:['/d','/s','/c',`"${rendered}"`],
+      options:{shell:false,windowsVerbatimArguments:true},
+    };
+  }
+  return {command:executable,args,options:{shell:false}};
+}
+
+export function isMainModule(metaUrl,argv1=process.argv[1],platform=process.platform){
+  if(!argv1)return false;
+  const selfPath=resolve(fileURLToPath(metaUrl));
+  const entryPath=resolve(argv1);
+  return platform==='win32'
+    ?selfPath.toLowerCase()===entryPath.toLowerCase()
+    :selfPath===entryPath;
+}
+
+function hasPrivateAuthState(home){
   if(!home)return false;
-  const dirs=[join(home,'.gemini','antigravity-cli'),join(home,'.gemini')];
-  const ignored=new Set(['settings.json','hooks.json','mcp_config.json','executor.env','antigravity-cli','config','brain','log','updater']);
-  for(const dir of dirs){
+  for(const dir of [join(home,'.gemini','antigravity-cli'),join(home,'.gemini')]){
     if(!existsSync(dir))continue;
     try{
       for(const entry of readdirSync(dir)){
-        if(ignored.has(entry))continue;
-        if(/(?:oauth|token|cred|auth)/i.test(entry)){
-          const full=join(dir,entry);
-          const st=lstatSync(full);
-          if(st.isFile()&&!st.isSymbolicLink()&&st.size>0)return true;
+        if(['hooks.json','mcp_config.json','executor.env','antigravity-cli','config','brain','log','updater'].includes(entry))continue;
+        const full=join(dir,entry);
+        const st=lstatSync(full);
+        if(!st.isFile()||st.isSymbolicLink()||st.size===0)continue;
+        if(entry==='settings.json'){
+          try{const parsed=JSON.parse(readFileSync(full,'utf8'));if(object(parsed)&&Object.keys(parsed).length>0)return true;}catch{}
+          continue;
         }
+        return true;
       }
     }catch{}
   }
   return false;
 }
 
-export function assertCredentialBoundary(environment=process.env,nativeOptions={}){
+export function assertCredentialBoundary(environment=process.env,nativeOptions={},options={}){
+  if(options?.useHostProfile===true)return;
   if(nativeOptions.allowSharedOsKeyring===true)return;
   if(environment.GEMINI_API_KEY?.trim()||environment.ANTIGRAVITY_API_KEY?.trim())return;
   if(environment.AGY_ADC_AUTH==='true')return;
   const gac=environment.GOOGLE_APPLICATION_CREDENTIALS?.trim();
   if(gac&&isAbsolute(gac)&&existsSync(gac))return;
-  if(hasPrivateOauthFile(environment.HOME))return;
-  throw Error('agy_credentials_required: 未配置实例私有凭据（GEMINI_API_KEY / GOOGLE_APPLICATION_CREDENTIALS / AGY_ADC_AUTH / 实例 OAuth 文件），且未授权 allowSharedOsKeyring。');
+  if(hasPrivateAuthState(environment.HOME||environment.USERPROFILE))return;
+  throw Error('agy_credentials_required: 未配置实例私有凭据（GEMINI_API_KEY / GOOGLE_APPLICATION_CREDENTIALS / AGY_ADC_AUTH / 实例私有配置），且未授权 allowSharedOsKeyring。');
 }
 
 /** Ensure Bernard's PreToolUse guard hook is registered in <HOME>/.gemini/config/hooks.json
  * without disturbing any user-defined hooks in the same file. */
-export function ensureGuardHook(home){
+export function ensureGuardHook(home,{platform=process.platform}={}){
   if(!home)return;
   const configDir=join(resolve(home),'.gemini','config');
   mkdirSync(configDir,{recursive:true,mode:0o700});
@@ -81,14 +152,15 @@ export function ensureGuardHook(home){
   let current={};
   if(existsSync(hooksFile)){
     const info=lstatSync(hooksFile);
-    if(info.isSymbolicLink()||!info.isFile()||info.nlink!==1)throw Error('agy_hooks_file_must_be_private');
+    if(info.isSymbolicLink()||!info.isFile())throw Error('agy_hooks_file_must_be_private');
     try{
       const parsed=JSON.parse(readFileSync(hooksFile,'utf8'));
       if(!object(parsed))throw Error();
       current=parsed;
     }catch{throw Error('agy_hooks_config_invalid');}
   }
-  const command=`${shellQuote(process.execPath)} --experimental-strip-types ${shellQuote(HOOK_SCRIPT)}`;
+  const quote=platform==='win32'?winQuote:shellQuote;
+  const command=`${quote(process.execPath)} --experimental-strip-types ${quote(HOOK_SCRIPT)}`;
   const desired={
     enabled:true,
     PreToolUse:[{matcher:'*',hooks:[{type:'command',command,timeout:15}]}],
@@ -106,7 +178,7 @@ function readInstanceMcpMap(home){
   const file=join(home,'.gemini','config','mcp_config.json');
   if(!existsSync(file))return {};
   const info=lstatSync(file);
-  if(info.isSymbolicLink()||!info.isFile()||info.nlink!==1)throw Error('agy_mcp_config_must_be_private');
+  if(info.isSymbolicLink()||!info.isFile())throw Error('agy_mcp_config_must_be_private');
   let parsed;
   try{parsed=JSON.parse(readFileSync(file,'utf8'));}catch{return {};}
   return object(parsed?.mcpServers)?parsed.mcpServers:{};
@@ -387,24 +459,26 @@ export async function serve({spawnProcess=spawn,environment=process.env}={}){
     acpPending.clear();
     if(child&&child.exitCode===null){
       try{child.stdin.end();}catch{}
-      try{child.kill('SIGTERM');}catch{}
+      try{process.platform==='win32'?child.kill():child.kill('SIGTERM');}catch{}
       await Promise.race([
         new Promise(resolve=>child.once('exit',resolve)),
         new Promise(resolve=>setTimeout(resolve,1000)),
       ]);
-      if(child.exitCode===null)try{child.kill('SIGKILL');}catch{}
+      if(child.exitCode===null)try{process.platform==='win32'?child.kill():child.kill('SIGKILL');}catch{}
     }
     cleanupGuardState();
   };
+
+  const effectiveHome=environment.HOME||environment.USERPROFILE;
 
   const handle=async request=>{
     const {id,op,params={}}=request;
     try{
       let value;
       if(op==='lookup'){
-        value=lookupReceipts({home:environment.HOME,...params});
+        value=lookupReceipts({home:effectiveHome,...params});
       }else if(op==='readTranscript'){
-        value=readTranscriptExcerpt(environment.HOME,params.sessionId,params);
+        value=readTranscriptExcerpt(effectiveHome,params.sessionId,params);
       }else if(op==='check'){
         const executable=agyExecutable(environment);
         value={ready:true,executable};
@@ -412,9 +486,13 @@ export async function serve({spawnProcess=spawn,environment=process.env}={}){
         if(child)throw Error('agy_session_already_started');
         const executable=agyExecutable(environment);
         const review=params.mode==='review';
+        const useHostProfile=params.useHostProfile===true;
+        const skipGuardHookInstall=params.skipGuardHookInstall===true;
         const native=validateAgyNativeOptions(params.nativeOptions||{});
-        assertCredentialBoundary(environment,native);
-        ensureGuardHook(environment.HOME);
+        assertCredentialBoundary(environment,native,{useHostProfile});
+        if(!skipGuardHookInstall){
+          ensureGuardHook(effectiveHome);
+        }
 
         business={businessActive:true};
         approvedSet=new Set(Array.isArray(params.approvedTools)?params.approvedTools:[]);
@@ -425,7 +503,7 @@ export async function serve({spawnProcess=spawn,environment=process.env}={}){
           allowBypass:!review&&native.allowDangerouslySkipPermissions===true,
         });
 
-        const tmpDir=environment.TMPDIR||environment.HOME||'/tmp';
+        const tmpDir=environment.TMPDIR||environment.TEMP||environment.TMP||effectiveHome||tmpdir();
         mkdirSync(tmpDir,{recursive:true,mode:0o700});
         guardStateFile=join(tmpDir,`agy-guard-${randomUUID()}.json`);
         writeGuardState(guardStateFile,{businessActive:true,counters:guard.counters});
@@ -438,8 +516,9 @@ export async function serve({spawnProcess=spawn,environment=process.env}={}){
           BERNARD_AGY_GUARD_STATE_FILE:guardStateFile,
         };
         const args=acpSpawnArgs(review?{sandbox:false}:native);
+        const spec=acpSpawnSpec(executable,args,childEnv);
         acpClosed=false;
-        child=spawnProcess(executable,args,{cwd:params.cwd,env:childEnv,stdio:['pipe','pipe','pipe']});
+        child=spawnProcess(spec.command,spec.args,{cwd:params.cwd,env:childEnv,stdio:['pipe','pipe','pipe'],...spec.options});
         const decoder=new StringDecoder('utf8');
         child.stdout.on('data',chunk=>{
           if(acpClosed)return;
@@ -481,7 +560,7 @@ export async function serve({spawnProcess=spawn,environment=process.env}={}){
           clientCapabilities:{fs:{readTextFile:false,writeTextFile:false},terminal:false},
           clientInfo:{name:'bernard-agy-branch',version:'1.0.0'},
         });
-        const mcpServers=buildAcpMcpServers(params.mcpServer,{home:environment.HOME,review,extraMcpServers:review?[]:params.extraMcpServers});
+        const mcpServers=buildAcpMcpServers(params.mcpServer,{home:effectiveHome,review,extraMcpServers:review?[]:params.extraMcpServers});
         const meta=params.instructions?{antigravity:{systemPrompt:{append:String(params.instructions)}}}:undefined;
 
         const openSession=async()=>{
@@ -635,6 +714,6 @@ export async function serve({spawnProcess=spawn,environment=process.env}={}){
   input.on('close',()=>{void stopChild().finally(()=>process.exit(0));});
 }
 
-if(import.meta.url===pathToFileURL(process.argv[1]||'').href){
+if(isMainModule(import.meta.url)){
   await serve();
 }

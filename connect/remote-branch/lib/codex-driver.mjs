@@ -1,14 +1,16 @@
-import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
-import { extname, join, resolve } from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 import { CodexAppServer } from '../../codex/plugins/bernard-codex/lib/app-server.mjs';
 import { CodexSession } from '../../codex/plugins/bernard-codex/lib/codex-session.mjs';
 import { validateCodexNativeOptions, validateCodexTaskNativeOptions, resolveNativeOptions, codexThreadOptions, codexTurnOptions } from '../../codex/plugins/bernard-codex/lib/native-options.mjs';
 import { answerNativeRequest } from '../../codex/plugins/bernard-codex/lib/native-interactions.mjs';
 import { branchHookArgs, hookSessionState } from '../../codex/plugins/bernard-codex/lib/branch-hooks.mjs';
 import { nativeCodexConfigArgs } from '../../codex/plugins/bernard-codex/lib/native-model.mjs';
+import { createToolBridge } from '../../codex/plugins/bernard-codex/lib/tool-bridge.mjs';
 import { sanitize } from '../../codex/plugins/bernard-codex/lib/context.mjs';
-import { MAX_ARTIFACTS_PER_WORK, MAX_ARTIFACT_FILE_BYTES } from './protocol.mjs';
+import { readonlyToolCatalog, READ_ONLY_MEMORY_OPS } from '@bernard/mem';
+import { collectMarkdownHtmlArtifacts } from './artifacts.mjs';
 
 const FOREIGN_ENV_RE = /^(?:OPENAI_|ANTHROPIC_|CLAUDE_|CODEX_|AGY_|ANTIGRAVITY_|TADA_|AWS_|AZURE_|BEDROCK_|VERTEX_|GOOGLE_|GEMINI_|GCLOUD_|CLOUD_ML_|CLOUDSDK_|PI_CODING_AGENT_DIR$|NODE_OPTIONS$|LD_PRELOAD$|DYLD_INSERT_LIBRARIES$|BERNARD_|PI_|(?:HTTP|HTTPS|ALL|NO)_PROXY$)/i;
 const PROXY_KEYS = new Set(['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY', 'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy']);
@@ -115,35 +117,6 @@ function summarizeProgressEvent(event) {
   return '';
 }
 
-function collectMarkdownHtmlArtifacts(artifactsDir) {
-  if (!existsSync(artifactsDir)) return [];
-  const realBase = realpathSync(artifactsDir);
-  const entries = readdirSync(realBase).sort();
-  const collected = [];
-  for (const name of entries) {
-    if (collected.length >= MAX_ARTIFACTS_PER_WORK) break;
-    const ext = extname(name).toLowerCase();
-    if (ext !== '.md' && ext !== '.html') continue;
-    const full = join(realBase, name);
-    let info;
-    try { info = lstatSync(full); } catch { continue; }
-    if (info.isSymbolicLink() || !info.isFile() || info.nlink !== 1) continue;
-    if (info.size === 0 || info.size > MAX_ARTIFACT_FILE_BYTES) continue;
-    const real = realpathSync(full);
-    if (!real.startsWith(realBase + '/')) continue;
-    const bytes = readFileSync(real);
-    const sha256 = createHash('sha256').update(bytes).digest('hex');
-    collected.push({
-      name,
-      format: ext === '.html' ? 'html' : 'markdown',
-      path: real,
-      size: bytes.length,
-      sha256,
-    });
-  }
-  return collected;
-}
-
 export function createRemoteCodexDriver({
   config,
   baseEnv = process.env,
@@ -165,7 +138,8 @@ export function createRemoteCodexDriver({
 
   function validateSubmit({ native_options = {}, runtime } = {}) {
     const taskOptions = extractCodexTaskOptions(native_options);
-    const resolved = resolveNativeOptions(hostNativeOptions, taskOptions, { hasSession: false, priorOptionKeys: [] });
+    const resolved = resolveNativeOptions(hostNativeOptions, taskOptions);
+    const selectedOptionKeys = ['sandbox', 'approvalPolicy', 'collaborationMode'].filter(k => Object.hasOwn(taskOptions, k));
     let normalizedRuntime;
     if (runtime !== undefined && runtime !== null) {
       if (typeof runtime !== 'object' || Array.isArray(runtime)) throw Error('remote_runtime_invalid');
@@ -184,12 +158,37 @@ export function createRemoteCodexDriver({
       }
       normalizedRuntime = { ...(model ? { model } : {}), ...(reasoningEffort ? { reasoningEffort } : {}) };
     }
-    return { resolvedNativeOptions: resolved, runtime: normalizedRuntime };
+    return { resolvedNativeOptions: resolved, runtime: normalizedRuntime, selectedOptionKeys };
+  }
+
+  async function inspectDelivery({ deliveryKey, text, sessionId, workspaceDir } = {}) {
+    if (!sessionId || !workspaceDir || !deliveryKey || !text) return null;
+    const { env } = buildCodexEnv(config, baseEnv);
+    const client = appServerFactory({
+      command,
+      args: nativeCodexConfigArgs(),
+      cwd: workspaceDir,
+      env,
+    });
+    const session = sessionFactory(client);
+    try {
+      await client.start();
+      const found = await session.lookupReceipts({
+        threadId: sessionId,
+        deliveries: [{ id: 1, clientId: deliveryKey, text }],
+      });
+      const rec = found?.get(1);
+      return rec?.entry_id ? { entryId: String(rec.entry_id), sessionId } : null;
+    } finally {
+      try { session.dispose(); } catch {}
+      await client.close().catch(() => {});
+    }
   }
 
   return {
     executor: 'codex-cli',
     validateSubmit,
+    inspectDelivery,
     async run({
       workId,
       parentRevision,
@@ -199,21 +198,33 @@ export function createRemoteCodexDriver({
       outputDir,
       nativeOptions,
       runtime,
+      resumeSessionId,
+      priorOptionKeys = [],
+      onHandle,
       signal,
       onPidGroup,
       onSessionId,
       onProgress,
       requestInteraction,
       onArtifacts,
+      memoryRead,
+      queryMemory,
     }) {
       mkdirSync(outputDir, { recursive: true, mode: 0o700 });
       const artifactsDir = join(outputDir, 'artifacts');
       mkdirSync(artifactsDir, { recursive: true, mode: 0o700 });
 
-      const { resolvedNativeOptions, runtime: normalizedRuntime } = validateSubmit({ native_options: nativeOptions, runtime });
+      const { resolvedNativeOptions, runtime: normalizedRuntime } = validateSubmit({
+        native_options: nativeOptions,
+        runtime,
+        hasSession: Boolean(resumeSessionId),
+        priorOptionKeys,
+      });
       const branchInstructions = [
+        ...(memoryRead?.enabled && memoryRead.prompt ? [memoryRead.prompt] : []),
         '你是受 Bernard 远程调度的独立 Codex 执行分支。',
         '所有对外 IM/Web 输出由上级 Bernard 唯一 main 审阅发送；禁止直接外发消息或递归创建 Bernard 任务。',
+        ...(memoryRead?.enabled ? ['当前分支已接入上级 main 共享记忆的只读代理（bernard_mem_memory，仅支持 topics/search/read/revisions，不写入）；如有值得沉淀的新知识或工具候选，请在最终答复末尾列出。'] : []),
         `如需交付可持续阅读的正式 Markdown 或 HTML 报告/静态页产物，请将最终文件写入专属产物目录：${artifactsDir}（仅 .md 与 .html 会被回传，单文件 ≤ 8MiB）。`,
         '直接将业务结论作为最终答复返回；不要在答复中倾倒原始日志或密钥。',
       ].join('\n');
@@ -239,6 +250,27 @@ export function createRemoteCodexDriver({
       const pendingFileChanges = new Map();
       const businessAbort = new AbortController();
       const runSignal = AbortSignal.any([signal, businessAbort.signal]);
+      let memBridge;
+      if (memoryRead?.enabled && typeof queryMemory === 'function') {
+        memBridge = await createToolBridge({
+          cwd: workspaceDir,
+          environment: env,
+          definitions: () => readonlyToolCatalog,
+          approvedTools: ['bernard_mem_memory'],
+          execute: async (req, toolSignal) => {
+            if (req.tool !== 'bernard_mem_memory' || !READ_ONLY_MEMORY_OPS.includes(req.arguments?.op)) {
+              return { success: false, contentItems: [{ type: 'inputText', text: JSON.stringify({ error: { code: 'MEMORY_READ_ONLY', message: '远端记忆代理仅支持只读操作（topics/search/read/revisions）。' } }) }] };
+            }
+            try {
+              const combined = AbortSignal.any([runSignal, toolSignal]);
+              const value = await queryMemory({ tool: 'bernard_mem_memory', arguments: req.arguments, signal: combined });
+              return { success: true, contentItems: [{ type: 'inputText', text: JSON.stringify(value) }] };
+            } catch (err) {
+              return { success: false, contentItems: [{ type: 'inputText', text: JSON.stringify({ error: { code: err?.code || 'REMOTE_MEM_QUERY_FAILED', message: sanitize(String(err?.message || err), 600).text } }) }] };
+            }
+          },
+        });
+      }
 
       const bridgedInteractions = {
         async request(_job, req) {
@@ -310,16 +342,78 @@ export function createRemoteCodexDriver({
         }
         runSignal.throwIfAborted();
 
+        const threadConfig = {
+          ...(normalizedRuntime?.reasoningEffort ? { model_reasoning_effort: normalizedRuntime.reasoningEffort } : {}),
+          ...(memBridge?.config || {}),
+        };
         const threadParams = {
           cwd: workspaceDir,
           ...codexThreadOptions(resolvedNativeOptions),
           ...(normalizedRuntime?.model ? { model: normalizedRuntime.model } : {}),
-          ...(normalizedRuntime?.reasoningEffort ? { config: { model_reasoning_effort: normalizedRuntime.reasoningEffort } } : {}),
+          ...(Object.keys(threadConfig).length ? { config: threadConfig } : {}),
         };
-        const started = await session.startThread(threadParams);
-        threadId = started?.thread?.id;
+        const started = resumeSessionId
+          ? await session.resumeThread({ threadId: resumeSessionId, ...threadParams })
+          : await session.startThread(threadParams);
+        threadId = started?.thread?.id || resumeSessionId;
         if (!threadId) throw Error('codex_thread_id_missing');
         onSessionId?.(threadId);
+
+        onHandle?.({
+          async steer({ deliveryKey, text }) {
+            const expectedTurnId = session.activeTurnId(threadId);
+            if (!expectedTurnId || runSignal.aborted) {
+              const e = Error('codex_no_active_turn');
+              e.effect = 'none';
+              e.code = 'REMOTE_STEER_NO_EFFECT';
+              throw e;
+            }
+            let res;
+            try {
+              res = await session.steer({
+                threadId,
+                expectedTurnId,
+                input: [textInput(text)],
+                clientUserMessageId: deliveryKey,
+              });
+            } catch (err) {
+              if (
+                err?.code === 'CODEX_NO_ACTIVE_TURN'
+                || err?.effect === 'none'
+                || /no active turn|expected active turn|NO_ACTIVE_TURN/i.test(`${err?.message || ''} ${err?.code || ''}`)
+              ) {
+                err.effect = 'none';
+                err.code = 'REMOTE_STEER_NO_EFFECT';
+              }
+              throw err;
+            }
+            let entryId = (typeof res?.entryId === 'string' && res.entryId)
+              || (typeof res?.itemId === 'string' && res.itemId ? `${res.turnId || expectedTurnId}/${res.itemId}` : '');
+            if (!entryId) {
+              try {
+                const found = await session.lookupReceipts({
+                  threadId,
+                  deliveries: [{ id: 1, clientId: deliveryKey, text }],
+                  signal: runSignal,
+                });
+                const rec = found?.get(1);
+                if (rec?.entry_id) entryId = String(rec.entry_id);
+              } catch {}
+            }
+            if (!entryId) entryId = `${res?.turnId || expectedTurnId}/${deliveryKey}`;
+            return { entryId, sessionId: threadId };
+          },
+          async inspectDelivery({ deliveryKey, text }) {
+            if (!threadId || !deliveryKey || !text) return null;
+            const found = await session.lookupReceipts({
+              threadId,
+              deliveries: [{ id: 1, clientId: deliveryKey, text }],
+              signal: runSignal,
+            });
+            const rec = found?.get(1);
+            return rec?.entry_id ? { entryId: String(rec.entry_id), sessionId: threadId } : null;
+          },
+        });
 
         const turnNative = {
           model: normalizedRuntime?.model || started?.model,
@@ -365,6 +459,7 @@ export function createRemoteCodexDriver({
           });
         }
 
+        onHandle?.(null);
         hookDescriptor.businessActive = false;
         writeFileSync(hookDescriptorPath, JSON.stringify(hookDescriptor), { mode: 0o600 });
         businessAbort.abort();
@@ -390,11 +485,14 @@ export function createRemoteCodexDriver({
         const msg = sanitize(String(err?.message || err || '远端 Codex 执行失败'), 1800).text;
         throw Error(diagnostic ? `${msg}\n${diagnostic.slice(-1200)}` : msg);
       } finally {
+        try { onHandle?.(null); } catch {}
         hookDescriptor.businessActive = false;
         try { writeFileSync(hookDescriptorPath, JSON.stringify(hookDescriptor), { mode: 0o600 }); } catch {}
         businessAbort.abort();
         try { await session.interrupt({ threadId }); } catch {}
+        try { session.dispose(); } catch {}
         await client.close().catch(() => {});
+        await memBridge?.close().catch(() => {});
       }
     },
   };

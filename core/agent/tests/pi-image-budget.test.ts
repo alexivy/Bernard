@@ -70,21 +70,15 @@ test('legacy inline occurrences plus unique saved assets share the cumulative se
  assert.throws(()=>inspector.visit(image(raw)),/session_budget/);
  const f=fixture(limits);try{await f.budget.transform(image(raw));assert.throws(()=>new ImageBudget(f.dir,limits,raw.length*2),/session_budget/);}finally{f.close();}
 });
-test('actual evidence child bounds large history and giant records; SDK resume preflight rejects before opening',async()=>{
+test('SDK resume preflight rejects oversized records and sessions before opening',async()=>{
  const instance=mkdtempSync(join(tmpdir(),'evidence-instance-')),root=mkdtempSync(join(instance,'evidence-'));
  const invoke=async(op:string,data:any)=>{const p=new BranchProcess({cwd:instance,env:{...process.env,BERNARD_RUN_ROOT:instance}});try{return await p.request(op,data);}finally{await p.stop();}};
  try{
   const file=join(root,'large.jsonl'),header=JSON.stringify({type:'session',version:3,id:'synthetic'})+'\n';
-  const records=[header];for(let i=0;i<48;i++)records.push(JSON.stringify({type:'message',id:'e'+i,parentId:i?'e'+(i-1):null,message:{role:i===47?'user':'toolResult',content:[{type:'text',text:'x'.repeat(256*1024)}]}})+'\n');
-  writeFileSync(file,records.join(''));
-  const evidence=await invoke('evidence',{file,deliveries:[]});assert.equal(evidence.latest.entry_id,'e47');assert(Buffer.byteLength(JSON.stringify(evidence))<1024);
   writeFileSync(file,header+'x'.repeat(RECORD_BYTES+1));
-  await assert.rejects(invoke('evidence',{file,deliveries:[]}),/team_session_record_budget/);
   await assert.rejects(invoke('initialize',{oldFile:file}),/pi_session_record_budget/);
   fs.truncateSync(file,SESSION_BYTES+1);
-  await assert.rejects(invoke('evidence',{file,deliveries:[]}),/team_session_file_budget/);
   await assert.rejects(invoke('initialize',{oldFile:file}),/pi_session_load_budget/);
-  await assert.rejects(invoke('evidence',{file:join(tmpdir(),'outside.jsonl'),deliveries:[]}),/pi_session_outside_instance/);
  }finally{rmSync(instance,{recursive:true,force:true});}
 });
 

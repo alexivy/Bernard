@@ -3,9 +3,12 @@ import { closeSync, openSync, readSync } from 'node:fs';
 import http from 'node:http';
 import { join } from 'node:path';
 import {
+  DEFAULT_MEM_QUERY_TIMEOUT_MS,
   MAX_ARTIFACT_CHUNK_BYTES,
   MAX_INSTRUCTION_BYTES,
   MAX_LONG_POLL_WAIT_MS,
+  MAX_MEM_QUERY_RESPONSE_BYTES,
+  MAX_PENDING_MEM_QUERIES_PER_WORK,
   MAX_REMOTE_RPC_BYTES,
   REMOTE_BRANCH_PROTOCOL_VERSION,
   resolveRunnerAuthToken,
@@ -14,7 +17,9 @@ import {
   verifySecret,
 } from './protocol.mjs';
 import { RunnerStore } from './runner-store.mjs';
+import { MemToolCache } from './mem-tool-cache.mjs';
 import { createRemoteCodexDriver } from './codex-driver.mjs';
+import { createRemoteAgyDriver } from './agy-driver.mjs';
 
 const isObj = v => !!v && typeof v === 'object' && !Array.isArray(v);
 const TERMINAL = new Set(['completed', 'failed', 'cancelled', 'interrupted']);
@@ -72,15 +77,96 @@ export function createRemoteRunnerServer({
   const drivers = new Map();
   if (providedDrivers) {
     for (const [k, v] of Object.entries(providedDrivers)) drivers.set(k, v);
-  } else if (config.allowed_executors.includes('codex-cli')) {
-    drivers.set('codex-cli', createRemoteCodexDriver({ config, baseEnv: env }));
+  } else {
+    if (config.allowed_executors.includes('codex-cli')) {
+      drivers.set('codex-cli', createRemoteCodexDriver({ config, baseEnv: env }));
+    }
+    if (config.allowed_executors.includes('antigravity-cli')) {
+      drivers.set('antigravity-cli', createRemoteAgyDriver({ config, baseEnv: env }));
+    }
   }
 
   const liveRuns = new Map(); // work_id -> { abort: AbortController, promise, pidGroup }
   const liveInteractions = new Map(); // interaction_id -> { resolve, reject, timer, cleanup }
+  const liveMemQueries = new Map(); // query_id -> { queryId, workId, parentRevision, tool, arguments, cachedRevision, created, resolve, reject, timer, cleanup }
+  const memToolCache = new MemToolCache(config.state_dir);
   let closing = false;
 
   const availableWorkspaceNames = () => Object.keys(config.workspaces || {});
+
+  function parseMemoryReadOption(raw) {
+    if (!isObj(raw) || raw.enabled !== true) return { enabled: false, prompt: '' };
+    const prompt = typeof raw.prompt === 'string' ? raw.prompt.slice(0, 32000) : '';
+    return { enabled: true, prompt };
+  }
+
+  function settleLiveMemQuery(queryId, err, response) {
+    const entry = liveMemQueries.get(queryId);
+    if (!entry) return;
+    liveMemQueries.delete(queryId);
+    clearTimeout(entry.timer);
+    entry.cleanup?.();
+    err ? entry.reject(err) : entry.resolve(response);
+  }
+
+  function cancelWorkMemQueries(workId, reason = 'work_ended') {
+    for (const [queryId, entry] of [...liveMemQueries.entries()]) {
+      if (entry.workId === workId) {
+        settleLiveMemQuery(queryId, Error(`remote_mem_query_${reason}`));
+      }
+    }
+  }
+
+  function pendingMemQueriesForWork(workId) {
+    const list = [];
+    for (const entry of liveMemQueries.values()) {
+      if (entry.workId !== workId) continue;
+      list.push({
+        query_id: entry.queryId,
+        work_id: entry.workId,
+        parent_revision: entry.parentRevision,
+        tool: entry.tool,
+        arguments: entry.arguments,
+        ...(entry.cachedRevision !== undefined ? { cached_revision: entry.cachedRevision } : {}),
+        created: entry.created,
+      });
+    }
+    return list;
+  }
+
+  function createMemQueryWaiter({ workId, parentRevision, tool, arguments: args, cachedRevision, signal }) {
+    if (signal?.aborted) return Promise.reject(Error('remote_mem_query_aborted'));
+    if (closing) return Promise.reject(Error('runner_closing'));
+    const activeForWork = pendingMemQueriesForWork(workId).length;
+    if (activeForWork >= MAX_PENDING_MEM_QUERIES_PER_WORK) {
+      return Promise.reject(Error('remote_mem_query_concurrency_limit'));
+    }
+    const queryId = randomUUID();
+    const created = Date.now();
+    return new Promise((resolve, reject) => {
+      const onAbort = () => settleLiveMemQuery(queryId, Error('remote_mem_query_aborted'));
+      const timer = setTimeout(() => {
+        settleLiveMemQuery(queryId, Error('remote_mem_query_timeout'));
+      }, DEFAULT_MEM_QUERY_TIMEOUT_MS);
+      timer.unref();
+      const cleanup = () => signal?.removeEventListener('abort', onAbort);
+      liveMemQueries.set(queryId, {
+        queryId,
+        workId,
+        parentRevision,
+        tool,
+        arguments: args,
+        ...(Number.isSafeInteger(cachedRevision) && cachedRevision >= 1 ? { cachedRevision } : {}),
+        created,
+        resolve,
+        reject,
+        timer,
+        cleanup,
+      });
+      signal?.addEventListener('abort', onAbort, { once: true });
+      store.notify(workId);
+    });
+  }
 
   function settleLiveInteraction(interactionId, err, response) {
     const entry = liveInteractions.get(interactionId);
@@ -147,10 +233,22 @@ export function createRemoteRunnerServer({
     return response;
   }
 
-  function startBackgroundRun(runRow, { instruction, nativeOptions, runtime, driver }) {
+  function startBackgroundRun(runRow, { instruction, nativeOptions, runtime, driver, resumeSessionId = null, priorOptionKeys = [], memoryRead = { enabled: false, prompt: '' } }) {
     const abort = new AbortController();
-    const live = { abort, pidGroup: null, promise: null };
+    const live = { abort, pidGroup: null, promise: null, handle: null, parentRevision: Number(runRow.parent_revision) };
     liveRuns.set(runRow.work_id, live);
+    const queryMemory = memoryRead?.enabled
+      ? memToolCache.createSessionProxy(runRow.parent_instance_id, ({ tool, arguments: args, cachedRevision, signal }) =>
+        createMemQueryWaiter({
+          workId: runRow.work_id,
+          parentRevision: runRow.parent_revision,
+          tool,
+          arguments: args,
+          cachedRevision,
+          signal: signal ? AbortSignal.any([abort.signal, signal]) : abort.signal,
+        }),
+      )
+      : undefined;
 
     live.promise = (async () => {
       try {
@@ -163,7 +261,13 @@ export function createRemoteRunnerServer({
           outputDir: runRow.output_dir,
           nativeOptions,
           runtime,
+          ...(resumeSessionId ? { resumeSessionId } : {}),
+          priorOptionKeys,
+          ...(memoryRead?.enabled ? { memoryRead, queryMemory } : {}),
           signal: abort.signal,
+          onHandle: handle => {
+            if (liveRuns.get(runRow.work_id) === live) live.handle = handle || null;
+          },
           onPidGroup: pid => {
             live.pidGroup = pid;
             store.setPidGroup(runRow.work_id, pid);
@@ -189,16 +293,20 @@ export function createRemoteRunnerServer({
             }
           },
         });
+        if (outcome?.sessionId) store.setSessionId(runRow.work_id, outcome.sessionId);
         store.cancelWorkInteractions(runRow.work_id, 'work_completed');
+        cancelWorkMemQueries(runRow.work_id, 'work_completed');
         if (store.finishRun(runRow.work_id, 'completed', { resultText: outcome.text })) {
+          const finalRun = store.getRun(runRow.work_id);
           store.appendEvent(runRow.work_id, runRow.parent_revision, 'completed', {
             message: outcome.text,
             plan_only: !!outcome.planOnly,
-            session_id: outcome.sessionId || null,
+            session_id: outcome.sessionId || finalRun?.session_id || null,
           });
         }
       } catch (err) {
         store.cancelWorkInteractions(runRow.work_id, abort.signal.aborted ? 'cancelled' : 'failed');
+        cancelWorkMemQueries(runRow.work_id, abort.signal.aborted ? 'cancelled' : 'failed');
         const cancelled = abort.signal.aborted || err?.code === 'REMOTE_CANCELLED';
         const status = cancelled ? 'cancelled' : 'failed';
         const message = String(err?.message || err || (cancelled ? '任务已取消。' : '远端执行失败。'));
@@ -206,7 +314,8 @@ export function createRemoteRunnerServer({
           store.appendEvent(runRow.work_id, runRow.parent_revision, status, { error: message });
         }
       } finally {
-        liveRuns.delete(runRow.work_id);
+        live.handle = null;
+        if (liveRuns.get(runRow.work_id) === live) liveRuns.delete(runRow.work_id);
       }
     })();
   }
@@ -223,7 +332,16 @@ export function createRemoteRunnerServer({
         no_main: true,
         runner_id: config.runner_id,
         description: config.description,
-        capabilities: { signed_requests: false, tls: false, long_poll: true, artifacts: ['markdown', 'html'] },
+        capabilities: {
+          signed_requests: false,
+          tls: false,
+          long_poll: true,
+          artifacts: ['markdown', 'html'],
+          steer: true,
+          resume: true,
+          delivery_ack: true,
+          memory_read: true,
+        },
         executors: config.allowed_executors.filter(ex => drivers.has(ex)),
         workspaces: availableWorkspaceNames(),
         max_concurrent: config.max_concurrent,
@@ -265,11 +383,18 @@ export function createRemoteRunnerServer({
       const driver = drivers.get(executor);
       const nativeOptions = isObj(body.native_options) ? body.native_options : {};
       // Validate executor native options & permissions synchronously before allocating slots.
+      let validated;
       try {
-        driver.validateSubmit({ native_options: nativeOptions, runtime: body.runtime });
+        validated = driver.validateSubmit({
+          native_options: nativeOptions,
+          runtime: body.runtime,
+          hasSession: false,
+          priorOptionKeys: [],
+        });
       } catch (err) {
         throw Object.assign(Error(String(err?.message || err)), { status: 400, error_code: String(err?.message || 'invalid_native_options') });
       }
+      const selectedOptionKeys = Array.isArray(validated?.selectedOptionKeys) ? validated.selectedOptionKeys : [];
       let workspace;
       try {
         workspace = resolveWorkspaceDir(config, nativeOptions.workspace, workId);
@@ -293,14 +418,277 @@ export function createRemoteRunnerServer({
         workspace_key: workspace.workspaceKey,
         workspace_dir: workspace.workspaceDir,
         output_dir: outputDir,
+        prior_option_keys: selectedOptionKeys,
       });
-      startBackgroundRun(runRow, { instruction, nativeOptions, runtime: body.runtime, driver });
+      const memoryRead = parseMemoryReadOption(body.memory_read);
+      startBackgroundRun(runRow, { instruction, nativeOptions, runtime: body.runtime, driver, memoryRead });
       return {
         accepted: true,
         deduped: false,
         work_id: workId,
         status: 'running',
         workspace: workspace.workspaceKey,
+        latest_seq: store.latestSeq(workId),
+        pending_interactions: [],
+      };
+    }
+    if (op === 'remote_steer') {
+      const workId = typeof body.work_id === 'string' ? body.work_id.trim() : '';
+      const deliveryKey = typeof body.delivery_key === 'string' ? body.delivery_key.trim() : '';
+      const parentRevision = Number(body.parent_revision);
+      const text = typeof body.text === 'string' ? body.text : '';
+      if (
+        !workId
+        || !deliveryKey
+        || deliveryKey.length > 256
+        || !Number.isSafeInteger(parentRevision)
+        || parentRevision < 1
+        || !text.trim()
+        || Buffer.byteLength(text, 'utf8') > MAX_INSTRUCTION_BYTES
+      ) {
+        throw Object.assign(Error('remote_steer_payload_invalid'), { status: 400, error_code: 'invalid_steer' });
+      }
+      const existingDelivery = store.getDelivery(deliveryKey);
+      if (existingDelivery) {
+        if (existingDelivery.work_id !== workId) {
+          throw Object.assign(Error('remote_delivery_key_conflict'), { status: 409, error_code: 'delivery_key_conflict' });
+        }
+        if (existingDelivery.status === 'delivered') {
+          return {
+            accepted: true,
+            deduped: true,
+            status: 'delivered',
+            delivery_key: deliveryKey,
+            work_id: workId,
+            receipt: existingDelivery.receipt,
+          };
+        }
+        if (existingDelivery.status === 'accepted') {
+          return {
+            accepted: true,
+            deduped: true,
+            status: 'accepted',
+            delivery_key: deliveryKey,
+            work_id: workId,
+            receipt: null,
+          };
+        }
+      }
+      const run = store.getRun(workId);
+      if (!run) {
+        throw Object.assign(Error('remote_work_not_found'), { status: 404, error_code: 'work_not_found' });
+      }
+      const live = liveRuns.get(workId);
+      if (
+        closing
+        || run.status !== 'running'
+        || Number(run.parent_revision) !== parentRevision
+        || !live
+        || typeof live.handle?.steer !== 'function'
+      ) {
+        throw Object.assign(Error('remote_work_not_running'), {
+          status: 409,
+          error_code: 'work_not_running',
+          details: { effect: 'none', status: run.status, current_revision: Number(run.parent_revision) },
+        });
+      }
+      store.recordDeliveryAccepted({
+        delivery_key: deliveryKey,
+        work_id: workId,
+        parent_revision: parentRevision,
+        text,
+      });
+      try {
+        const steered = await live.handle.steer({ deliveryKey, text });
+        const entryId = typeof steered?.entryId === 'string' && steered.entryId.trim() ? steered.entryId.trim() : '';
+        if (!entryId) throw Error('remote_steer_entry_id_missing');
+        const latestRun = store.getRun(workId) || run;
+        const receipt = {
+          work_id: workId,
+          parent_revision: parentRevision,
+          executor: latestRun.executor,
+          session_id: steered?.sessionId || latestRun.session_id || null,
+          delivery_key: deliveryKey,
+          entry_id: entryId,
+          accepted_at: Date.now(),
+        };
+        store.markDeliveryDelivered(deliveryKey, receipt);
+        store.appendEvent(workId, parentRevision, 'delivery_acked', { delivery_key: deliveryKey, receipt });
+        return {
+          accepted: true,
+          deduped: false,
+          status: 'delivered',
+          delivery_key: deliveryKey,
+          work_id: workId,
+          receipt,
+        };
+      } catch (err) {
+        if (err?.effect === 'none' || err?.code === 'REMOTE_STEER_NO_EFFECT') {
+          store.deleteDelivery(deliveryKey);
+          const curRun = store.getRun(workId) || run;
+          throw Object.assign(Error(String(err?.message || 'remote_work_not_running')), {
+            status: 409,
+            error_code: 'work_not_running',
+            details: { effect: 'none', status: curRun.status, current_revision: Number(curRun.parent_revision) },
+          });
+        }
+        throw Object.assign(Error(String(err?.message || 'remote_steer_uncertain')), {
+          status: 502,
+          error_code: 'steer_uncertain',
+        });
+      }
+    }
+    if (op === 'remote_inspect_delivery') {
+      const workId = typeof body.work_id === 'string' ? body.work_id.trim() : '';
+      const deliveryKey = typeof body.delivery_key === 'string' ? body.delivery_key.trim() : '';
+      if (!workId || !deliveryKey || deliveryKey.length > 256) {
+        throw Object.assign(Error('remote_inspect_delivery_invalid'), { status: 400, error_code: 'invalid_inspect_delivery' });
+      }
+      const rec = store.getDelivery(deliveryKey);
+      if (!rec || rec.work_id !== workId) {
+        return { work_id: workId, delivery_key: deliveryKey, status: 'missing', receipt: null };
+      }
+      if (rec.status === 'delivered') {
+        return { work_id: workId, delivery_key: deliveryKey, status: 'delivered', receipt: rec.receipt };
+      }
+      if (rec.status === 'accepted') {
+        const run = store.getRun(workId);
+        const live = liveRuns.get(workId);
+        const driver = run ? drivers.get(run.executor) : undefined;
+        let found = null;
+        if (typeof live?.handle?.inspectDelivery === 'function') {
+          try {
+            found = await live.handle.inspectDelivery({
+              deliveryKey,
+              text: rec.text,
+              sessionId: run?.session_id || null,
+              workspaceDir: run?.workspace_dir || null,
+            });
+          } catch {}
+        } else if (run?.session_id && typeof driver?.inspectDelivery === 'function') {
+          try {
+            found = await driver.inspectDelivery({
+              deliveryKey,
+              text: rec.text,
+              sessionId: run.session_id,
+              workspaceDir: run.workspace_dir,
+            });
+          } catch {}
+        }
+        if (found?.entryId) {
+          const receipt = {
+            work_id: workId,
+            parent_revision: rec.parent_revision,
+            executor: run?.executor || null,
+            session_id: found.sessionId || run?.session_id || null,
+            delivery_key: deliveryKey,
+            entry_id: String(found.entryId),
+            accepted_at: Date.now(),
+          };
+          store.markDeliveryDelivered(deliveryKey, receipt);
+          store.appendEvent(workId, rec.parent_revision, 'delivery_acked', { delivery_key: deliveryKey, receipt });
+          return { work_id: workId, delivery_key: deliveryKey, status: 'delivered', receipt };
+        }
+        return { work_id: workId, delivery_key: deliveryKey, status: 'accepted', receipt: null };
+      }
+      return { work_id: workId, delivery_key: deliveryKey, status: rec.status, receipt: rec.receipt ?? null };
+    }
+    if (op === 'remote_resume') {
+      if (closing) throw Object.assign(Error('runner_closing'), { status: 503, error_code: 'runner_closing' });
+      const workId = typeof body.work_id === 'string' && body.work_id.trim() ? body.work_id.trim() : '';
+      const parentInstanceId = typeof body.parent_instance_id === 'string' && body.parent_instance_id.trim() ? body.parent_instance_id.trim() : '';
+      const parentTaskId = typeof body.parent_task_id === 'string' && body.parent_task_id.trim() ? body.parent_task_id.trim() : '';
+      const parentRevision = Number(body.parent_revision);
+      const executor = typeof body.executor === 'string' ? body.executor.trim() : '';
+      const title = typeof body.title === 'string' ? body.title.trim() : '';
+      const instruction = typeof body.instruction === 'string' ? body.instruction : '';
+      if (!workId || !parentInstanceId || !parentTaskId || !Number.isSafeInteger(parentRevision) || parentRevision < 1) {
+        throw Object.assign(Error('remote_resume_identity_invalid'), { status: 400, error_code: 'invalid_resume' });
+      }
+      if (!title || title.length > 240 || !instruction.trim() || Buffer.byteLength(instruction, 'utf8') > MAX_INSTRUCTION_BYTES) {
+        throw Object.assign(Error('remote_resume_payload_invalid'), { status: 400, error_code: 'invalid_resume' });
+      }
+      const run = store.getRun(workId);
+      if (!run) {
+        throw Object.assign(Error('remote_work_not_found'), { status: 404, error_code: 'work_not_found' });
+      }
+      if (run.parent_instance_id !== parentInstanceId || run.parent_task_id !== parentTaskId || run.executor !== executor) {
+        throw Object.assign(Error('remote_work_id_conflict'), { status: 409, error_code: 'work_id_conflict' });
+      }
+      if (parentRevision === Number(run.parent_revision)) {
+        return {
+          accepted: true,
+          deduped: true,
+          work_id: workId,
+          parent_revision: Number(run.parent_revision),
+          status: run.status,
+          workspace: run.workspace_key,
+          latest_seq: store.latestSeq(workId),
+          pending_interactions: store.pendingInteractions(workId),
+        };
+      }
+      if (parentRevision < Number(run.parent_revision)) {
+        throw Object.assign(Error('remote_revision_stale'), { status: 409, error_code: 'revision_stale' });
+      }
+      if (run.status === 'running' || !TERMINAL.has(run.status)) {
+        throw Object.assign(Error('remote_work_still_running'), { status: 409, error_code: 'work_still_running' });
+      }
+      if (!run.session_id) {
+        throw Object.assign(Error('remote_session_not_resumable'), { status: 409, error_code: 'session_not_resumable' });
+      }
+      if (!config.allowed_executors.includes(executor) || !drivers.has(executor)) {
+        throw Object.assign(Error('remote_executor_not_allowed:' + executor), { status: 403, error_code: 'executor_not_allowed' });
+      }
+      const driver = drivers.get(executor);
+      const nativeOptions = isObj(body.native_options) ? body.native_options : {};
+      const priorOptionKeys = Array.isArray(run.prior_option_keys) ? run.prior_option_keys : [];
+      let validated;
+      try {
+        validated = driver.validateSubmit({
+          native_options: nativeOptions,
+          runtime: body.runtime,
+          hasSession: true,
+          priorOptionKeys,
+        });
+      } catch (err) {
+        throw Object.assign(Error(String(err?.message || err)), { status: 400, error_code: String(err?.message || 'invalid_native_options') });
+      }
+      const selectedOptionKeys = Array.isArray(validated?.selectedOptionKeys) ? validated.selectedOptionKeys : [];
+      if (store.activeRunCount() >= config.max_concurrent) {
+        throw Object.assign(Error('remote_runner_busy'), { status: 429, error_code: 'peer_busy' });
+      }
+      if (store.hasActiveWorkspace(run.workspace_dir, workId)) {
+        throw Object.assign(Error('remote_workspace_busy'), { status: 429, error_code: 'workspace_busy' });
+      }
+      const outputDir = join(config.state_dir, 'runs', workId, 'v' + parentRevision);
+      const mergedOptionKeys = [...new Set([...priorOptionKeys, ...selectedOptionKeys])].sort();
+      const resumedRun = store.resumeRun({
+        work_id: workId,
+        parent_revision: parentRevision,
+        title,
+        output_dir: outputDir,
+        prior_option_keys: mergedOptionKeys,
+      });
+      if (!resumedRun) {
+        throw Object.assign(Error('remote_work_still_running'), { status: 409, error_code: 'work_still_running' });
+      }
+      const memoryRead = parseMemoryReadOption(body.memory_read);
+      startBackgroundRun(resumedRun, {
+        instruction,
+        nativeOptions,
+        runtime: body.runtime,
+        driver,
+        resumeSessionId: run.session_id,
+        priorOptionKeys,
+        memoryRead,
+      });
+      return {
+        accepted: true,
+        deduped: false,
+        work_id: workId,
+        parent_revision: parentRevision,
+        status: 'running',
+        workspace: resumedRun.workspace_key,
         latest_seq: store.latestSeq(workId),
         pending_interactions: [],
       };
@@ -312,12 +700,16 @@ export function createRemoteRunnerServer({
       const afterSeq = Math.max(0, Number(body.after_seq) || 0);
       const limit = Math.max(1, Math.min(200, Number(body.limit) || 50));
       const waitMs = Math.max(0, Math.min(MAX_LONG_POLL_WAIT_MS, Number(body.wait_ms) || 0));
+      const knownMemIds = new Set(Array.isArray(body.known_mem_query_ids) ? body.known_mem_query_ids.map(String) : []);
       store.expireStaleInteractions(workId);
       let events = store.pollEvents(workId, afterSeq, limit);
-      if (!events.length && waitMs > 0 && run.status === 'running' && !closing) {
+      let pendingMem = pendingMemQueriesForWork(workId);
+      let unseenMem = pendingMem.filter(q => !knownMemIds.has(q.query_id));
+      if (!events.length && !unseenMem.length && waitMs > 0 && run.status === 'running' && !closing) {
         await store.waitForChange(workId, waitMs, reqSignal);
         store.expireStaleInteractions(workId);
         events = store.pollEvents(workId, afterSeq, limit);
+        pendingMem = pendingMemQueriesForWork(workId);
       }
       const current = store.getRun(workId);
       return {
@@ -326,13 +718,24 @@ export function createRemoteRunnerServer({
         events,
         latest_seq: store.latestSeq(workId),
         pending_interactions: store.pendingInteractions(workId),
+        pending_mem_queries: pendingMem,
       };
     }
     if (op === 'remote_get_work_state') {
       const workId = typeof body.work_id === 'string' ? body.work_id.trim() : '';
       const run = store.getRun(workId);
       if (!run) {
-        return { work_id: workId, status: 'missing', active_children: 0, latest_seq: 0, pending_interactions: [], artifacts: [] };
+        return {
+          work_id: workId,
+          status: 'missing',
+          parent_revision: null,
+          session_id: null,
+          resumable: false,
+          active_children: 0,
+          latest_seq: 0,
+          pending_interactions: [],
+          artifacts: [],
+        };
       }
       store.expireStaleInteractions(workId);
       const live = liveRuns.get(workId);
@@ -340,11 +743,17 @@ export function createRemoteRunnerServer({
       return {
         work_id: workId,
         status: run.status,
+        parent_task_id: run.parent_task_id,
+        title: run.title,
+        parent_revision: Number(run.parent_revision),
         executor: run.executor,
         workspace: run.workspace_key,
+        session_id: run.session_id || null,
+        resumable: TERMINAL.has(run.status) && Boolean(run.session_id),
         latest_seq: store.latestSeq(workId),
         active_children: activeChildren,
         pending_interactions: store.pendingInteractions(workId),
+        pending_mem_queries: pendingMemQueriesForWork(workId),
         artifacts: store.listArtifacts(workId),
         result_text: run.result_text || null,
         error: run.error || null,
@@ -365,6 +774,31 @@ export function createRemoteRunnerServer({
       settleLiveInteraction(interactionId, null, response);
       return { accepted: true, interaction_id: interactionId, decision: response.decision };
     }
+    if (op === 'remote_reply_mem_query') {
+      const workId = typeof body.work_id === 'string' ? body.work_id.trim() : '';
+      const queryId = typeof body.query_id === 'string' ? body.query_id.trim() : '';
+      const existing = liveMemQueries.get(queryId);
+      if (!existing || existing.workId !== workId) {
+        throw Object.assign(Error('mem_query_stale'), { status: 409, error_code: 'mem_query_stale' });
+      }
+      const serializedSize = Buffer.byteLength(JSON.stringify(body.value ?? body.error ?? null), 'utf8');
+      if (serializedSize > MAX_MEM_QUERY_RESPONSE_BYTES) {
+        settleLiveMemQuery(queryId, Error('remote_mem_query_response_too_large'));
+        throw Object.assign(Error('mem_query_response_too_large'), { status: 413, error_code: 'payload_too_large' });
+      }
+      if (body.ok === false) {
+        const msg = typeof body.error === 'string'
+          ? body.error
+          : (body.error && typeof body.error.message === 'string' ? body.error.message : 'remote_mem_query_failed');
+        const err = Object.assign(Error(msg), { code: body.error?.code || 'REMOTE_MEM_QUERY_FAILED' });
+        settleLiveMemQuery(queryId, err);
+      } else if (body.not_modified === true) {
+        settleLiveMemQuery(queryId, null, { not_modified: true, revision: Number(body.revision) });
+      } else {
+        settleLiveMemQuery(queryId, null, { value: body.value });
+      }
+      return { accepted: true, query_id: queryId };
+    }
     if (op === 'remote_cancel') {
       const workId = typeof body.work_id === 'string' ? body.work_id.trim() : '';
       const run = store.getRun(workId);
@@ -373,6 +807,7 @@ export function createRemoteRunnerServer({
         return { work_id: workId, status: run.status, already_terminal: true };
       }
       store.cancelWorkInteractions(workId, 'cancelled');
+      cancelWorkMemQueries(workId, 'cancelled');
       const live = liveRuns.get(workId);
       if (live) {
         live.abort.abort();
@@ -446,7 +881,12 @@ export function createRemoteRunnerServer({
     } catch (err) {
       const status = Number.isInteger(err?.status) ? err.status : 500;
       const error_code = String(err?.error_code || (status === 500 ? 'internal_error' : 'remote_error'));
-      sendJson(res, status, { ok: false, error_code, error: String(err?.message || err) });
+      sendJson(res, status, {
+        ok: false,
+        error_code,
+        error: String(err?.message || err),
+        ...(err?.details !== undefined ? { details: err.details } : {}),
+      });
     }
   });
 
@@ -471,6 +911,7 @@ export function createRemoteRunnerServer({
       closing = true;
       for (const live of liveRuns.values()) live.abort.abort();
       for (const [id] of [...liveInteractions]) settleLiveInteraction(id, Error('runner_closed'));
+      for (const [id] of [...liveMemQueries]) settleLiveMemQuery(id, Error('runner_closed'));
       await Promise.allSettled([...liveRuns.values()].map(l => l.promise));
       await new Promise(resolve => server.close(() => resolve()));
       store.close();

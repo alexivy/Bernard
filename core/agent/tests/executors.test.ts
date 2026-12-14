@@ -68,7 +68,7 @@ test('execution preflight delegates opaque references without creating bindings 
 });
 
 test('Pi preflight rejects unusable native references while keeping an existing valid file',async()=>{
- const f=fixture(),executor=new SubagentExecutor(f.store,{cwd:f.root,stateRoot:f.root} as any,{} as any,{} as any),previous=process.env.BERNARD_RUN_ROOT;
+ const f=fixture(),executor=new SubagentExecutor(f.store,{cwd:f.root,stateRoot:f.root} as any),previous=process.env.BERNARD_RUN_ROOT;
  await executor.initialize();process.env.BERNARD_RUN_ROOT=f.root;
  try{
   assert.doesNotThrow(()=>executor.validate());
@@ -182,7 +182,7 @@ test('an adapter cannot ACK another executor binding',()=>{
 });
 
 test('Pi startup recovers lost ACK and blocks an attempted message instead of injecting it again',async()=>{
- const f=fixture('pi-subagents-sdk'),executor=new SubagentExecutor(f.store,{cwd:f.root,stateRoot:f.root} as any,{} as any,{} as any);
+ const f=fixture('pi-subagents-sdk'),executor=new SubagentExecutor(f.store,{cwd:f.root,stateRoot:f.root} as any);
  const manager=SessionManager.create(f.root,f.root);manager.appendMessage({role:'user',content:'original instruction',timestamp:1});
  const ref=manager.getSessionFile()!;f.store.setSession(f.job.id,ref);f.store.claim(f.job.id,1);
  try{

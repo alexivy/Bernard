@@ -11,7 +11,7 @@ export default function bernardMemRules(pi: ExtensionAPI) {
   pi.on('before_agent_start',(event,context)=>{
     try {
       const {root}=bernardMemConfig(context.cwd);
-      event.systemPromptOptions.sections.bernard_memory=assemblePrompt({root}).text;
+      event.systemPromptOptions.sections.bernard_memory=assemblePrompt({root,mode:'read-only'}).text;
       failure=undefined;
     } catch(error) {
       failure='Bernard-mem规则装配失败：'+safeErrorText(error);

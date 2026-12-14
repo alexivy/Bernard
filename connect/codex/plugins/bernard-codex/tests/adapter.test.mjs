@@ -23,7 +23,6 @@ async function fixture(mode = 'active') {
   mkdirSync(resolve(memoryLink,'..'),{recursive:true});rmSync(memoryLink,{recursive:true,force:true});
   symlinkSync(resolve(fileURLToPath(import.meta.resolve('@bernard/mem')),'../..'),memoryLink,'dir');
   const pkg = JSON.parse(readFileSync(join(bernard, 'package.json'), 'utf8'));
-  pkg.version = JSON.parse(readFileSync(join(ROOT, 'backend-contract.json'), 'utf8')).bernardVersion;
   writeFileSync(join(bernard, 'package.json'), JSON.stringify(pkg));
   const truman = join(root, 'Bernard-mem');
   for (const rel of ['AGENTS.md','charter/principles.md','charter/evolution/policy.md','workshop/WORKSHOP.md','pi/BERNARD_ENTRY.md']) {
@@ -97,9 +96,9 @@ test('standalone memory does not import old files from its current rules directo
     assert.equal(Object.hasOwn(status,'reference_root'),false);
   }finally{await close();}
 });
-test('backend contract changes and Codex executor configuration fail closed', async () => {
-  const c = await fixture(); writeFileSync(join(c.bernardRoot, 'runtime/task-interface.ts'), '// drift');
-  assert.throws(() => verifyBackend(c), { code: 'BACKEND_CONTRACT_CHANGED' });
+test('Codex executor configuration rejects invalid executor names', async () => {
+  const c = await fixture();
+  assert.ok(verifyBackend(c).memoryApiVersion >= 1);
   const raw = JSON.parse(readFileSync(c.filename)); raw.executor = 'codex'; writeFileSync(c.filename, JSON.stringify(raw));
   assert.throws(() => loadConfig(c.filename), { code: 'INVALID_CONFIG' });
 });

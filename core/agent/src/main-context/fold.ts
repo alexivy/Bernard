@@ -72,8 +72,17 @@ function parseReviewUserMessage(rawText: string): {
   facts?: Record<string, unknown>;
 } {
   const deliveryIds: string[] = [];
-  const remaining = rawText.replace(TEAM_DELIVERY_BLOCK, (_match, id: string) => {
+  const deliveryMessages: string[] = [];
+  let deliveryBackground: string | undefined;
+  const remaining = rawText.replace(TEAM_DELIVERY_BLOCK, (_match, id: string, body: string) => {
     deliveryIds.push(id);
+    try {
+      const parsed = JSON.parse(body.trim());
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        if (typeof parsed.message === 'string' && parsed.message.trim()) deliveryMessages.push(parsed.message);
+        if (!deliveryBackground && typeof parsed.background === 'string' && parsed.background.trim()) deliveryBackground = parsed.background;
+      }
+    } catch { /* ignore malformed delivery payload */ }
     return '';
   }).trim();
   const eventIndex = remaining.startsWith('[BERNARD_MAIN_EVENT]')
@@ -87,7 +96,14 @@ function parseReviewUserMessage(rawText: string): {
     try {
       const parsed = JSON.parse(lastLine);
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        return { isReview: true, deliveryIds, facts: parsed as Record<string, unknown> };
+        const facts = { ...(parsed as Record<string, unknown>) };
+        if (typeof facts.message !== 'string' && deliveryMessages.length) {
+          facts.message = deliveryMessages.join('\n\n');
+        }
+        if (typeof facts.background !== 'string' && deliveryBackground) {
+          facts.background = deliveryBackground;
+        }
+        return { isReview: true, deliveryIds, facts };
       }
     } catch { /* keep facts undefined */ }
   }

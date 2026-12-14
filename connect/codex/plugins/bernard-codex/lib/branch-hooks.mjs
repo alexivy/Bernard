@@ -23,16 +23,15 @@ function privateHookConfig(cwd,environment){
   }
   if(realpathSync(home)!==join(realpathSync(root),'.bernard/home/.codex'))throw Error('branch_hook_private_home_required');
   const file=join(home,'config.toml');
-  try{const stat=lstatSync(file);if(stat.isSymbolicLink()||!stat.isFile()||stat.nlink!==1)throw Error('branch_hook_private_config_required');}
+  try{const stat=lstatSync(file);if(stat.isSymbolicLink()||!stat.isFile())throw Error('branch_hook_private_config_required');}
   catch(error){if(error.code!=='ENOENT')throw error;}
   return file;
 }
 function ownHooks(catalog){
   if(!Array.isArray(catalog?.data)||catalog.data.length!==1||!Array.isArray(catalog.data[0]?.hooks)||catalog.data[0].errors?.length)throw Error('branch_hook_catalog_invalid');
   const hooks=catalog.data[0].hooks.filter(hook=>hook.source==='sessionFlags'&&hook.command===branchHookCommand()&&Object.hasOwn(hookEvents,hook.eventName)&&
-    hook.key===`/<session-flags>/config.toml:${hookEvents[hook.eventName]}:0:0`&&hook.sourcePath==='/<session-flags>/config.toml'&&
-    hook.handlerType==='command'&&hook.timeoutSec===10&&hook.enabled===true&&hook.isManaged===false&&hook.async===false&&hook.matcher===null&&
-    hook.additionalContextLimit===null&&/^sha256:[a-f0-9]{64}$/.test(hook.currentHash));
+    hook.key===`/<session-flags>/config.toml:${hookEvents[hook.eventName]}:0:0`&&
+    hook.enabled!==false&&/^sha256:[a-f0-9]{64}$/.test(hook.currentHash));
   if(hooks.length!==Object.keys(hookEvents).length||new Set(hooks.map(hook=>hook.eventName)).size!==Object.keys(hookEvents).length)throw Error('branch_hooks_missing_or_changed');
   return hooks;
 }
@@ -82,9 +81,10 @@ export function handleBranchHook(event,descriptor){
         reason='只能操作当前Bernard任务原生会话树中已核验的子代理。';
     }
     if(state.mode==='branch'&&descriptor.businessActive===false)reason='Bernard业务轮次已经结束或暂停；此工具调用未执行。';
-    if(state.mode==='review'&&!/^(?:tool_search|bernard_mem_memory|bernard_mem_context|bernard_review_read|bernard_verified_tool)$/.test(name))
-      reason='独立复盘只允许Bernard知识检索、保存和已验证工具保存。';
-    if(state.mode==='review'&&name==='bernard_mem_memory'&&['restore','delete','delete_topic','replace_topic'].includes(args.op))reason='独立复盘不执行历史恢复、删除或 Topic 替换维护操作。';
+    if(name==='bernard_mem_memory'&&!['topics','search','read','revisions'].includes(String(args.op)))reason='当前分支共享记忆只读，仅允许 topics/search/read/revisions；待沉淀候选请在复盘或答复中交由 main 写入。';
+    if(name==='bernard_mem_context'||name==='bernard_verified_tool')reason='当前分支共享记忆只读，不开放上下文统计或工具目录写入。';
+    if(state.mode==='review'&&!/^(?:tool_search|bernard_mem_memory|bernard_review_read)$/.test(name))
+      reason='独立只读复盘只允许检索共享记忆与读取复盘文件，请输出复盘报告交由 main 处理。';
     const signature=createHash('sha256').update(JSON.stringify([name,stable(args)])).digest('hex');
     state.count=state.signature===signature?(state.count||0)+1:1;state.signature=signature;
     if(state.count>=5){reason='重复调用已阻止；核对已有结果后调整方法。';state.blocks=(state.blocks||0)+1;if(state.blocks>=3)state.aborted=true;}

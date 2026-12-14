@@ -77,9 +77,9 @@ export async function workerFactory(config: Config, context: ExtensionContext,
     const manager = job.session_file && existsSync(job.session_file) ? SessionManager.open(job.session_file) : SessionManager.create(job.cwd, sessionsDir);
     const { session } = await createAgentSession({ cwd: job.cwd, modelRuntime: runtime, model,
       thinkingLevel: config.workerThinking, settingsManager: settings, sessionManager: manager,
-      resourceLoader: loader, tools:[...roleTools,...(options.toolNames||[]),...(!brokerToolsOnly&&extensions.length?['bernard_mem_memory','bernard_mem_context']:[]),...roleMcpToolPatterns(capabilities)] });
+      resourceLoader: loader, tools:[...roleTools,...(options.toolNames||[]),...(!brokerToolsOnly&&extensions.length?['bernard_mem_memory']:[]),...roleMcpToolPatterns(capabilities)] });
     await session.bindExtensions({ mode: "json" });
-    if(extensions.length)session.setActiveToolsByName([...new Set([...roleTools,...(options.toolNames||[]),...(!brokerToolsOnly?session.getAllTools().map(tool=>tool.name).filter(name=>name.startsWith('bernard_mem_')):[]),...roleMcpTools(capabilityApi!,capabilities)])]);
+    if(extensions.length)session.setActiveToolsByName([...new Set([...roleTools,...(options.toolNames||[]),...(!brokerToolsOnly?session.getAllTools().map(tool=>tool.name).filter(name=>name==='bernard_mem_memory'):[]),...roleMcpTools(capabilityApi!,capabilities)])]);
     let appliedRevision = 0;
     for (const message of session.messages) {
       if (message.role !== "user") continue;

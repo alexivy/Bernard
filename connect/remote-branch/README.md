@@ -1,13 +1,23 @@
-# Remote Branch (Phase 1: `codex-cli`)
+# Remote Branch (Phase 1 + Phase 2: `codex-cli` & `antigravity-cli`)
 
-Allows a Bernard instance (**A**) to dispatch tasks over trusted-LAN HTTP long-polling to a lightweight standalone runner (**B**) hosting bare executors (`codex-cli` in Phase 1) without running `main`, memory, or IM channels on **B**.
+Allows a Bernard instance (**A**) — or any compatible MCP client — to dispatch tasks over trusted-LAN HTTP long-polling to a lightweight standalone runner (**B**, macOS/Linux/Windows) hosting bare executors (`codex-cli` and `antigravity-cli`) without running `main`, memory, or IM channels on **B**.
 
 ## Architecture
 
-- **A side (`lib/remote-branch-executor.mjs`)**: Registers `remote:<runnerId>:codex-cli` via `ExecutorRegistry` (`consumesLocalSlot: false`, no `specialist` so Observer stays clean), configured via optional `config/remote-runners.json` (projected to `.bernard/agent/remote-runners.json`).
-- **B side (`bin/remote-runner.mjs` + `lib/runner-server.mjs` + `lib/codex-driver.mjs` + `lib/runner-store.mjs`)**: Standalone Node HTTP server with `timingSafeEqual` token auth, SQLite ledger (`runs`, `events`, `interactions`, `artifacts`), per-workspace concurrency lock, 3/5/3 loop/outbound guard hooks, native approval/input/elicitation/plan forwarding, and chunked SHA-256 Markdown/HTML artifact transfer.
+- **A side (`lib/remote-branch-executor.mjs`)**: Registers `remote:<runnerId>:<executor>` via `ExecutorRegistry` (`consumesLocalSlot: false`, no `specialist` so Observer stays clean), configured via optional `config/remote-runners.json` (projected to `.bernard/agent/remote-runners.json`). Supports Phase 2 running `steer` (`acceptDelivery` / `inspectDelivery` / `ackDelivery` with `team_deliveries` receipts) and cross-revision same-session `resume` with permission continuity validation.
+- **B side (`bin/remote-runner.mjs` + `lib/runner-server.mjs` + `lib/codex-driver.mjs` + `lib/agy-driver.mjs` + `lib/artifacts.mjs` + `lib/runner-store.mjs`)**: Standalone Node HTTP server with `timingSafeEqual` token auth, SQLite ledger (`runs`, `events`, `interactions`, `artifacts`, `deliveries`), per-workspace concurrency lock, 3/5/3 loop & outbound guardrails, native approval/input/elicitation/plan forwarding, chunked SHA-256 Markdown/HTML artifact transfer, running `remote_steer` + `remote_inspect_delivery` deterministic delivery ACK, and cross-revision same-session `remote_resume` (reusing original `session_id` and `workspace_dir` with permission continuity enforcement).
 
-## Quick Start
+## Phase 2 Protocol Capabilities
+
+`remote_handshake` advertises `capabilities: { signed_requests: false, tls: false, long_poll: true, artifacts: ["markdown", "html"], steer: true, resume: true, delivery_ack: true, memory_read: true }`:
+
+- **Optional remote read-only Bernard-mem proxy + versioned tool cache (`memory_read: true` in A's `config/remote-runners.json`, default `false`)**: Reuses the single-direction A↔B long-poll channel (`remote_poll_events` -> `pending_mem_queries` -> `remote_reply_mem_query`) so plain remote `codex-cli` / `antigravity-cli` runners can read A's `knowledge`/`notebook`/`matter`/`tool` assets via `bernard_mem_memory` (`topics`/`search`/`read`/`revisions` only, never exposing A's host paths or write operations). Tool assets are cached on B under `<state_dir>/mem-tool-cache/` by `(parent_instance_id, tool_id, revision)` with lightweight `not_modified` revalidation and automatic old-revision pruning.
+
+- **Running `remote_steer` + deterministic delivery ACK**: Delivers mid-run follow-up instructions to active `codex-cli` (`turn/steer`) and `antigravity-cli` (`send`) turns with idempotent `delivery_key` deduplication, persisted `deliveries` ledger, `delivery_acked` event, safe `409 work_not_running` (`details.effect === "none"`) rollback when no turn is active, and `502 steer_uncertain` -> `remote_inspect_delivery` verification (no blind resend).
+- **Cross-revision same-session `remote_resume`**: Resumes terminal works (`completed` / `failed` / `cancelled` / `interrupted`) with a persisted native `session_id` (`codex` `thread/resume`, `agy` `session/resume`) strictly inside the original `workspace_dir`. Enforces permission continuity on both A and B (`sandbox`/`approvalPolicy` for Codex, `mode`/`sandbox` for Antigravity): any permission dimension explicitly selected in prior revisions must be re-selected on resume.
+- **`remote_get_work_state`**: Reports `parent_revision`, `session_id`, and `resumable` alongside status, active children, pending interactions, and artifacts.
+
+## Quick Start (macOS / Linux)
 
 1. Generate a shared token on **B**:
    ```sh
@@ -36,8 +46,90 @@ Allows a Bernard instance (**A**) to dispatch tasks over trusted-LAN HTTP long-p
    ```
 4. Configure `config/remote-runners.json` and put `BERNARD_REMOTE_DEV_MAC_TOKEN="<token>"` in `config/.env` on **A**, then run `./start.sh --check`.
 
+## Windows Runner Setup (`antigravity-cli` / Google Login)
+
+### 1. Pre-flight Self-Check (PowerShell on Windows **B**)
+
+Ensure Node.js `>= 22.19.0` and Antigravity CLI (`agy`) are installed and logged in:
+
+```powershell
+node -v
+where.exe agy
+agy --version
+```
+
+If you reuse the Windows user's existing Google login (`use_host_profile: true`), confirm `agy` is already authenticated in your normal terminal before starting the runner.
+
+### 2. Runner Config Template (`C:\BernardRunner\runner.json`)
+
+- **Host-profile reuse mode (`use_host_profile: true`)**: Reuses the Windows user's existing Google login, `.gemini` skills/MCP/plugins, and system proxy (with loopback `NO_PROXY` automatically appended), without modifying `~/.gemini/config/hooks.json`. Bernard's ACP host still enforces `branchToolGuard` (blocking direct IM/outbound delivery, recursive `tada_tasks`, post-settlement calls, and 3/5/3 repeat loops) and forwards approvals/questions/plans back to **A**'s `main`.
+- **Isolated mode (default, `use_host_profile: false` or omitted)**: Isolates `HOME`/`USERPROFILE` under `antigravity.agy_home` (or `<state_dir>\agy-home`) and enforces private instance credentials (`GEMINI_API_KEY` / `GOOGLE_APPLICATION_CREDENTIALS` / `AGY_ADC_AUTH` / private OAuth file, or `native_options.allowSharedOsKeyring: true`). Do not set `agy_home` together with `use_host_profile: true`.
+
+Example (`use_host_profile: true`):
+
+```json
+{
+  "runner_id": "win-pc",
+  "description": "局域网 Windows 开发机 Antigravity CLI runner",
+  "listen": { "host": "192.168.1.30", "port": 9871 },
+  "auth_token_env": "REMOTE_RUNNER_TOKEN",
+  "state_dir": "C:\\BernardRunner\\state",
+  "allowed_executors": ["antigravity-cli"],
+  "workspace_roots": ["C:\\Workspaces"],
+  "workspaces": {
+    "win-repo": "C:\\Workspaces\\win-repo"
+  },
+  "max_concurrent": 2,
+  "antigravity": {
+    "use_host_profile": true,
+    "native_options": {
+      "mode": "default",
+      "allowDangerouslySkipPermissions": false,
+      "allowTaskPermissionOverrides": false
+    }
+  }
+}
+```
+
+Optional fields under `antigravity`:
+- `command`: Absolute path to `agy.exe` or `agy.cmd` (omit to resolve from `PATH`/`PATHEXT`).
+- `proxy`: Explicit proxy override (e.g. `{ "HTTPS_PROXY": "http://127.0.0.1:7890" }`); loopback `127.0.0.1,localhost,::1` is always merged into `NO_PROXY`. Omit in `use_host_profile: true` mode to inherit host proxy settings.
+- `env`: Extra non-protected environment variables for the ACP host.
+
+### 3. Generate Token & Start Runner (PowerShell)
+
+```powershell
+# Generate a 64-hex shared token
+node connect\remote-branch\bin\remote-runner.mjs --generate-token
+
+# Start runner (bind to your LAN IP, not 0.0.0.0)
+$env:REMOTE_RUNNER_TOKEN = "<paste-token-here>"
+node --experimental-strip-types connect\remote-branch\bin\remote-runner.mjs --config C:\BernardRunner\runner.json
+```
+
+Quick local health check on **B**:
+
+```powershell
+Invoke-RestMethod http://192.168.1.30:9871/health
+```
+
+### 4. Windows Defender Firewall Hint
+
+Allow inbound TCP on the runner port **only from your trusted LAN subnet (or A's IP)** in an elevated PowerShell:
+
+```powershell
+New-NetFirewallRule -DisplayName "Bernard Remote Runner 9871" `
+  -Direction Inbound -Protocol TCP -LocalPort 9871 `
+  -RemoteAddress 192.168.1.0/24 -Action Allow -Profile Private
+```
+
+### 5. Configure **A** (macOS / Linux Bernard)
+
+Add the runner in `config/remote-runners.json` (see `core/config/remote-runners.example.json`), place `BERNARD_REMOTE_WIN_PC_TOKEN="<token>"` in `config/.env`, and verify with `./start.sh --check`. **A** will register `remote:win-pc:antigravity-cli`.
+
 ## Validation
 
 ```sh
 npm run test:remote-branch
+npm run test:agy-branch
 ```

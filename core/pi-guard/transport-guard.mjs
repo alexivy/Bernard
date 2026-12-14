@@ -1,5 +1,4 @@
 import { appendFileSync, mkdirSync, statSync, renameSync } from 'node:fs';
-import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 export const REQUEST_CAP=48*1024*1024;
@@ -8,7 +7,8 @@ export function guardLog(session,kind,details={}){
  // A logging failure must never make a healthy request fail. Contents, URLs,
  // response IDs, headers, auth, and raw session IDs are not accepted fields.
  try{
-  const dir=process.env.BERNARD_PI_GUARD_LOG_DIR||join(homedir(),'.local/state/bernard-pi-guard');
+  const dir=process.env.BERNARD_PI_GUARD_LOG_DIR;
+  if(!dir)return;
   mkdirSync(dir,{recursive:true,mode:0o700});const file=join(dir,'transport.jsonl');
   try{if(statSync(file).size>2*1024*1024)renameSync(file,file+'.1');}catch{}
   const safe=Object.fromEntries(Object.entries(details).filter(([k,v])=>fields.has(k)&&['string','number','boolean'].includes(typeof v)));

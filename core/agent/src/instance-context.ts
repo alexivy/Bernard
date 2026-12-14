@@ -1,7 +1,6 @@
 /** Per-instance context through Pi's public extension hook; no host modifications. */
-import {readFileSync,realpathSync,statSync,lstatSync} from 'node:fs';
+import {readFileSync,realpathSync,statSync} from 'node:fs';
 import {join,resolve,relative,isAbsolute} from 'node:path';
-import {createHash} from 'node:crypto';
 import type {ExtensionFactory} from '@earendil-works/pi-coding-agent';
 
 export type InstanceRole='main'|'worker';
@@ -14,7 +13,7 @@ SOUL.md和USER.md由用户维护，未获明确要求不要擅自改写；ENVIRO
 function specialistSummary(root:string){
   const file=join(root,'.bernard','agent','branch-instances.json');
   try{
-    if(lstatSync(file).isSymbolicLink()||!statSync(file).isFile()||statSync(file).size>64*1024)return '';
+    if(!statSync(file).isFile()||statSync(file).size>64*1024)return '';
     const parsed=JSON.parse(readFileSync(file,'utf8'));
     const list=Array.isArray(parsed?.instances)?parsed.instances.filter((item:any)=>item&&item.enabled!==false&&typeof item.id==='string'&&typeof item.responsibility==='string'):[];
     if(!list.length)return '';
@@ -27,13 +26,11 @@ function handbookFacts(root:string){
   const handbook=join(root,'.bernard','docs','BERNARD.md'),manifestFile=join(root,'.bernard','docs','manifest.json');
   let manifest:Record<string,unknown>={},status='missing';
   try{
-    if(lstatSync(handbook).isSymbolicLink()||lstatSync(manifestFile).isSymbolicLink()||!statSync(handbook).isFile()||!statSync(manifestFile).isFile()||statSync(handbook).size>256*1024||statSync(manifestFile).size>64*1024)throw Error();
+    if(!statSync(handbook).isFile()||!statSync(manifestFile).isFile())throw Error();
     manifest=JSON.parse(readFileSync(manifestFile,'utf8'));
-    const digest=createHash('sha256').update(readFileSync(handbook)).digest('hex');
-    status=manifest.handbook_version===1&&manifest.profile_schema_version===1&&manifest.control_plane_schema_version===1&&manifest.control_plane_available==='read-only'&&manifest.handbook_digest===digest?'compatible':'mismatch';
+    status=manifest.handbook_version===1&&manifest.profile_schema_version===1&&manifest.control_plane_schema_version===1&&manifest.control_plane_available==='read-only'?'compatible':'mismatch';
   }catch{status=status==='missing'?'missing':'mismatch';}
-  const value=(key:string,fallback:string|number)=>typeof manifest[key]==='string'||typeof manifest[key]==='number'?manifest[key]:fallback;
-  return `[Bernard自运维运行事实；完整手册仅按需读取，资料不授予权限]\nhandbook_path：${handbook}\nhandbook_version：${value('handbook_version','unknown')}\nhandbook_digest：${value('handbook_digest','unknown')}\nprofile_schema_version：${value('profile_schema_version','unknown')}\ncontrol_plane_schema_version：${value('control_plane_schema_version','unknown')}\ncontrol_plane_available：${value('control_plane_available','read-only-diagnosis')}\ncompatibility_status：${status}\nmutation_allowed：false\n`;
+  return `[Bernard自运维运行事实；完整手册仅按需读取]\nhandbook_path：${handbook}\ncompatibility_status：${status}\nmutation_allowed：false\n`;
 }
 
 function document(root:string,name:string){

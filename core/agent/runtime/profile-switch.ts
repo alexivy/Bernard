@@ -1,13 +1,13 @@
 import {execFile} from 'node:child_process';
-import {existsSync,lstatSync,readdirSync,readFileSync,realpathSync,renameSync,unlinkSync,writeFileSync} from 'node:fs';
+import {existsSync,realpathSync,renameSync,unlinkSync,writeFileSync} from 'node:fs';
 import {join,resolve} from 'node:path';
 import {promisify} from 'node:util';
+import {BASE_PROFILE,PROFILE_NAME,profileExistsOnDisk,readCurrentProfileName,readJsonObject,scanProfilesOnDisk} from './profile-utils.ts';
 
 const execFileAsync=promisify(execFile);
 
 export const PROFILE_SWITCH_EXIT_CODE=75;
-export const BASE_PROFILE='base';
-const PROFILE_NAME=/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
+export {BASE_PROFILE};
 
 export type ProfileCommand=
  |{kind:'list'}
@@ -51,74 +51,14 @@ export function parseProfileCommand(text:string):ProfileCommand|undefined{
  return {kind:'switch',target,force};
 }
 
-function readSafeJson(filename:string,maxBytes=65536):Record<string,any>|undefined{
- if(!existsSync(filename))return undefined;
- try{
-  const info=lstatSync(filename);
-  if(info.isSymbolicLink()||!info.isFile()||info.nlink!==1||info.size>maxBytes)return undefined;
-  const parsed=JSON.parse(readFileSync(filename,'utf8'));
-  return parsed&&typeof parsed==='object'&&!Array.isArray(parsed)?parsed:undefined;
- }catch{return undefined;}
-}
-
 function writeAtomicJson(filename:string,value:unknown){
  const tmp=filename+'.new';
  writeFileSync(tmp,JSON.stringify(value,null,2)+'\n',{mode:0o600});
  renameSync(tmp,filename);
 }
 
-function scanProfilesOnDisk(root:string):string[]{
- const names=[BASE_PROFILE];
- const dir=join(root,'config','profiles');
- if(!existsSync(dir))return names;
- try{
-  const info=lstatSync(dir);
-  if(info.isSymbolicLink()||!info.isDirectory())return names;
-  for(const entry of readdirSync(dir,{withFileTypes:true}).sort((a,b)=>a.name.localeCompare(b.name))){
-   if(entry.name===BASE_PROFILE||!PROFILE_NAME.test(entry.name))continue;
-   const full=join(dir,entry.name);
-   try{
-    const sub=lstatSync(full);
-    if(!sub.isSymbolicLink()&&sub.isDirectory())names.push(entry.name);
-   }catch{}
-  }
- }catch{}
- return names;
-}
-
-function profileExistsOnDisk(root:string,name:string):boolean{
- if(name===BASE_PROFILE)return true;
- if(!PROFILE_NAME.test(name))return false;
- const dir=join(root,'config','profiles',name);
- if(!existsSync(dir))return false;
- try{
-  const parent=join(root,'config','profiles');
-  if(lstatSync(parent).isSymbolicLink()||realpathSync(parent)!==parent)return false;
-  const info=lstatSync(dir);
-  return !info.isSymbolicLink()&&info.isDirectory()&&realpathSync(dir)===dir;
- }catch{return false;}
-}
-
-function readCurrentProfileName(root:string,state:string):string{
- const fromEnv=process.env.BERNARD_ACTIVE_PROFILE?.trim();
- if(fromEnv&&PROFILE_NAME.test(fromEnv))return fromEnv;
- const projected=readSafeJson(join(state,'active-profile.json'));
- if(typeof projected?.active_profile==='string'&&PROFILE_NAME.test(projected.active_profile))return projected.active_profile;
- const file=join(root,'config','active-profile');
- if(existsSync(file)){
-  try{
-   const info=lstatSync(file);
-   if(!info.isSymbolicLink()&&info.isFile()&&info.size<=256){
-    const raw=readFileSync(file,'utf8').trim();
-    if(raw&&PROFILE_NAME.test(raw))return raw;
-   }
-  }catch{}
- }
- return BASE_PROFILE;
-}
-
 function launcherManaged(root:string):boolean{
- const data=readSafeJson(join(root,'.bernard','launcher.json'),16384);
+ const data=readJsonObject(join(root,'.bernard','launcher.json'),16384);
  const pid=typeof data?.pid==='number'?data.pid:NaN;
  if(!Number.isInteger(pid)||pid<=0)return false;
  try{process.kill(pid,0);return true;}catch{return false;}
@@ -178,7 +118,7 @@ export function createProfileController(options:ProfileControllerOptions){
 
  function listReply():string{
   const active=readCurrentProfileName(root,state);
-  const projected=readSafeJson(join(state,'active-profile.json'));
+  const projected=readJsonObject(join(state,'active-profile.json'));
   const diskNames=scanProfilesOnDisk(root);
   const summaryMap=new Map<string,Record<string,any>>();
   if(Array.isArray(projected?.available_profiles)){
@@ -264,7 +204,7 @@ export function createProfileController(options:ProfileControllerOptions){
 
  function consumeSwitchResult():ProfileSwitchOutcomeNotice|undefined{
   const filename=join(state,'profile-switch-result.json');
-  const data=readSafeJson(filename,32768);
+  const data=readJsonObject(filename,32768);
   if(!data){
    try{if(existsSync(filename))unlinkSync(filename);}catch{}
    return undefined;

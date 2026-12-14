@@ -108,13 +108,13 @@ export function createBrokerClient({loadConfig,connect=createConnection,timeout=
       }
       if(frame.kind==='main.stream'){
         if(acp){current.destroy();return;}
-        try{validateSource();receiveActivity(frame.data);}catch{current.destroy();}return;
+        try{receiveActivity(frame.data);}catch{current.destroy();}return;
       }
       if(frame.kind==='response'){
         const request=pending.get(frame.id);if(!request)return;
         pending.delete(frame.id);clearTimeout(request.timer);
         if(request.kind==='branch_activity'){
-          try{if(!frame.ok)throw failure(BRANCH_UNAVAILABLE);validateSource();request.resolve(request.detail?branchDetail(frame.data):branchSnapshot(frame.data));}
+          try{if(!frame.ok)throw failure(BRANCH_UNAVAILABLE);request.resolve(request.detail?branchDetail(frame.data):branchSnapshot(frame.data));}
           catch{request.reject(failure(BRANCH_UNAVAILABLE));}
         }else if(request.kind==='documents'||request.kind==='message_request'){
           if(frame.ok)request.resolve(frame.data);

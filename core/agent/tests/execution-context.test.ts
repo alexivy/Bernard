@@ -14,14 +14,13 @@ test('execution context is isolated, persistent and updates only program-validat
  assert.throws(()=>contexts.forRequest({...first,token:second.token}),/invalid_execution_binding/);
  assert.throws(()=>contexts.recordAccepted(first.id,'invented'),/not_accepted/);
  contexts.recordAccepted(first.id,'receipt-one');contexts.recordAccepted(first.id,'receipt-two');
- contexts.toolFinished(first,'receipt-one');contexts.assembled(first.id,'native-session','native-turn',true);
+ contexts.assembled(first.id,'native-session','native-turn',true);
  contexts.linkTasks('route:receipt-one:admit:0',[{id:'task',revision:1}]);
  assert.equal(contexts.forTask('task',1)[0].id,first.id);
  assert.equal(contexts.read(second.id).prompt_status,'not_applicable');
- assert.throws(()=>contexts.toolFinished(second,'receipt-one'),/not_bound/);
  db.close();db=new DatabaseSync(file);contexts=new ExecutionContexts(db);
  assert.equal(contexts.forRequest(first).session_id,'native-session');
- assert.deepEqual(db.prepare('SELECT receipt_id,tool_finished FROM execution_receipts ORDER BY receipt_id').all().map(r=>[r.receipt_id,r.tool_finished]),[['receipt-one',1],['receipt-two',0]]);
+ assert.deepEqual(db.prepare('SELECT receipt_id FROM execution_receipts ORDER BY receipt_id').all().map(r=>r.receipt_id),['receipt-one','receipt-two']);
  db.close();
 });
 

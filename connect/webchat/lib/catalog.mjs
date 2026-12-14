@@ -1,6 +1,6 @@
 import {registerPublicReplyFilter} from '../../../core/agent/runtime/public-reply-filter.mjs';
 import {DatabaseSync} from 'node:sqlite';
-import {lstatSync,realpathSync} from 'node:fs';
+import {statSync,realpathSync} from 'node:fs';
 import {join,resolve} from 'node:path';
 import {createHash} from 'node:crypto';
 import {ARTIFACT_LIMITS,ARTIFACT_ID,listPublishedArtifacts,readPublishedArtifact,readingReference} from '../../../core/agent/runtime/artifact-reader.mjs';
@@ -79,27 +79,14 @@ export function createCatalog(instanceRoot,{allowedRoutes=DEFAULT_WEB_ROUTES,att
   let root;
   try{
     if(typeof instanceRoot!=='string'||!instanceRoot.trim())throw Error();
-    const requested=resolve(instanceRoot),info=lstatSync(requested);
-    if(info.isSymbolicLink())fail('WEBCHAT_UNSAFE_SOURCE','实例运行根不能是符号链接。',403);
+    const requested=resolve(instanceRoot),info=statSync(requested);
     if(!info.isDirectory())throw Error();
     root=realpathSync(requested);
   }catch(error){if(error.code?.startsWith('WEBCHAT_'))throw error;fail('WEBCHAT_NOT_CONNECTED','请明确指定已有的 Bernard 实例运行根。');}
   const filename=join(root,'.bernard/agent/tasks.sqlite');
-  function paths(){
-    try{
-      for(const part of ['.bernard','.bernard/agent']){
-        const target=join(root,part),info=lstatSync(target);
-        if(info.isSymbolicLink()||!info.isDirectory()||realpathSync(target)!==target)fail('WEBCHAT_UNSAFE_SOURCE','实例账本目录不安全。',403);
-      }
-      const info=lstatSync(filename);
-      if(info.isSymbolicLink()||!info.isFile()||info.nlink!==1||realpathSync(filename)!==filename)fail('WEBCHAT_UNSAFE_SOURCE','实例账本必须是普通文件。',403);
-      for(const suffix of ['-wal','-shm']){
-        try{const side=lstatSync(filename+suffix);if(side.isSymbolicLink()||!side.isFile()||side.nlink!==1)fail('WEBCHAT_UNSAFE_SOURCE','实例账本辅助文件不安全。',403);}
-        catch(error){if(error.code!=='ENOENT')throw error;}
-      }
-      return info;
-    }catch(error){if(error.code?.startsWith('WEBCHAT_'))throw error;fail('WEBCHAT_NOT_CONNECTED','实例账本不存在或不可读取。');}
-  }
+  let initial;
+  try{initial=statSync(filename);if(!initial.isFile())fail('WEBCHAT_UNSAFE_SOURCE','实例账本必须是普通文件。',403);}
+  catch(error){if(error.code?.startsWith('WEBCHAT_'))throw error;fail('WEBCHAT_NOT_CONNECTED','实例账本不存在或不可读取。');}
   if(attachmentSubject!==undefined&&!WEB_INPUT_SHA.test(attachmentSubject))fail('WEBCHAT_INVALID_SOURCE','附件主体无效。');
   const inputStore=createWebInputStore(root);
   const inputScope=attachmentSubject?`route='webchat:bernard' AND ${json('$.webSubject')}='${attachmentSubject}'`:'0';
@@ -107,9 +94,8 @@ export function createCatalog(instanceRoot,{allowedRoutes=DEFAULT_WEB_ROUTES,att
   const parentTextCondition=`kind='parent_text' AND status='published' AND approved=0 AND (${inputScope}) AND ${jsonType('$.text')}='text' AND length(${json('$.text')})>0 AND ${jsonType('$.afterApproval')}='integer'`;
   const published=`((kind!='parent_text' AND ${assistantCondition}) OR (${parentTextCondition}))`;
   const sequence=`CASE WHEN kind='parent_text' THEN ${json('$.afterApproval')} ELSE approved END`;
-  const initial=paths(),source=fingerprint([root,initial.dev,initial.ino,initial.birthtimeMs,routes,...(attachmentSubject?[attachmentSubject]:[])]);
-  let db,closed=false,invalidated=false;
-  const same=info=>info.dev===initial.dev&&info.ino===initial.ino&&info.birthtimeMs===initial.birthtimeMs;
+  const source=fingerprint([root,initial.dev,initial.ino,initial.birthtimeMs,routes,...(attachmentSubject?[attachmentSubject]:[])]);
+  let db,closed=false;
   const reviewScope=attachmentSubject?`${json('$.webActivitySubject')}='${attachmentSubject}'`:'0';
   const routeCondition=`route IN (${routes.map(()=>'?').join(',')}) AND ${safeRow} AND (${jsonType('$.webActivitySubject')} IS NULL OR ${jsonType('$.webActivitySubject')}='null' OR ${reviewScope}) AND ((${jsonType('$.webSubject')} IS NULL AND kind IS NOT 'web_attachment') OR (${inputScope}))`;
   const publicError=attachmentSubject?`CASE WHEN ${privateTurn} THEN substr(error,1,64) ELSE NULL END AS error`:'NULL AS error';
@@ -117,18 +103,15 @@ export function createCatalog(instanceRoot,{allowedRoutes=DEFAULT_WEB_ROUTES,att
     db=new DatabaseSync(filename,{readOnly:true});registerPublicReplyFilter(db);
     db.exec('PRAGMA query_only=ON; PRAGMA busy_timeout=100;');
     db.prepare('SELECT rowid,id,route,payload,status,created,approved FROM main_turns LIMIT 0').all();
-    if(!same(paths()))fail('WEBCHAT_SOURCE_CHANGED','实例账本已被替换，请重新启动聊天服务。',409);
   }catch(error){db?.close();if(error.code?.startsWith('WEBCHAT_'))throw error;fail('WEBCHAT_INCOMPATIBLE_SOURCE','实例账本结构不可读取；聊天服务不会初始化或迁移它。');}
   function read(operation){
     if(closed)fail('WEBCHAT_CLOSED','聊天记录连接已关闭。');
-    if(invalidated)fail('WEBCHAT_SOURCE_CHANGED','实例账本已改变，请重新启动聊天服务。',409);
     try{
-      if(!same(paths())){invalidated=true;fail('WEBCHAT_SOURCE_CHANGED','实例账本已被替换，请重新启动聊天服务。',409);}
       db.exec('BEGIN;');
-      try{const result=operation();if(!same(paths())){invalidated=true;fail('WEBCHAT_SOURCE_CHANGED','实例账本已被替换，请重新启动聊天服务。',409);}return result;}
+      try{return operation();}
       finally{db.exec('ROLLBACK;');}
     }catch(error){
-      if(error.code?.startsWith('WEBCHAT_')){if(['WEBCHAT_UNSAFE_SOURCE','WEBCHAT_NOT_CONNECTED'].includes(error.code))invalidated=true;throw error;}
+      if(error.code?.startsWith('WEBCHAT_'))throw error;
       if(/busy|locked/i.test(error.message||''))fail('WEBCHAT_SOURCE_BUSY','实例账本暂时忙，请稍后重试。');
       fail('WEBCHAT_READ_FAILED','暂时无法读取聊天记录。');
     }

@@ -25,10 +25,7 @@ test('native-options enforces host capability and resumed permission continuity'
   assert.throws(()=>resolveNativeOptions({mode:'default'},{mode:'accept-edits'}),/agy_task_permission_capability_required/);
   assert.throws(()=>resolveNativeOptions({sandbox:true},{sandbox:false}),/agy_task_permission_capability_required/);
   assert.deepEqual(resolveNativeOptions({mode:'default',allowTaskPermissionOverrides:true},{mode:'accept-edits',sandbox:true}),{mode:'accept-edits',sandbox:true,allowTaskPermissionOverrides:true});
-
-  // Resumed session cannot omit a previously chosen permission dimension.
-  assert.throws(()=>resolveNativeOptions({},{},{hasSession:true,priorOptionKeys:['mode']}),/agy_task_permission_selection_required/);
-  assert.equal(resolveNativeOptions({mode:'default'},{},{hasSession:true,priorOptionKeys:['mode']}).mode,'default');
+  assert.equal(resolveNativeOptions({mode:'default'},{}).mode,'default');
 });
 
 test('pre-tool-guard handles Antigravity camelCase, lazy/eager MCP, review isolation, freeze, and 3/5/3 loop',async()=>{
@@ -68,11 +65,12 @@ test('pre-tool-guard handles Antigravity camelCase, lazy/eager MCP, review isola
   state.businessActive=false;
   assert.equal((await guard({toolCall:{name:'read_file',args:{Path:'/tmp/other'}}})).decision,'deny');
 
-  // Review mode allows only whitelisted Bernard review tools and blocks restore.
-  const reviewGuard=branchToolGuard('review',['bernard_mem_memory','bernard_mem_context','bernard_review_read'],{businessActive:true});
+  // Review mode allows only whitelisted read-only Bernard review tools and blocks writes/restores.
+  const reviewGuard=branchToolGuard('review',['bernard_mem_memory','bernard_review_read'],{businessActive:true});
   assert.equal((await reviewGuard({toolCall:{name:'run_command',args:{CommandLine:'ls'}}})).decision,'deny');
   assert.equal((await reviewGuard({toolCall:{name:'call_mcp_tool',args:{ServerName:'bernard_branch',ToolName:'bernard_mem_memory',Arguments:{op:'restore'}}}})).decision,'deny');
-  assert.equal((await reviewGuard({toolCall:{name:'call_mcp_tool',args:{ServerName:'bernard_branch',ToolName:'bernard_mem_memory',Arguments:{op:'remember'}}}})).decision,'auto_approve');
+  assert.equal((await reviewGuard({toolCall:{name:'call_mcp_tool',args:{ServerName:'bernard_branch',ToolName:'bernard_mem_memory',Arguments:{op:'remember'}}}})).decision,'deny');
+  assert.equal((await reviewGuard({toolCall:{name:'call_mcp_tool',args:{ServerName:'bernard_branch',ToolName:'bernard_mem_memory',Arguments:{op:'search',query:'x'}}}})).decision,'auto_approve');
   assert.equal((await reviewGuard({toolCall:{name:'call_mcp_tool',args:{ServerName:'bernard_branch',ToolName:'bernard_review_read',Arguments:{path:'@transcript'}}}})).decision,'auto_approve');
 });
 

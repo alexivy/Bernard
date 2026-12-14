@@ -1,7 +1,7 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import http from 'node:http';
-import { isAbsolute, join, normalize, relative, resolve, sep } from 'node:path';
+import { isAbsolute, join, normalize, posix, win32 } from 'node:path';
 
 export const REMOTE_BRANCH_PROTOCOL_VERSION = 1;
 export const MAX_REMOTE_RPC_BYTES = 8 * 1024 * 1024;
@@ -13,9 +13,13 @@ export const MAX_ARTIFACTS_PER_WORK = 16;
 export const MAX_LONG_POLL_WAIT_MS = 20000;
 export const DEFAULT_MAX_INFLIGHT = 8;
 export const DEFAULT_INTERACTION_TTL_MS = 24 * 60 * 60 * 1000;
+export const DEFAULT_MEM_QUERY_TIMEOUT_MS = 30 * 1000;
+export const MAX_PENDING_MEM_QUERIES_PER_WORK = 8;
+export const MAX_MEM_QUERY_RESPONSE_BYTES = 1 * 1024 * 1024;
 
 export const REMOTE_EXECUTOR_TYPES = Object.freeze(['codex-cli', 'claude-code', 'antigravity-cli', 'pi-subagents-sdk']);
-export const PHASE1_SUPPORTED_EXECUTORS = Object.freeze(['codex-cli']);
+export const PHASE1_SUPPORTED_EXECUTORS = Object.freeze(['codex-cli', 'antigravity-cli']);
+export const SUPPORTED_REMOTE_EXECUTORS = PHASE1_SUPPORTED_EXECUTORS;
 export const RUNNER_ID_RE = /^[a-z][a-z0-9_-]{0,63}$/;
 export const WORKSPACE_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
@@ -69,7 +73,8 @@ export function readPrivateTokenFile(filename) {
     throw Error('remote_auth_token_file_invalid');
   }
   const info = lstatSync(filename);
-  if (info.isSymbolicLink() || !info.isFile() || info.nlink !== 1 || (info.mode & 0o077) || info.size > 4096) {
+  const unsafeMode = process.platform !== 'win32' && Boolean(info.mode & 0o077);
+  if (info.isSymbolicLink() || !info.isFile() || info.nlink !== 1 || unsafeMode || info.size > 4096) {
     throw Error('remote_auth_token_file_unsafe');
   }
   const token = readFileSync(filename, 'utf8').trim();
@@ -84,13 +89,20 @@ export function validateWorkspaceName(name) {
   return name;
 }
 
-function hasPrivateBernardSegment(targetPath) {
-  return normalize(targetPath).split(sep).filter(Boolean).includes('.bernard');
+export function hasPrivateBernardSegment(targetPath, platform = process.platform) {
+  const segments = String(targetPath || '').split(/[\\/]+/).filter(Boolean);
+  return segments.some(seg => (platform === 'win32' ? seg.toLowerCase() === '.bernard' : seg === '.bernard'));
 }
 
-function isWithinRoot(realRoot, realTarget) {
-  const rel = relative(realRoot, realTarget);
-  return rel === '' || (!rel.startsWith('..' + sep) && rel !== '..' && !isAbsolute(rel));
+export function isWithinRoot(realRoot, realTarget, platform = process.platform) {
+  if (platform === 'win32') {
+    const normRoot = win32.resolve(realRoot).toLowerCase();
+    const normTarget = win32.resolve(realTarget).toLowerCase();
+    const rel = win32.relative(normRoot, normTarget);
+    return rel === '' || (!rel.startsWith('..\\') && rel !== '..' && !win32.isAbsolute(rel));
+  }
+  const rel = posix.relative(posix.resolve(realRoot), posix.resolve(realTarget));
+  return rel === '' || (!rel.startsWith('../') && rel !== '..' && !posix.isAbsolute(rel));
 }
 
 export function validateRemoteRunnersConfig(raw) {
@@ -101,7 +113,7 @@ export function validateRemoteRunnersConfig(raw) {
   const seenIds = new Set();
   const allowed = new Set([
     'id', 'enabled', 'description', 'url', 'auth_token', 'auth_token_env', 'auth_token_file',
-    'executors', 'workspaces', 'max_inflight',
+    'executors', 'workspaces', 'max_inflight', 'memory_read',
   ]);
   return raw.runners.map(item => {
     if (!isObj(item) || Object.keys(item).some(k => !allowed.has(k))) throw Error('remote_runner_entry_invalid');
@@ -142,6 +154,10 @@ export function validateRemoteRunnersConfig(raw) {
     if (!Number.isSafeInteger(max_inflight) || max_inflight < 1 || max_inflight > 64) {
       throw Error('remote_runner_max_inflight_invalid');
     }
+    if (item.memory_read !== undefined && typeof item.memory_read !== 'boolean') {
+      throw Error('remote_runner_memory_read_invalid');
+    }
+    const memory_read = item.memory_read === true;
     return {
       id,
       enabled,
@@ -153,6 +169,7 @@ export function validateRemoteRunnersConfig(raw) {
       executors,
       workspaces,
       max_inflight,
+      memory_read,
     };
   });
 }
@@ -183,7 +200,7 @@ export function validateRunnerConfig(raw) {
   const allowed = new Set([
     'runner_id', 'description', 'listen', 'auth_token', 'auth_token_env', 'auth_token_file',
     'state_dir', 'allowed_executors', 'workspace_roots', 'workspaces', 'max_concurrent',
-    'interaction_ttl_ms', 'codex',
+    'interaction_ttl_ms', 'codex', 'antigravity',
   ]);
   if (Object.keys(raw).some(k => !allowed.has(k))) throw Error('runner_config_unknown_field');
   if (typeof raw.runner_id !== 'string' || !RUNNER_ID_RE.test(raw.runner_id)) throw Error('runner_id_invalid');
@@ -251,6 +268,29 @@ export function validateRunnerConfig(raw) {
     if (raw.codex.env !== undefined && !isObj(raw.codex.env)) throw Error('runner_codex_env_invalid');
     codex = structuredClone(raw.codex);
   }
+  let antigravity = {};
+  if (raw.antigravity !== undefined) {
+    if (!isObj(raw.antigravity)) throw Error('runner_antigravity_config_invalid');
+    const agyAllowed = new Set(['command', 'agy_home', 'use_host_profile', 'native_options', 'proxy', 'env']);
+    if (Object.keys(raw.antigravity).some(k => !agyAllowed.has(k))) throw Error('runner_antigravity_config_unknown_field');
+    if (raw.antigravity.command !== undefined && (typeof raw.antigravity.command !== 'string' || !raw.antigravity.command.trim() || /[\0\r\n]/.test(raw.antigravity.command))) {
+      throw Error('runner_antigravity_command_invalid');
+    }
+    if (raw.antigravity.agy_home !== undefined && (typeof raw.antigravity.agy_home !== 'string' || !isAbsolute(raw.antigravity.agy_home) || raw.antigravity.agy_home.includes('\0'))) {
+      throw Error('runner_antigravity_home_invalid');
+    }
+    if (raw.antigravity.use_host_profile !== undefined && typeof raw.antigravity.use_host_profile !== 'boolean') {
+      throw Error('runner_antigravity_use_host_profile_invalid');
+    }
+    if (raw.antigravity.use_host_profile === true && raw.antigravity.agy_home !== undefined) {
+      throw Error('runner_antigravity_home_conflict');
+    }
+    if (raw.antigravity.native_options !== undefined && !isObj(raw.antigravity.native_options)) throw Error('runner_antigravity_native_options_invalid');
+    if (raw.antigravity.proxy !== undefined && !isObj(raw.antigravity.proxy)) throw Error('runner_antigravity_proxy_invalid');
+    if (raw.antigravity.env !== undefined && !isObj(raw.antigravity.env)) throw Error('runner_antigravity_env_invalid');
+    antigravity = structuredClone(raw.antigravity);
+    if (antigravity.agy_home !== undefined) antigravity.agy_home = normalize(antigravity.agy_home);
+  }
   return {
     runner_id: raw.runner_id,
     description: description.trim(),
@@ -265,13 +305,15 @@ export function validateRunnerConfig(raw) {
     max_concurrent,
     interaction_ttl_ms,
     codex,
+    antigravity,
   };
 }
 
 export function loadRunnerConfig(filename) {
   if (typeof filename !== 'string' || !isAbsolute(filename)) throw Error('runner_config_path_invalid');
   const info = lstatSync(filename);
-  if (info.isSymbolicLink() || !info.isFile() || info.nlink !== 1 || (info.mode & 0o077) || info.size > 512 * 1024) {
+  const unsafeMode = process.platform !== 'win32' && Boolean(info.mode & 0o077);
+  if (info.isSymbolicLink() || !info.isFile() || info.nlink !== 1 || unsafeMode || info.size > 512 * 1024) {
     throw Error('runner_config_file_unsafe');
   }
   return validateRunnerConfig(JSON.parse(readFileSync(filename, 'utf8')));

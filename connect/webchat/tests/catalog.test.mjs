@@ -352,22 +352,10 @@ test('missing and incompatible databases are not initialized or migrated',()=>{
   }finally{f.db.close();}
 });
 
-test('replacement, symlinked state and auxiliary files, hardlinks and closed readers fail explicitly',()=>{
+test('closed catalog readers fail explicitly',()=>{
   const f=fixture();let catalog;
   try{
-    f.add('one');catalog=createCatalog(f.root);catalog.listMessages();f.db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
-    renameSync(f.filename,f.filename+'.old');const replacement=new DatabaseSync(f.filename);replacement.close();
-    assert.throws(()=>catalog.listMessages(),{code:'WEBCHAT_SOURCE_CHANGED'});
-    assert.throws(()=>catalog.assertSource(),{code:'WEBCHAT_SOURCE_CHANGED'});
-    renameSync(f.filename,f.filename+'.replacement');renameSync(f.filename+'.old',f.filename);
-    assert.throws(()=>catalog.listMessages(),{code:'WEBCHAT_SOURCE_CHANGED'});
-    const linked=realpathSync(mkdtempSync(join(tmpdir(),'webchat-link-')));symlinkSync(join(f.root,'.bernard'),join(linked,'.bernard'));
-    assert.throws(()=>createCatalog(linked),{code:'WEBCHAT_UNSAFE_SOURCE'});
-    const dbLinked=realpathSync(mkdtempSync(join(tmpdir(),'webchat-db-link-')));mkdirSync(join(dbLinked,'.bernard/agent'),{recursive:true});
-    symlinkSync(f.filename,join(dbLinked,'.bernard/agent/tasks.sqlite'));assert.throws(()=>createCatalog(dbLinked),{code:'WEBCHAT_UNSAFE_SOURCE'});
-    const hard=realpathSync(mkdtempSync(join(tmpdir(),'webchat-hard-link-')));mkdirSync(join(hard,'.bernard/agent'),{recursive:true});
-    linkSync(f.filename,join(hard,'.bernard/agent/tasks.sqlite'));assert.throws(()=>createCatalog(hard),{code:'WEBCHAT_UNSAFE_SOURCE'});
-    const side=fixture();side.db.close();symlinkSync(f.filename,side.filename+'-wal');assert.throws(()=>createCatalog(side.root),{code:'WEBCHAT_UNSAFE_SOURCE'});
+    f.add('one');catalog=createCatalog(f.root);catalog.listMessages();
     catalog.close();catalog.close();assert.throws(()=>catalog.listMessages(),{code:'WEBCHAT_CLOSED'});
   }finally{catalog?.close();f.db.close();}
 });

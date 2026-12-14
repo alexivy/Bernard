@@ -40,7 +40,7 @@ async function body(req,limit=MAX_BODY){
 }
 
 /** Independent local UI. Only its injected sender can submit; the catalog is read-only. */
-export function createWebchatServer({catalog,sender,token,instanceId,instanceName,assets=DEFAULT_ASSETS,demo=false,preview,localHtmlPreview=false,attachmentStore,attachmentSubject,validateAttachmentSource}={}){
+export function createWebchatServer({catalog,sender,token,instanceId,instanceName,assets=DEFAULT_ASSETS,demo=false,localHtmlPreview=false,attachmentStore,attachmentSubject,validateAttachmentSource}={}){
   if(token===undefined&&demo)token=randomBytes(32).toString('hex');
   if(!catalog||!sender||typeof instanceId!=='string'||!instanceId||!validInstanceToken(token))throw Error('WEBCHAT_INVALID_OPTIONS');
   instanceName=normalizeInstanceName(instanceName);
@@ -68,15 +68,13 @@ export function createWebchatServer({catalog,sender,token,instanceId,instanceNam
   const server=createServer(async(req,res)=>{
     res.setHeader('cache-control','no-store');res.setHeader('x-content-type-options','nosniff');
     res.setHeader('referrer-policy','no-referrer');res.setHeader('cross-origin-resource-policy','same-origin');
-    const previewSource=preview?.source;
     const appPolicy="default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data: blob:; font-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'";
     res.setHeader('content-security-policy',appPolicy);
     try{
       if(closing)throw failure('WEBCHAT_CLOSED','聊天服务正在停止。',503);
       const {name,origin}=local(req);
       const localPreviewEnabled=localHtmlPreview&&server.address()?.address==='127.0.0.1';
-      const frameSources=[localPreviewEnabled&&origin+LOCAL_PREVIEW_PATH,previewSource].filter(Boolean).join(' ');
-      if(frameSources)res.setHeader('content-security-policy',appPolicy+(previewSource?` ${previewSource}`:'')+`; frame-src ${frameSources}`);
+      if(localPreviewEnabled)res.setHeader('content-security-policy',appPolicy+`; frame-src ${origin+LOCAL_PREVIEW_PATH}`);
       if((req.url||'').length>4096)throw failure('WEBCHAT_REQUEST_LIMIT','请求地址过长。',414);
       const url=new URL(req.url,'http://127.0.0.1');
       if(url.pathname==='/api/login'&&req.method==='POST'){
@@ -91,7 +89,7 @@ export function createWebchatServer({catalog,sender,token,instanceId,instanceNam
       if(url.pathname.startsWith('/api/')){
         const session=authenticated(req,name);
         if(url.pathname==='/api/logout'&&req.method==='POST'){
-          closeSession(session);sessions.delete(session);preview?.revoke(session);res.setHeader('set-cookie',`${name}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0`);json(res,200,{authenticated:false});return;
+          closeSession(session);sessions.delete(session);res.setHeader('set-cookie',`${name}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0`);json(res,200,{authenticated:false});return;
         }
         if(url.pathname==='/api/events'&&req.method==='GET'){
           if(url.search||!sender.subscribe)throw failure('WEBCHAT_STREAM_UNAVAILABLE','实时状态不可用，继续读取正式消息。',503);
@@ -222,32 +220,16 @@ export function createWebchatServer({catalog,sender,token,instanceId,instanceNam
           if(!catalog.listArtifacts)throw failure('WEBCHAT_ARTIFACT_UNAVAILABLE','方案读取不可用。',503);
           json(res,200,catalog.listArtifacts({limit:raw===null?30:Number(raw),q,cursor:url.searchParams.get('cursor')}));return;
         }
-        const artifactPath=/^\/api\/artifacts\/([^/]+)(?:\/(download|access|preview)(?:\/([0-9a-f]{40}))?)?$/.exec(url.pathname);
+        const artifactPath=/^\/api\/artifacts\/([^/]+)(?:\/(download|access))?$/.exec(url.pathname);
         if(artifactPath){
           validateAttachmentSource?.();
-          const [,id,action,grant]=artifactPath,raw=url.searchParams.get('revision'),revision=raw===null?undefined:Number(raw);
+          const [,id,action]=artifactPath,raw=url.searchParams.get('revision'),revision=raw===null?undefined:Number(raw);
           if(!ARTIFACT_ID.test(id)||[...url.searchParams.keys()].some(key=>key!=='revision')||url.searchParams.getAll('revision').length>1||
-            raw!==null&&(!/^[1-9]\d{0,15}$/.test(raw)||!Number.isSafeInteger(revision))||(action==='access'||action==='preview')&&revision===undefined)throw failure('WEBCHAT_INVALID_QUERY','方案编号或版本无效。');
-          if(action==='preview'&&grant&&req.method==='GET'){
-            catalog.assertSource?.();
-            const status=preview?.status({session,id:grant,artifactId:id,revision});
-            if(!status)throw failure('WEBCHAT_PREVIEW_EXPIRED','预览未授权或已过期。',404);
-            json(res,200,status);return;
-          }
-          if(grant||req.method!==(action==='preview'?'POST':'GET'))throw failure('WEBCHAT_NOT_FOUND','接口不存在或不支持该操作。',404);
+            raw!==null&&(!/^[1-9]\d{0,15}$/.test(raw)||!Number.isSafeInteger(revision))||action==='access'&&revision===undefined)throw failure('WEBCHAT_INVALID_QUERY','方案编号或版本无效。');
+          if(req.method!=='GET')throw failure('WEBCHAT_NOT_FOUND','接口不存在或不支持该操作。',404);
           if(!catalog.getArtifact)throw failure('WEBCHAT_ARTIFACT_UNAVAILABLE','方案读取不可用。',503);
           const artifact=catalog.getArtifact(id,revision,action==='access'?{metadataOnly:true}:undefined);
           if(!artifact)throw failure('WEBCHAT_ARTIFACT_NOT_FOUND','方案尚未公开或版本不存在。',404);const artifactSelection=!action?await documentCall({op:'artifact-selection',artifactId:id,revision:artifact.revision}):null;
-          if(action==='preview'){
-            if(artifact.format!=='html'||!previewSource)throw failure('WEBCHAT_PREVIEW_DISABLED','此方案未开放交互预览。',403);
-            const value=await body(req);
-            if(!value||Object.keys(value).sort().join(',')!=='acknowledgePublic,mode'||value.acknowledgePublic!==true||!['embed','page'].includes(value.mode))
-              throw failure('WEBCHAT_PREVIEW_CONSENT_REQUIRED','必须确认此版本可联网运行且不含私有数据。',403);
-            if(!sessionActive(session))throw failure('WEBCHAT_UNAUTHORIZED','请重新登录 Webchat。',401);
-            const launch=preview.issue({artifactId:id,revision,webOrigin:origin,session,sessionActive:()=>sessionActive(session),mode:value.mode});
-            if(!launch)throw failure('WEBCHAT_PREVIEW_UNAVAILABLE','预览暂时不可用，请稍后重试。',503);
-            json(res,200,launch);return;
-          }
           if(action==='access'){
             json(res,200,{available:true});
           }else if(action==='download'){
@@ -259,7 +241,7 @@ export function createWebchatServer({catalog,sender,token,instanceId,instanceNam
             const staticBody=await staticHtml(pkg);
             authenticated(req,name);validateAttachmentSource?.();
             if(!catalog.getArtifact(id,artifact.revision,{metadataOnly:true}))throw failure('WEBCHAT_ARTIFACT_NOT_FOUND','方案尚未公开或版本不存在。',404);
-            json(res,200,{artifact:{...metadata,...artifactSelection,...htmlManifest(pkg),staticBody,preview:previewSource?'available':'disabled',
+            json(res,200,{artifact:{...metadata,...artifactSelection,...htmlManifest(pkg),staticBody,preview:'disabled',
               localPreview:localPreviewEnabled&&!!localHtmlEntry(artifact)}});
           }else if(artifact.format==='unknown'){
             const {content,...metadata}=artifact;
@@ -361,8 +343,6 @@ export function createWebchatServer({catalog,sender,token,instanceId,instanceNam
         if(!filename.startsWith(root+sep)||!(await stat(filename)).isFile())throw Error();
       }catch{throw failure('WEBCHAT_ASSETS_MISSING','Webchat 页面尚未构建，请执行源码根 install.sh。',503);}
       const types={'.html':'text/html; charset=utf-8','.js':'text/javascript; charset=utf-8','.css':'text/css; charset=utf-8','.woff':'font/woff','.woff2':'font/woff2','.svg':'image/svg+xml'};
-      // A cross-site form navigation must send the Webchat Origin. Never send its URL or query.
-      if(pathname==='index.html'&&previewSource)res.setHeader('referrer-policy','origin');
       res.writeHead(200,{'content-type':types[extname(filename)]});res.end(await readFile(filename));
     }catch(error){
       const status=Number.isInteger(error.status)&&error.status>=400&&error.status<=599?error.status:500;
@@ -372,5 +352,5 @@ export function createWebchatServer({catalog,sender,token,instanceId,instanceNam
     }
   });
   server.requestTimeout=15000;server.headersTimeout=10000;server.maxHeadersCount=32;
-  return {server,token,instanceName,async close(){if(closing)return;closing=true;for(const id of streams.keys())closeSession(id);await sender.close?.();server.closeAllConnections();await new Promise(resolve=>server.close(()=>resolve()));sessions.clear();await preview?.close();catalog.close?.();}};
+  return {server,token,instanceName,async close(){if(closing)return;closing=true;for(const id of streams.keys())closeSession(id);await sender.close?.();server.closeAllConnections();await new Promise(resolve=>server.close(()=>resolve()));sessions.clear();catalog.close?.();}};
 }

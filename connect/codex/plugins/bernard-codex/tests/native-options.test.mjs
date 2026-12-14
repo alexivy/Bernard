@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {validateCodexNativeOptions,validateCodexTaskNativeOptions,resolveNativeOptions,validateNativeOptionTransition,codexThreadOptions,codexTurnOptions} from '../lib/native-options.mjs';
+import {validateCodexNativeOptions,validateCodexTaskNativeOptions,resolveNativeOptions,codexThreadOptions,codexTurnOptions} from '../lib/native-options.mjs';
 import {nativeBranchCapabilities} from '../lib/native-capabilities.mjs';
 
 test('native configuration is inherited until a caller explicitly selects independent settings',()=>{
@@ -44,16 +44,6 @@ test('same permission restatements remain allowed and task requests cannot grant
   assert.deepEqual(codexThreadOptions({...host,allowTaskPermissionOverrides:true}),host);
   assert.deepEqual(codexTurnOptions({collaborationMode:'plan',allowTaskPermissionOverrides:true},{model:'native-model'}),
     {collaborationMode:{mode:'plan',settings:{model:'native-model',developer_instructions:null}}});
-});
-test('a resumed native session cannot silently inherit a dropped explicit permission dimension',()=>{
-  const context={hasSession:true,priorOptionKeys:['sandbox','approvalPolicy']};
-  for(const next of [{},{sandbox:'read-only'},{approvalPolicy:'on-request'}])
-    assert.throws(()=>validateNativeOptionTransition(next,context),/codex_task_permission_selection_required/);
-  assert.throws(()=>validateNativeOptionTransition({sandbox:undefined,approvalPolicy:'never'},context),/invalid_codex_native_options/);
-  assert.throws(()=>resolveNativeOptions({}, {collaborationMode:'plan'},context),/selection_required/);
-  assert.deepEqual(resolveNativeOptions({sandbox:'read-only',approvalPolicy:'on-request'},{},context),{sandbox:'read-only',approvalPolicy:'on-request'});
-  assert.deepEqual(validateNativeOptionTransition({}, {...context,hasSession:false}),{});
-  assert.deepEqual(validateNativeOptionTransition({}, {hasSession:true,priorOptionKeys:['collaborationMode']}),{});
 });
 test('business capabilities preserve the native catalog and only the review disables integrations',()=>{
   const cap=nativeBranchCapabilities({'mcp_servers."dot.server"':[],'plugins."plugin@owner"':null});

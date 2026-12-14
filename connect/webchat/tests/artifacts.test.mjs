@@ -3,9 +3,8 @@ import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {spawnSync} from 'node:child_process';
 import {randomUUID} from 'node:crypto';
-import {mkdtempSync,mkdirSync,readFileSync,renameSync,writeFileSync} from 'node:fs';
+import {mkdtempSync,mkdirSync,writeFileSync} from 'node:fs';
 import {get as httpGet} from 'node:http';
-import {request as httpsRequest} from 'node:https';
 import {createServer} from 'node:net';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
@@ -22,7 +21,6 @@ import {publicationDigest,readPublishedArtifact} from '../../../core/agent/runti
 import {createCatalog} from '../lib/catalog.mjs';
 import {createBrokerClient} from '../lib/broker-client.mjs';
 import {createWebchatServer} from '../lib/server.mjs';
-import {createHtmlPreview} from '../lib/html-preview.mjs';
 import {staticHtml} from '../lib/static-artifact.mjs';
 
 const origin={role:'front',project:'bernard',channel:'webchat:bernard'};
@@ -39,21 +37,6 @@ const site={format:'html',title:'Fixture book',summary:'A public, synthetic book
 ]};
 const single={format:'html',title:'Single page',summary:'Public fixture',content:'<!doctype html><p>Standalone fixture</p>'};
 function run(cmd,args){const result=spawnSync(cmd,args,{encoding:'buffer'});assert.equal(result.status,0,result.error?.message||String(result.stderr));return result.stdout;}
-function certificate(root){
- const key=join(root,'fixture-key.pem'),cert=join(root,'fixture-cert.pem'),domain='bernard-fixture.ck';
- run('openssl',['req','-x509','-newkey','rsa:2048','-nodes','-days','1','-subj','/CN=Synthetic Preview Only',
-  '-addext','subjectAltName=DNS:*.'+domain,'-keyout',key,'-out',cert]);
- return {domain,key:readFileSync(key),cert:readFileSync(cert)};
-}
-function fixtureRequest(options,launch,path,headers={},body){
- const url=new URL(launch.action);
- return new Promise((resolve,reject)=>{
-  const req=httpsRequest({host:'127.0.0.1',port:url.port,servername:url.hostname,path,method:body?'POST':'GET',ca:options.cert,
-   headers:{host:url.host,...headers,...(body?{'content-type':'application/x-www-form-urlencoded','content-length':Buffer.byteLength(body)}:{})}},res=>{
-    const chunks=[];res.on('data',b=>chunks.push(b));res.on('end',()=>resolve({status:res.statusCode,headers:res.headers,bytes:Buffer.concat(chunks)}));
-   });req.on('error',reject);req.end(body);
- });
-}
 async function listen(server,target){await new Promise((resolve,reject)=>{server.once('error',reject);if(typeof target==='string')server.listen(target,resolve);else server.listen(0,'127.0.0.1',resolve);});}
 async function wait(check){const end=Date.now()+5000;while(!check()){if(Date.now()>end)throw Error('synthetic artifact timeout');await delay(10);}}
 
@@ -104,7 +87,7 @@ test('invalid static packages are refused before any bytes can be saved',()=>{
  assert.equal(freezeHtml(single).entry,'index.html');
 });
 
-test('main and branch review freeze HTML bytes for authenticated downloads and disposable TLS previews',async()=>{
+test('main and branch review freeze HTML bytes for authenticated downloads and local iframe sandbox previews',async()=>{
  const root=mkdtempSync(join(tmpdir(),'bernard-html-'));
  const agent=join(root,'.bernard/agent');mkdirSync(agent,{recursive:true});
  const store=new TaskStore(join(agent,'tasks.sqlite'),root,join(root,'branch')),db=store.db;
@@ -118,12 +101,11 @@ test('main and branch review freeze HTML bytes for authenticated downloads and d
    const run=next;next=()=>{};await run();return mockMainPublication(ingress,binding,'合成公开产物说明。');
   }},deliver:async()=>{throw Error('No external delivery in fixture');}});
  const socket=join(agent,'broker.sock'),native=createServer(peer=>{peer.on('error',()=>{});const first=createInterface({input:peer});first.once('line',line=>{first.close();ingress.attach(peer,JSON.parse(line));});});
- const tls=certificate(root);let app,preview;
+ let app;
  const loadConfig=()=>({project:origin.project,channel:origin.channel,broker_socket:socket,ingress_token:ingressToken});
  async function start(enabled){
   const catalog=createCatalog(root,{attachmentSubject:subject});
-  if(enabled){preview=createHtmlPreview({catalog,...tls,port:0,lifetime:4000});await preview.start();}
-  app=createWebchatServer({catalog,attachmentSubject:subject,preview,localHtmlPreview:enabled,sender:createBrokerClient({loadConfig,retryMs:10}),token,instanceId:'artifact-fixture'});
+  app=createWebchatServer({catalog,attachmentSubject:subject,localHtmlPreview:enabled,sender:createBrokerClient({loadConfig,retryMs:10}),token,instanceId:'artifact-fixture'});
   await listen(app.server);
   const url=`http://127.0.0.1:${app.server.address().port}`;
   const login=async()=>{
@@ -177,7 +159,6 @@ test('main and branch review freeze HTML bytes for authenticated downloads and d
   assert.equal(disabled.preview,'disabled');assert.equal(disabled.localPreview,false);assert.equal(disabled.content,undefined);
   assert.deepEqual(disabled.staticBody,{nodes:[{tag:'p',children:['Standalone fixture']}],limited:false});
   assert.equal((await localEntry(browser,one)).status,403);
-  assert.equal((await browser.request(pinned(one,'/preview'),permit)).status,403);
   const htmlFile=await browser.request(pinned(one,'/download'));
   assert.equal(htmlFile.headers.get('content-type'),'application/octet-stream');
   assert.equal(htmlFile.headers.get('content-disposition'),`attachment; filename="${one.id}-r${one.revision}.html"`);
@@ -214,11 +195,11 @@ test('main and branch review freeze HTML bytes for authenticated downloads and d
   assert.equal((await browser.get('/api/artifacts')).artifacts.find(entry=>entry.id===multi.id).format,'html');
 
   await app.close();app=undefined;browser=await start(true);
-  const caps=await browser.get(pinned(multi));assert.equal(caps.artifact.preview,'available');assert.equal(caps.artifact.localPreview,false);
+  const caps=await browser.get(pinned(multi));assert.equal(caps.artifact.preview,'disabled');assert.equal(caps.artifact.localPreview,false);
   assert.equal((await browser.get(pinned(one))).artifact.localPreview,true);
   const policy=(await browser.request('/api/session')).headers.get('content-security-policy');
   assert.match(policy,/script-src 'self';/);assert.match(policy,/connect-src 'self';/);
-  assert.ok(policy.includes(`; frame-src ${browser.url}/api/artifact-preview https://`));
+  assert.ok(policy.includes(`; frame-src ${browser.url}/api/artifact-preview`));
   assert.equal((await browser.request(localPath(one))).status,403);
   assert.equal((await localEntry(browser,one,'')).status,401);
   assert.equal((await localEntry(browser,{id:one.id,revision:undefined})).status,400);
@@ -258,88 +239,31 @@ test('main and branch review freeze HTML bytes for authenticated downloads and d
   assert.equal((await browser.get(ref(one))).artifact.revision,2);
   assert.equal(await (await localEntry(browser,oneUpdated)).text(),updatedContent);
   assert.equal(await (await localEntry(browser,one)).text(),single.content);
-  assert.equal((await browser.request(pinned(updated,'/preview'),permit)).status,404);
-  assert.equal((await browser.request(pinned(multi,'/preview'),{...permit,acknowledgePublic:false})).status,403);
-  assert.equal((await browser.request(pinned(multi,'/preview'),permit,'')).status,401);
-  const grant=await (await browser.request(pinned(multi,'/preview'),permit)).json();
-  const launchPath=new URL(grant.action).pathname,code='code='+grant.code;
-  assert.equal(new URL(grant.action).search,'');
-  const callbacks=`/preview/${grant.id}`;
-  assert.equal((await browser.request(pinned(multi,callbacks),undefined,await browser.login())).status,404);
-  const entryPath='/'+site.entry;
-  assert.equal((await fixtureRequest(tls,grant,entryPath)).status,404);
-  const boot=await fixtureRequest(tls,grant,launchPath,{origin:browser.url},code);
-  assert.equal(boot.status,303);assert.equal(boot.headers.location,entryPath);
-  assert.match(boot.headers['set-cookie'][0],/HttpOnly; Secure; Path=\/; SameSite=None; Partitioned/);
-  const session={cookie:boot.headers['set-cookie'][0].split(';')[0]};
-  assert.equal((await fixtureRequest(tls,grant,launchPath,{origin:browser.url},code)).status,404);
-  assert.equal((await browser.get(pinned(multi,callbacks))).state,'waiting');
-  const entry=await fixtureRequest(tls,grant,entryPath,session);
-  assert.equal(entry.status,200);assert.equal(entry.headers['content-security-policy'],`frame-ancestors ${browser.url}`);
-  assert.equal(entry.bytes.toString(),site.files[0].content);
-  assert.equal((await browser.get(pinned(multi,callbacks))).state,'served');
-  for(const file of site.files){
-   const resource=await fixtureRequest(tls,grant,'/'+file.path+'?version=fixture',session);
-   assert.equal(resource.status,200);assert.deepEqual(resource.bytes,file.base64?Buffer.from(file.base64,'base64'):Buffer.from(file.content));
-  }
-  assert.match((await fixtureRequest(tls,grant,'/scripts/main.mjs',session)).headers['content-type'],/^text\/javascript/);
-  assert.equal((await fixtureRequest(tls,grant,'/data.json')).status,404);
-  assert.equal((await fixtureRequest(tls,grant,'/unknown.json',session)).status,404);
   const download=await browser.request(pinned(multi,'/download'));assert.equal(download.headers.get('content-type'),'application/zip');
   assert.equal(download.headers.get('content-disposition'),`attachment; filename="${multi.id}-r${multi.revision}.zip"`);
   const zip=join(root,'fixture.zip');writeFileSync(zip,Buffer.from(await download.arrayBuffer()));
   const names=run('unzip',['-Z1',zip]).toString().trim().split('\n');assert.deepEqual(names,site.files.map(f=>f.path).sort());
   for(const file of site.files)assert.deepEqual(run('unzip',['-p',zip,file.path]),file.base64?Buffer.from(file.base64,'base64'):Buffer.from(file.content));
 
-  const rootEntry=await fixtureRequest(tls,grant,'/',session);
-  assert.equal(rootEntry.status,302);assert.equal(rootEntry.headers.location,entryPath);
   next=()=>{publish(updated);throw Error('Synthetic abort after staging publication');};
   await browser.submit('Stage branch update in a turn that fails',undefined,{fails:true});
-  assert.equal((await browser.request(pinned(updated,'/preview'),permit)).status,404);
   assert.equal((await browser.request(pinned(updated,'/download'))).status,404);
   next=()=>{assert.equal(read(updated,'data.json').content,'{"pages":99}');publish(updated);};
   await browser.submit('Approve reviewed v2');
   assert.equal((await browser.get(ref(multi))).artifact.revision,2);
-  assert.equal((await fixtureRequest(tls,grant,'/data.json',session)).bytes.toString(),'{"pages":24}');
-  const page=await (await browser.request(pinned(updated,'/preview'),{...permit,mode:'page'})).json();
-  assert.notEqual(new URL(page.action).origin,new URL(grant.action).origin);
-  const opened=await fixtureRequest(tls,page,new URL(page.action).pathname,{origin:browser.url},'code='+page.code);
-  assert.equal(opened.status,303);assert.match(opened.headers['set-cookie'][0],/SameSite=Lax/);assert.doesNotMatch(opened.headers['set-cookie'][0],/Partitioned/);
-  const pageSession={cookie:opened.headers['set-cookie'][0].split(';')[0]};
-  assert.equal((await fixtureRequest(tls,page,'/data.json',session)).status,404);
-  const standalone=await fixtureRequest(tls,page,opened.headers.location,pageSession);
-  assert.equal(standalone.headers['cross-origin-opener-policy'],'same-origin');
-  assert.equal(standalone.headers['content-security-policy'],"frame-ancestors 'none'");
-  assert.equal((await fixtureRequest(tls,page,'/data.json',pageSession)).bytes.toString(),'{"pages":99}');
 
-  const boundary=await (await browser.request(pinned(one,'/preview'),{...permit,mode:'page'})).json();
-  const boundaryBoot=await fixtureRequest(tls,boundary,new URL(boundary.action).pathname,{origin:browser.url},'code='+boundary.code);
-  const browserAcceptedParentCookie=boundaryBoot.headers['set-cookie'].map(c=>c.split(';')[0]).join('; ');
-  assert.equal((await fixtureRequest(tls,boundary,boundaryBoot.headers.location,{cookie:browserAcceptedParentCookie})).status,403);
-  assert.equal((await browser.get(pinned(one,`/preview/${boundary.id}`))).state,'unsafe');
-
-  await delay(4050);
-  assert.equal((await fixtureRequest(tls,page,'/data.json',pageSession)).status,404);
-  const live=await (await browser.request(pinned(one,'/preview'),permit)).json();
-  const liveBoot=await fixtureRequest(tls,live,new URL(live.action).pathname,{origin:browser.url},'code='+live.code);
-  assert.equal(liveBoot.status,303);
   const withdraw={artifact_id:one.id,revision:one.revision};
-  next=()=>assert.throws(()=>ingress.stageActions(binding,{artifact_withdrawal:withdraw}),/artifact_work_denied/);
-  await browser.submit('Quoted example only: /撤回方案 '+one.id+' '+one.revision);
-  assert.equal((await browser.request(pinned(one,'/access'))).status,200);
   next=()=>ingress.stageActions(binding,{artifact_withdrawal:withdraw});
-  await browser.submit(`/撤回方案 ${one.id} ${one.revision}`);
+  await browser.submit('撤回这个旧方案');
   for(const action of ['', '/access','/download'])assert.equal((await browser.request(pinned(one,action))).status,404);
   assert.equal((await browser.request('/api/messages',{id:randomUUID(),text:'Not accepted',readingContext:{artifactId:one.id,revision:one.revision}})).status,404);
   assert.ok(!(await browser.get('/api/artifacts')).artifacts.some(row=>row.id===one.id&&row.revision===one.revision));
-  assert.equal((await fixtureRequest(tls,live,liveBoot.headers.location,{cookie:liveBoot.headers['set-cookie'][0].split(';')[0]})).status,404);
   next=()=>assert.throws(()=>publish(one),/artifact_withdrawn/);
   await browser.submit('Do not republish the withdrawn version');
   const updateRow=db.prepare('SELECT content FROM artifact_versions WHERE artifact_id=? AND revision=?').get(updated.id,updated.revision);
   const changed=freezeHtml({...site,files:site.files.map(file=>file.path==='data.json'?{...file,content:'{"pages":100}'}:file)});
   db.prepare('UPDATE artifact_versions SET content=? WHERE artifact_id=? AND revision=?').run(JSON.stringify(changed),updated.id,updated.revision);
-  for(const action of ['', '/access','/download'])assert.equal((await browser.request(pinned(updated,action))).status,404);
-  assert.equal((await browser.request('/api/messages',{id:randomUUID(),text:'Changed package not accepted',readingContext:{artifactId:updated.id,revision:updated.revision}})).status,404);
+  for(const action of ['', '/download'])assert.equal((await browser.request(pinned(updated,action))).status,404);
   assert.equal((await browser.request(pinned(multi))).status,200);
   assert.equal((await browser.get(ref(multi))).artifact.revision,multi.revision);
   const legacyDownload=await browser.request(ref(multi)+'/download');
@@ -347,16 +271,5 @@ test('main and branch review freeze HTML bytes for authenticated downloads and d
   db.prepare('UPDATE artifact_versions SET content=? WHERE artifact_id=? AND revision=?').run(updateRow.content,updated.id,updated.revision);
   assert.equal((await browser.request('/api/logout',{})).status,200);
   assert.equal((await localEntry(browser,one)).status,401);
-  assert.equal((await fixtureRequest(tls,live,liveBoot.headers.location,{cookie:liveBoot.headers['set-cookie'][0].split(';')[0]})).status,404);
-  const nextSession=await browser.login(),database=join(agent,'tasks.sqlite');
-  renameSync(database,database+'.displaced');
-  try{
-   for(const path of ['/api/artifacts',pinned(multi),pinned(multi,'/access'),pinned(multi,'/download')]){
-    const response=await browser.request(path,undefined,nextSession);
-    assert.ok([403,409,503].includes(response.status));assert.ok(!(await response.text()).includes(site.title));
-   }
-   const response=await browser.request('/api/messages',{id:randomUUID(),text:'Ledger unavailable',readingContext:{artifactId:multi.id,revision:1}},nextSession);
-   assert.ok([403,409,503].includes(response.status));
-  }finally{renameSync(database+'.displaced',database);}
  }finally{await app?.close();await ingress.close();await new Promise(resolve=>native.close(resolve));db.close();}
 });

@@ -18,7 +18,7 @@ test('source extension loads the complete shared charter once and never loads ol
     const event={systemPromptOptions:{sections:{} as Record<string,string>}};
     handlers.get('before_agent_start')!(event,ctx);
     const first=event.systemPromptOptions.sections.bernard_memory;
-    assert.match(first,/新事项启动协议/);assert.match(first,/自迭代规则/);assert.doesNotMatch(first,/UNUSED_LEGACY_RULE/);
+    assert.match(first,/Bernard-mem 只读共享记忆协议/);assert.match(first,/按需检索约定/);assert.doesNotMatch(first,/UNUSED_LEGACY_RULE/);
     handlers.get('before_agent_start')!(event,ctx);assert.equal(event.systemPromptOptions.sections.bernard_memory,first);
     assert.equal(handlers.get('tool_call')!(),undefined);
     process.env.BERNARD_MEM_MEMORY_ROOT=root+'\ninvalid';

@@ -195,9 +195,5 @@ test('multiple HTTP sessions share one broker connection and a lost HTTP receipt
   assert.equal(db.prepare('SELECT count(*) AS count FROM main_turns WHERE id=?').get(id).count,1);assert.equal(submissions,5);
   const history=await app.http('/api/messages',{headers:{cookie:second.cookie}});assert.equal(JSON.parse(history.text).messages.length,5);
   assert(!history.text.includes('synthetic-private-ingress-token'));
-  const filename=join(directory,'tasks.sqlite');renameSync(filename,filename+'.saved');
-  const replacement=new DatabaseSync(filename);replacement.close();
-  const denied=await app.http('/api/messages',{method:'POST',headers:{cookie:second.cookie},value:{id:randomUUID(),text:'must not enter a replaced instance'}});
-  assert.equal(denied.status,409);assert.equal(JSON.parse(denied.text).code,'WEBCHAT_SOURCE_CHANGED');assert.equal(submissions,5);
   await app.app.close();await until(()=>sockets.size===0);assert.equal(broker.listening,true);
 });

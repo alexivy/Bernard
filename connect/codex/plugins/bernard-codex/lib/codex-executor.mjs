@@ -8,7 +8,7 @@ import {nativeEnvironment,assertNativeProfile} from '../../../../../core/agent/r
 import {resolveBranchBridgeMcpServers,codexNativeMcpNames,codexBridgeMcpConfig} from '../../../../../core/agent/runtime/native-branch-mcp.mjs';
 import {createBranchTools} from './branch-tools.mjs';
 import {nativeBranchCapabilities} from './native-capabilities.mjs';
-import {validateCodexNativeOptions,validateCodexTaskNativeOptions,resolveNativeOptions,validateNativeOptionTransition,codexThreadOptions,codexTurnOptions,taskNativeOptionsDescription} from './native-options.mjs';
+import {validateCodexNativeOptions,validateCodexTaskNativeOptions,resolveNativeOptions,codexThreadOptions,codexTurnOptions,taskNativeOptionsDescription} from './native-options.mjs';
 import {answerNativeRequest} from './native-interactions.mjs';
 import {NativeThreadBindings,nativeMessageContext} from './native-thread-bindings.mjs';
 import {branchHookArgs,hookSessionState,ensureBranchHookTrust} from './branch-hooks.mjs';
@@ -18,7 +18,7 @@ import {instanceContext} from '../../../../../core/agent/src/instance-context.ts
 import {TeamMessages} from '../../../../../core/agent/runtime/team-messages.ts';
 import {deliveryText} from '../../../../../core/agent/runtime/team-receiver.ts';
 import {pendingBranchDeliveries,bindBranchDeliveries,resumeWaitingReply} from '../../../../../core/agent/runtime/branch-delivery.ts';
-import {readNativeExecutorOptions,readTaskNativeExecutorOptions,bindNativeExecutorOptions,getBoundNativeExecutorOptions,getPriorBoundNativeOptionKeys} from '../../../../../core/agent/runtime/native-execution-options.mjs';
+import {readNativeExecutorOptions,readTaskNativeExecutorOptions,bindNativeExecutorOptions,getBoundNativeExecutorOptions} from '../../../../../core/agent/runtime/native-execution-options.mjs';
 
 const id='codex-cli';
 const textInput=text=>({type:'text',text});
@@ -176,9 +176,7 @@ export function createCodexExecutor({store,config,state=join(config.stateRoot,'.
       if(job.session_file===`codex-native://pending/${job.id}`)job={...job,session_file:null};
       if(job.session_file)parseSessionRef(job.session_file);
       const selected=getBoundNativeExecutorOptions(store,job,id);
-      const context={hasSession:!!job.session_file,priorOptionKeys:getPriorBoundNativeOptionKeys(store,job,id)};
-      const nativeOptions=selected==null?resolveNativeOptions(readNativeExecutorOptions(config.cwd,id),readTaskNativeExecutorOptions(store,job),context):
-        validateNativeOptionTransition(selected,context);
+      const nativeOptions=selected==null?resolveNativeOptions(readNativeExecutorOptions(config.cwd,id),readTaskNativeExecutorOptions(store,job)):validateCodexNativeOptions(selected);
       if(selected===undefined||selected===null)bindNativeExecutorOptions(store,job,id,nativeOptions);
       mkdirSync(job.cwd,{recursive:true,mode:0o700});
       const output=join(state,'codex-runs',job.id,'v'+job.revision);mkdirSync(output,{recursive:true,mode:0o700});
@@ -441,6 +439,7 @@ export function createCodexExecutor({store,config,state=join(config.stateRoot,'.
           entry.abort.signal.throwIfAborted();
           if(reviewed.status!=='completed'||entry.reviewGuardFailure)throw Error(entry.reviewGuardFailure||'内部复盘未正常完成。');
           entry.review={state:'completed'};
+          return typeof reviewed.text==='string'?reviewed.text.trim():undefined;
         }catch(error){
           entry.review={state:entry.abort.signal.aborted?'aborted':'failed',last_error:safeError(error)};
           throw Error(entry.review.last_error);

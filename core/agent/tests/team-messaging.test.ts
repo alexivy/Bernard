@@ -116,7 +116,7 @@ test('Pi in-flight guard covers the steer-await gap and retries only ACK after p
   manager.appendMessage({role:'assistant',content:[],api:'openai-completions',provider:'synthetic',model:'synthetic',usage:{input:0,output:0,cacheRead:0,cacheWrite:0,totalTokens:0,cost:{input:0,output:0,cacheRead:0,cacheWrite:0,total:0}},stopReason:'stop',timestamp:2});
   const d:any={...delivery(f,job.id),target_session:manager.getSessionFile()};f.store.setSession(job.id,d.target_session!);
   f.store.db.prepare('UPDATE team_deliveries SET target_session=? WHERE delivery_id=?').run(d.target_session,d.delivery_id);
-  const executor=new SubagentExecutor(f.store,{cwd:f.root,stateRoot:f.root} as any,{} as any,{} as any);let calls=0,release!:()=>void;
+  const executor=new SubagentExecutor(f.store,{cwd:f.root,stateRoot:f.root} as any);let calls=0,release!:()=>void;
   (executor as any).live.set(job.id,{runId:'run-1',file:d.target_session,stopped:false,process:{request:async()=>{calls++;await new Promise<void>(r=>release=r);}}});
   const first=executor.acceptDelivery(d,()=>{},()=>true);await wait(()=>calls===1);
   assert.equal(await executor.acceptDelivery(d,()=>{},()=>true),'inflight');assert.equal(calls,1);release();await first;
@@ -128,7 +128,7 @@ test('Pi in-flight guard covers the steer-await gap and retries only ACK after p
 test('only a correlated reply can release waiting_reply; manual/interrupted pauses remain paused',async()=>{
  const f=fixture();try{
   const job=f.store.dispatch([{op:'start',title:'paused',instruction:'original'}])[0],question=waitingQuestion(f,job.id);pause(f,job.id,'waiting_reply',question);
-  const executor=new SubagentExecutor(f.store,{cwd:f.root,stateRoot:f.root} as any,{} as any,{} as any),unrelated=delivery(f,job.id),reply=delivery(f,job.id,question);
+  const executor=new SubagentExecutor(f.store,{cwd:f.root,stateRoot:f.root} as any),unrelated=delivery(f,job.id),reply=delivery(f,job.id,question);
   assert.equal(await executor.acceptDelivery(unrelated,()=>{},()=>true),'waiting_reply_relation');
   assert.equal(await executor.acceptDelivery(reply,()=>{},()=>false),'waiting_capacity');assert.equal(f.store.get(job.id)!.status,'paused');
   assert.equal(await executor.acceptDelivery(reply,()=>{},()=>true),'waiting_executor');assert.equal(f.store.get(job.id)!.revision,1);assert.equal(f.store.get(job.id)!.status,'queued');
@@ -163,7 +163,7 @@ test('normal user approval can answer a waiting question through explicit reply_
   main.kick();await wait(()=>Number(f.store.db.prepare("SELECT approved FROM main_turns WHERE id='answer-turn'").get()?.approved)>0);
   const payload=JSON.parse(String(f.store.db.prepare("SELECT payload FROM main_turns WHERE id='answer-turn'").get()!.payload));
   const answer=f.team.get(payload.message_ids[0])!;assert.equal(answer.in_reply_to,q);assert.deepEqual(JSON.parse(String(answer.related_message_ids)),[]);
-  const executor=new SubagentExecutor(f.store,{cwd:f.root,stateRoot:f.root} as any,{} as any,{} as any);
+  const executor=new SubagentExecutor(f.store,{cwd:f.root,stateRoot:f.root} as any);
   const supplement=delivery(f,job.id);assert.equal(await executor.acceptDelivery(supplement,()=>{},()=>true),'waiting_reply_relation');
   let kicks=0;
   const runtime=new TeamRuntime(f.store,{kick:()=>{kicks++;},occupiedSlots:0,maxConcurrent:3} as any,executor);
@@ -191,7 +191,7 @@ test('Direct reply bindings reject wrong questions, origins, versions and confli
   const question=(key:string,task=job.id,revision=1)=>f.team.accept({...input(key),sender_kind:'branch',source_task_id:task,source_revision:revision,kind:'question'});
   const q=question('current'),old=question('old'),foreign=question('other-question',other.id),wrongVersion=question('wrong-version',job.id,2);
   pause(f,job.id,'waiting_reply',q);
-  const msg=f.team.get(f.team.accept(input('answer')))!,executor=new SubagentExecutor(f.store,{cwd:f.root,stateRoot:f.root} as any,{} as any,{} as any);
+  const msg=f.team.get(f.team.accept(input('answer')))!,executor=new SubagentExecutor(f.store,{cwd:f.root,stateRoot:f.root} as any);
   const runtime=new TeamRuntime(f.store,{} as any,executor);
   const plan:any={deliveries:[{...target(job.id),target_revision:1,reply_to_message_id:q}],task_actions:[]};
   assert.equal((runtime as any).validate(msg,plan).deliveries[0].reply_to_message_id,q);
@@ -216,7 +216,7 @@ test('completion before receipt emits one fault and explicit upper work supersed
   let nativeReceives=0;
   controller=new BranchController(f.store,async job=>({sessionFile:manager.getSessionFile()!,appliedRevision:1,run:async events=>{assert.equal(job.revision,2);assert.equal(events[0].revision,2);manager.appendMessage({role:'user',content:events[0].text,timestamp:3});nativeReceives++;return 'finished with the new fact';},abort:async()=>{},dispose(){}}),3);
   const job=f.store.dispatch([{op:'start',title:'finishing',instruction:'original'}])[0];f.store.setSession(job.id,manager.getSessionFile()!);f.store.claim(job.id,1);f.store.db.prepare('INSERT INTO task_origins VALUES(?,?)').run(job.id,JSON.stringify(origin));
-  const executor=new SubagentExecutor(f.store,{cwd:f.root,stateRoot:f.root} as any,{} as any,{} as any),runtime=new TeamRuntime(f.store,{kick(){},occupiedSlots:0,maxConcurrent:3} as any,executor);
+  const executor=new SubagentExecutor(f.store,{cwd:f.root,stateRoot:f.root} as any),runtime=new TeamRuntime(f.store,{kick(){},occupiedSlots:0,maxConcurrent:3} as any,executor);
   const original=f.team.accept({...input('late-fact'),trusted_target:{target_task_id:job.id}});await (runtime as any).routePending();const originalPlan=f.store.db.prepare('SELECT * FROM team_route_plans WHERE message_id=?').get(original)!;
   f.store.finish(job.id,1,'finished before the new fact',null);
   const old=()=>f.store.db.prepare('SELECT * FROM team_deliveries WHERE message_id=?').get(original)!;
@@ -252,7 +252,7 @@ test('blocked unrelated supplement releases its lane so a later correlated reply
   const unrelated=delivery(f,job.id),reply=delivery(f,job.id,question);
   // Reproduce a previously examined, earlier blocked delivery at the head.
   f.store.db.prepare("UPDATE team_deliveries SET status='blocked',blocked_reason='waiting_reply_relation' WHERE delivery_id=?").run(unrelated.delivery_id);
-  let received=0;const real=new SubagentExecutor(f.store,{cwd:f.root,stateRoot:f.root} as any,{} as any,{} as any);
+  let received=0;const real=new SubagentExecutor(f.store,{cwd:f.root,stateRoot:f.root} as any);
   const executor={acceptDelivery:async(d:any)=>{const r=await real.acceptDelivery(d,()=>{},()=>true);if(d.delivery_id===reply.delivery_id){received++;f.team.ack(Number(d.delivery_id),{executor:'synthetic',session_id:'s',session_file:'/synthetic/session',entry_id:'e'});}return r;}};
   const runtime=new TeamRuntime(f.store,{kick:()=>{},occupiedSlots:0,maxConcurrent:3} as any,executor as any);
   runtime.kick();await wait(()=>received===1);assert.equal(f.store.get(job.id)!.status,'queued');assert.equal(f.store.get(job.id)!.revision,1);await runtime.close();

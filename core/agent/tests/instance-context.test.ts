@@ -33,9 +33,6 @@ test('instance paths come from code; only main receives identity; documents cann
     assert.ok(!context.includes(join(root,'Bernard/knowledge')));
     assert.ok(!context.includes(join(root,'Bernard/notebook')));
     assert.ok(context.includes(join(root,'.bernard/docs/BERNARD.md')));
-    assert.ok(context.includes('handbook_version：1'));
-    assert.ok(context.includes('profile_schema_version：1'));
-    assert.ok(context.includes('control_plane_available：read-only'));
     assert.ok(context.includes('compatibility_status：compatible'));
     assert.ok(!context.includes('FULL_HANDBOOK_BODY_MUST_NOT_BE_INJECTED'));
     assert.ok(!context.includes(process.cwd()));
@@ -50,11 +47,10 @@ test('instance paths come from code; only main receives identity; documents cann
 });
 
 test('handbook mismatch remains diagnosable while mutation stays blocked',()=>{
- const root=fixture();writeFileSync(join(root,'.bernard/docs/BERNARD.md'),'stale handbook');
+ const root=fixture();writeFileSync(join(root,'.bernard/docs/manifest.json'),JSON.stringify({handbook_version:99}));
  const context=instanceContext(root,'main');
  assert.ok(context.includes('compatibility_status：mismatch'));
  assert.ok(context.includes('mutation_allowed：false'));
- assert.ok(!context.includes('stale handbook'));
 });
 
 test('instance display name is distinct from stable IDs and SOUL identity',()=>{

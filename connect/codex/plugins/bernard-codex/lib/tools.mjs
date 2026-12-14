@@ -1,5 +1,7 @@
 import { openMemory, taskContract } from './backend.mjs';
-import { toolCatalog, dispatch, validate as validateMemory } from '@bernard/mem';
+import { toolCatalog, readonlyToolCatalog, READ_ONLY_MEMORY_OPS, dispatch, validate as validateMemory } from '@bernard/mem';
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
 import { requestSocket } from './socket.mjs';
 import { loadTurn, contextText } from './context.mjs';
 import { AdapterError, checkFields, requireAccess } from './config.mjs';
@@ -39,16 +41,28 @@ export async function callTool(config, name, p, callId, signal, access = {}) {
       return { mode: config.mode, executor: config.executor, context_manager: 'codex-native', integration_enabled: false,
         pi_checkpoint_prepare_supported: false, automatic_im_delivery: false, broker_autostart: false };
     }
-    const writing = name === 'bernard_mem_memory' && ['save_topic', 'remember', 'restore', 'delete', 'delete_topic', 'replace_topic'].includes(p?.op);
+    const readOnly = access.mode === 'read-only' || config.mode === 'read-only';
+    const strictReadOnly = access.mode === 'read-only';
+    const writing = name === 'bernard_mem_memory' && !READ_ONLY_MEMORY_OPS.includes(p?.op) && p?.op !== 'receipt';
     requireAccess(config, writing);
+    if (strictReadOnly && name === 'bernard_mem_context') {
+      throw new AdapterError('MEMORY_READ_ONLY', '当前只读模式不开放上下文观测工具。', { effect: 'none' });
+    }
+    if (readOnly && name === 'bernard_mem_memory' && !READ_ONLY_MEMORY_OPS.includes(p?.op)) {
+      throw new AdapterError('MEMORY_READ_ONLY', '当前记忆接入只读。', { effect: 'none' });
+    }
     const session = access.session || transportSession;
     const requestId = access.requestId || (callId === undefined ? undefined : JSON.stringify([session, String(callId)]));
     if (!requestId && !p?.request_id)
       throw new AdapterError('MISSING_CALL_ID', '记忆调用需要宿主调用标识或显式request_id。', { effect: 'none' });
-    const store = await openMemory(config);
+    if (readOnly && !existsSync(join(config.memoryRoot, 'memory.sqlite'))) {
+      if (p?.op === 'topics') return { topics: [], observation: { recorded: false, reason: 'not_initialized' } };
+      if (p?.op === 'search') return { total: 0, documents: [], next_offset: null, observation: { recorded: false, reason: 'not_initialized' } };
+    }
+    const store = await openMemory(readOnly ? { ...config, mode: 'read-only' } : config);
     try {
       const value = await dispatch(store, name, p, { actor: 'ai', client: access.client || 'codex', session,
-        turn: access.turn, requestId, signal });
+        ...(strictReadOnly ? { mode: 'read-only' } : {}), turn: access.turn, requestId, signal });
       if (name !== 'bernard_mem_context' || p.op !== 'status') return value;
       const identityScope = access.requestIdentityScope || (access.session ? 'native-session' : 'transport-connection');
       return { ...value, host: { mode: config.mode, executor: config.executor, context_manager: access.contextManager || 'codex-native',

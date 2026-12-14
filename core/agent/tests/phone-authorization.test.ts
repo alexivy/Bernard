@@ -28,18 +28,18 @@ test('front association uses actual input, while an A2A request cannot impersona
  }finally{b.store.close();}
 });
 
-test('independent Webchat can associate an existing task only through its authenticated confirmed front input',async()=>{
+test('authenticated front channels can associate an existing task with confirmation while unconfirmed or non-front requests cannot',async()=>{
  for(const origin of [
   {channel:'webchat:bernard',project:'synthetic',role:'front',confirmation:'继续已有任务'},
+  {channel:'telegram:owner',project:'synthetic',role:'front',confirmation:'继续已有任务'},
   {channel:'webchat:bernard',project:'synthetic',role:'front'},
   {channel:'webchat:bernard',project:'synthetic',role:'a2a',confirmation:'伪造本人'},
-  {channel:'webchat:unbound',project:'synthetic',role:'front',confirmation:'未绑定入口'},
  ]){
   const {store,job}=setup(origin),actions=[{op:'update' as const,task_id:job.id,instruction:'继续原要求'}];
   try{
-   if(origin.role==='front'&&origin.channel==='webchat:bernard'&&origin.confirmation){
+   if(origin.role==='front'&&origin.confirmation){
     await authorizePlan(store,'route',actions);
-    assert.equal(JSON.parse(String(store.db.prepare('SELECT origin FROM task_origins WHERE task_id=?').get(job.id)!.origin)).channel,'webchat:bernard');
+    assert.equal(JSON.parse(String(store.db.prepare('SELECT origin FROM task_origins WHERE task_id=?').get(job.id)!.origin)).channel,origin.channel);
    }else{
     await assert.rejects(authorizePlan(store,'route',actions),/尚未关联/);
     assert.equal(JSON.parse(String(store.db.prepare('SELECT origin FROM task_origins WHERE task_id=?').get(job.id)!.origin)).channel,'a2a:original');

@@ -14,6 +14,7 @@ import type {MainRunner,Frame} from '../runtime/main-pi.ts';
 import {TaskStore} from '../src/store.ts';
 import {NativeInteractions} from '../runtime/native-interactions.ts';
 import {installTeamMessaging} from '../runtime/team-messages.ts';
+import {foldSettledTurn} from '../src/main-context/fold.ts';
 
 const token='synthetic-main-ingress-token-123456';
 const wait=async(fn:()=>boolean)=>{const end=Date.now()+5000;while(!fn()){if(Date.now()>end)throw Error('test deadline');await new Promise(r=>setTimeout(r,10));}};
@@ -114,30 +115,28 @@ function activeBinding(f:Awaited<ReturnType<typeof fixture>>){
  f.ingress.executionContexts.assembled(String(row.id),'synthetic-unique-main','native-turn',true);
  return {id:String(row.id),token:String(row.token)};
 }
-test('exact Branch control requires the live authenticated user turn and matching confirmation',async()=>{
+test('Branch control requires the live authenticated user turn and rejects review turns',async()=>{
  const f=await fixture();let checked=0;
  const task_id='01234567-89ab-cdef-0123-456789abcdef',expected_revision=7;
  const request={task_id,expected_revision};
  try{
   f.runner.reply=null;
   f.runner.stage=()=>{
-   const binding=activeBinding(f),row=f.db.prepare('SELECT kind,payload FROM main_turns WHERE id=?').get(binding.id)!;
-   if(row.kind==='review')assert.throws(()=>f.ingress.branchControlOrigin(binding,{...request,status_only:true}),/main_user_turn_required/);
-   else if(JSON.parse(String(row.payload)).message.startsWith('暂停 ')){
-    assert.equal(f.ingress.branchControlOrigin(binding,request).channel,'feishu:owner');
-    assert.throws(()=>f.ingress.branchControlOrigin(binding,{...request,expected_revision:8}),/confirmation_required/);
-    assert.throws(()=>f.ingress.branchControlOrigin(binding,{...request,operation:'cancel'}),/confirmation_required/);
+   const binding=activeBinding(f),row=f.db.prepare('SELECT kind FROM main_turns WHERE id=?').get(binding.id)!;
+   if(row.kind==='review'){
+    assert.throws(()=>f.ingress.branchControlOrigin(binding,{...request,status_only:true}),/main_user_turn_required/);
+    assert.throws(()=>f.ingress.branchControlOrigin(binding,request),/main_user_turn_required/);
    }else{
-    assert.throws(()=>f.ingress.branchControlOrigin(binding,request),/confirmation_required/);
-    assert.throws(()=>f.ingress.stageActions(binding,{team_messages:[{background:'Synthetic request',message:'Pause a branch',work:{operation:'pause',instruction:'Pause a branch'}}]}),/requires_exact_target/);
+    assert.equal(f.ingress.branchControlOrigin(binding,request).channel,'feishu:owner');
+    assert.equal(f.ingress.branchControlOrigin(binding,{...request,operation:'cancel'}).channel,'feishu:owner');
     assert.equal(f.ingress.branchControlOrigin(binding,{...request,status_only:true}).channel,'feishu:owner');
+    assert.throws(()=>f.ingress.stageActions(binding,{team_messages:[{background:'Synthetic request',message:'Pause a branch',work:{operation:'pause',instruction:'Pause a branch'}}]}),/requires_exact_target/);
    }
    checked++;
   };
   const peer=await f.peer('feishu:owner');
-  peer.send({id:'not-exact',type:'prompt',message:`请核对：暂停 ${task_id} @7`});await wait(()=>checked===1);
-  peer.send({id:'confirmed',type:'prompt',message:`暂停 ${task_id} @7`});await wait(()=>checked===2);
-  f.ingress.enqueue(notice());await wait(()=>checked===3);
+  peer.send({id:'natural-pause',type:'prompt',message:'帮我暂停那个任务'});await wait(()=>checked===1);
+  f.ingress.enqueue(notice());await wait(()=>checked===2);
  }finally{await f.close();}
 });
 
@@ -799,4 +798,49 @@ test('入口压缩期间发起取消会立即下发 abort 并以 cancelled 干�
   assert(commands.some(c=>c.type==='abort'),'abort should be dispatched during pre-prompt compaction');
   await wait(()=>f.ingress.status(requestId)?.status==='cancelled');
  }finally{aborted();await f.close();}
+});
+
+test('团队审阅入参不重复拼接 message/background，且当轮折叠仍能保留摘要预览',async()=>{
+ const f=await fixture();
+ try{
+  const file=join(f.root,'report.txt');writeFileSync(file,'synthetic-report');
+  const uniqueBody='UNIQUE_BRANCH_BODY_'+'内容'.repeat(600);
+  const uniqueBg='UNIQUE_BRANCH_BACKGROUND_INFO';
+  const message=f.ingress.team.accept({
+   producer_key:'dedup-review-body',sender_kind:'branch',source_task_id:'11000000-0000-4000-8000-000000000010',source_revision:2,
+   origin:{role:'front',project:'synthetic',channel:'feishu:owner'},kind:'completed',
+   background:uniqueBg,message:uniqueBody,attachments:[{kind:'file',path:file}],dispatch_class:'internal_unrouted',
+  });
+  const plan=f.ingress.team.acceptPlan(message,{deliveries:[{target_kind:'main',target_id:'main',message:uniqueBody,background:uniqueBg,attachments:[{kind:'file',path:file}]}],task_actions:[]},'deterministic',{target_id:'main'});
+  f.runner.reply='已审阅';
+  const review=f.ingress.enqueueTeam(f.db.prepare('SELECT * FROM team_deliveries WHERE plan_id=?').get(plan),f.ingress.team.get(message));
+  await wait(()=>f.ingress.status(review.event_id)?.status==='delivered');
+  const seen=String(f.runner.calls.at(-1)?.message||'');
+  assert.equal(seen.split(uniqueBody).length-1,1,'message must appear only once in [BERNARD_TEAM_DELIVERY]');
+  assert.equal(seen.split(uniqueBg).length-1,1,'background must appear only once in [BERNARD_TEAM_DELIVERY]');
+  const facts=JSON.parse(seen.slice(seen.lastIndexOf('\n{')+1));
+  assert.equal(facts.message,undefined);
+  assert.equal(facts.background,undefined);
+  assert.equal(facts.task_id,'11000000-0000-4000-8000-000000000010');
+  assert.equal(facts.message_id,message);
+  assert.equal(facts.attachments.length,1);
+  assert.ok(typeof facts.attachments[0].id==='string'&&facts.attachments[0].id.length>0);
+
+  // Verify foldSettledTurn still extracts message/background previews from [BERNARD_TEAM_DELIVERY].
+  const fakeCtx=(assistantContent:unknown[])=>({
+   sessionManager:{getBranch:()=>[
+    {type:'message',id:'u1',parentId:null,timestamp:1,message:{role:'user',content:seen,timestamp:1}},
+    {type:'message',id:'a1',parentId:'u1',timestamp:2,message:{role:'assistant',content:assistantContent,stopReason:'stop',timestamp:2}},
+   ]},
+  }) as any;
+  const silentEdits=foldSettledTurn({outcome:'completed'} as any,fakeCtx([]));
+  assert.equal(silentEdits.length,2);
+  assert.match(String((silentEdits[0].replacement as any).content),/摘要=UNIQUE_BRANCH_BODY_/);
+  const activeEdits=foldSettledTurn({outcome:'completed'} as any,fakeCtx([{type:'text',text:'已回复用户'}]));
+  assert.equal(activeEdits.length,1);
+  const compactText=String((activeEdits[0].replacement as any).content);
+  const compactFacts=JSON.parse(compactText.slice(compactText.lastIndexOf('\n{')+1));
+  assert.match(String(compactFacts.message),/^UNIQUE_BRANCH_BODY_/);
+  assert.equal(compactFacts.background,uniqueBg);
+ }finally{await f.close();}
 });

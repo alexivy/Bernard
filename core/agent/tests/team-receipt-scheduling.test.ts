@@ -31,7 +31,7 @@ test('inflight and all other pending statuses obey due, including explicit chang
  }}finally{f.store.close();}
 });
 test('runtime passes its evidence check to the executor; steer acceptance is never ACK and lost ACK is recovered before cancellation',async()=>{
- const f=fixture(),executor=new SubagentExecutor(f.store,{cwd:f.root,stateRoot:f.root} as any,{} as any,{} as any);let checks=0,steers=0;
+ const f=fixture(),executor=new SubagentExecutor(f.store,{cwd:f.root,stateRoot:f.root} as any);let checks=0,steers=0;
  const inspect=executor.inspectDelivery.bind(executor);executor.inspectDelivery=(d,batch)=>{checks++;return inspect(d,batch);};
  const runtime=new TeamRuntime(f.store,{kick(){},occupiedSlots:0,maxConcurrent:3} as any,executor);
  try{
@@ -44,7 +44,7 @@ test('runtime passes its evidence check to the executor; steer acceptance is nev
  }finally{await runtime.close();f.store.close();}
 });
 test('Pi receipts are independently verified outside the broker; changed ancestry invalidates evidence',async()=>{
- const f=fixture(),executor=new SubagentExecutor(f.store,{cwd:f.root,stateRoot:f.root} as any,{} as any,{} as any);
+ const f=fixture(),executor=new SubagentExecutor(f.store,{cwd:f.root,stateRoot:f.root} as any);
  try{
   const d=f.add('active'),root=f.manager.getLeafId()!;const received=f.manager.appendMessage({role:'user',content:deliveryText(d),timestamp:2});
   const batch=executor.beginBatch([d]);assert.equal((await executor.inspectDelivery(d,batch))?.entry_id,received);

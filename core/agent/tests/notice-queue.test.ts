@@ -29,7 +29,7 @@ test('long final answer retains its full file and puts a bounded reference into 
  const f=fixture();try{
   const job=f.store.dispatch([{op:'start',title:'long result',instruction:'original authorization'}])[0],text='全文🙂'.repeat(50000);
   f.store.db.prepare('INSERT INTO task_origins VALUES(?,?)').run(job.id,JSON.stringify(origin));
-  const executor=new SubagentExecutor(f.store,{cwd:f.root,stateRoot:f.root} as any,{} as any,{} as any);
+  const executor=new SubagentExecutor(f.store,{cwd:f.root,stateRoot:f.root} as any);
   executor.notice(job,{kind:'complete',message:text});
   const row=f.store.db.prepare('SELECT * FROM team_messages').get()!;assert(String(row.message).length<=NOTICE_TEXT_LIMIT);
   assert.equal(readFileSync(join(f.root,'results',job.id+'-v1.md'),'utf8'),text);assert.equal(row.route_status,'pending_route');
@@ -50,7 +50,7 @@ test('final_only questions and blocking failures with attachments reach main whi
   const job=f.store.dispatch([{op:'start',title:'scheduled task',instruction:'finish or ask for the missing choice'}])[0];
   f.store.db.prepare('INSERT INTO task_origins VALUES(?,?)').run(job.id,JSON.stringify({...origin,notification_policy:'final_only'}));
   const file=join(f.root,'choices.txt');writeFileSync(file,'synthetic choices A/B');
-  const executor=new SubagentExecutor(f.store,{cwd:f.root,stateRoot:f.root} as any,{} as any,{} as any);
+  const executor=new SubagentExecutor(f.store,{cwd:f.root,stateRoot:f.root} as any);
   const reports=executor.reportHost;
   const q=reports.notice(job,{kind:'question',background:'a choice is needed',message:'choose A or B',attachments:[{kind:'file',path:file}]});
   const artifact=reports.notice(job,{kind:'artifact',background:'interim artifact',message:'work in progress',attachments:[{kind:'file',path:file}]});

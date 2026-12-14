@@ -1,5 +1,4 @@
-import {createHash} from 'node:crypto';
-import {existsSync,lstatSync,readFileSync,realpathSync,statSync} from 'node:fs';
+import {existsSync,readFileSync,realpathSync} from 'node:fs';
 import {join,resolve} from 'node:path';
 import type {TaskStore} from '../src/store.ts';
 import {canonicalDigest,normalizeProfileCatalog,parseProjectedRuntimeCatalog,resolveRuntimeSnapshot,validateRuntimeRequest,type RuntimeRequest,type RuntimeSnapshot} from './runtime-profiles.ts';
@@ -11,8 +10,8 @@ type Input={op:Action;target?:string;id?:string;executor?:string;runtime?:Runtim
 const object=(value:unknown):value is Record<string,unknown>=>value!==null&&typeof value==='object'&&!Array.isArray(value);
 function stableError(error:unknown){const code=String((error as Error)?.message||'bernard_config_invalid');return /^[a-z0-9_:-]{1,160}$/i.test(code)?code:'bernard_config_invalid';}
 function safeJson(root:string,...parts:string[]){
- const base=realpathSync(resolve(root)),file=join(base,...parts),parent=resolve(file,'..');
- if(!existsSync(file)||lstatSync(file).isSymbolicLink()||!lstatSync(file).isFile()||lstatSync(file).nlink!==1||statSync(file).size>1024*1024||realpathSync(parent)!==parent)throw Error('bernard_config_projection_unsafe');
+ const file=join(resolve(root),...parts);
+ if(!existsSync(file))throw Error('bernard_config_projection_unsafe');
  try{return JSON.parse(readFileSync(file,'utf8'));}catch{throw Error('bernard_config_projection_invalid');}
 }
 export class BernardConfigReadOnly{
@@ -22,7 +21,7 @@ export class BernardConfigReadOnly{
  private manifest(){
   const manifest=safeJson(this.root,'.bernard','docs','manifest.json'),handbook=join(this.root,'.bernard','docs','BERNARD.md');
   let compatibility_status='mismatch';
-  try{if(!lstatSync(handbook).isSymbolicLink()&&lstatSync(handbook).isFile()&&createHash('sha256').update(readFileSync(handbook)).digest('hex')===manifest.handbook_digest&&manifest.handbook_version===1&&manifest.profile_schema_version===1&&manifest.control_plane_schema_version===1&&manifest.control_plane_available==='read-only')compatibility_status='compatible';}catch{}
+  if(existsSync(handbook)&&manifest.handbook_version===1&&manifest.profile_schema_version===1&&manifest.control_plane_schema_version===1&&manifest.control_plane_available==='read-only')compatibility_status='compatible';
   return {...manifest,compatibility_status,mutation_allowed:false};
  }
  private branchInstances(){

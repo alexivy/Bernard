@@ -71,11 +71,6 @@ export class ExecutionContexts {
   if(!this.db.prepare('SELECT 1 FROM routes WHERE id=?').get(receipt))throw Error('execution_receipt_not_accepted');
   this.db.prepare('INSERT OR IGNORE INTO execution_receipts(context_id,receipt_id) VALUES(?,?)').run(id,receipt);
  }
- toolFinished(binding:ExecutionBinding,receipt:string){
-  this.forRequest(binding);
-  const result=this.db.prepare('UPDATE execution_receipts SET tool_finished=1 WHERE context_id=? AND receipt_id=?').run(binding.id,receipt);
-  if(!result.changes)throw Error('execution_receipt_not_bound');
- }
  linkTasks(receipt:string,jobs:readonly {id:string;revision:number}[]){
   // Admission child receipts inherit the persisted parent association.
   const parent=receipt.replace(/^route:/,'').replace(/:admit:\d+$/,'');

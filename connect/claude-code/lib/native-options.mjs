@@ -11,20 +11,11 @@ export function validateClaudeTaskNativeOptions(value){
   if(!value||typeof value!=='object'||Array.isArray(value)||Object.keys(value).some(key=>key!=='permissionMode')||value.permissionMode!==undefined&&!['plan','bypassPermissions'].includes(value.permissionMode))throw Error('claude_task_native_options_may_only_plan_or_authorized_bypass');
   return structuredClone(value);
 }
-/** Like Codex: a session whose earlier version explicitly chose
- * permissionMode must choose it again, so a resumed native session never
- * silently keeps an old permission mode. */
-export function validateNativeOptionTransition(nextOptions,context={}){
-  const next=validateClaudeNativeOptions(nextOptions);
-  if(context.hasSession&&context.priorOptionKeys?.includes('permissionMode')&&!Object.hasOwn(next,'permissionMode'))
-    throw Error('claude_task_permission_selection_required');
-  return next;
-}
 /** Host options carry the capability; the task can only pick plan or an
  * authorized bypass (validateClaudeTaskNativeOptions). */
-export function resolveNativeOptions(hostOptions={},taskOptions={},context={}){
+export function resolveNativeOptions(hostOptions={},taskOptions={}){
   const host=validateClaudeNativeOptions(hostOptions),task=validateClaudeTaskNativeOptions(taskOptions);
-  return validateNativeOptionTransition({...host,...task},context);
+  return validateClaudeNativeOptions({...host,...task});
 }
 export const validateNativeOptions=validateClaudeNativeOptions;
 export const validateTaskNativeOptions=validateClaudeTaskNativeOptions;

@@ -4,7 +4,7 @@ import { resolve } from 'node:path';
 import { loadRunnerConfig } from '../lib/protocol.mjs';
 import { createRemoteRunnerServer } from '../lib/runner-server.mjs';
 
-process.umask(0o077);
+if (process.platform !== 'win32') process.umask(0o077);
 
 const args = process.argv.slice(2);
 if (args.includes('--generate-token')) {

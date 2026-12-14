@@ -1,8 +1,0 @@
-{
-  "bernardVersion": "0.7.3",
-  "memoryApiVersion": 1,
-  "files": {
-    "runtime/task-interface.ts": "e012d579b7ecf71d7f46d9aaa0926429d464a5b5c4b3586010a41180ae1261b6",
-    "runtime/work-orders.ts": "3e550871d5ebffb389b236ec0e61f86169f86f3bd1cfc3a0218acff1870e0f68"
-  }
-}

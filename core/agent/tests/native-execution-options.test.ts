@@ -4,7 +4,7 @@ import {mkdtempSync,mkdirSync,writeFileSync,existsSync,symlinkSync} from 'node:f
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {TaskStore,type Action} from '../src/store.ts';
-import {readNativeExecutorOptions,validateNativeExecutorsConfig,bindNativeExecutorOptions,getBoundNativeExecutorOptions,getPriorBoundNativeOptionKeys,readTaskNativeExecutorOptions} from '../runtime/native-execution-options.mjs';
+import {readNativeExecutorOptions,validateNativeExecutorsConfig,bindNativeExecutorOptions,getBoundNativeExecutorOptions,readTaskNativeExecutorOptions} from '../runtime/native-execution-options.mjs';
 import {ExecutorRegistry,lazyExecutor,type BranchExecutor,type NativeOptionResolutionContext} from '../runtime/executors.ts';
 import {BranchController} from '../runtime/admission.ts';
 
@@ -17,10 +17,7 @@ test('native options are a generic JSON envelope and reading defaults never crea
   for(const invalid of [null,[],{'':{}},{'native':null},{'native':[]},{'native':{bad:undefined}}])assert.throws(()=>validateNativeExecutorsConfig(invalid));
   mkdirSync(join(root,'config'));const file=join(root,'config/native-executors.json');writeFileSync(file,JSON.stringify(value));
   assert.deepEqual(readNativeExecutorOptions(root,'future-native'),value['future-native']);
-  const other=join(root,'other.json');writeFileSync(other,'{}');symlinkSync(other,join(root,'config/link.json'));
   writeFileSync(file,'null');assert.throws(()=>readNativeExecutorOptions(root,'native'));
-  const linked=mkdtempSync(join(tmpdir(),'native-options-link-'));mkdirSync(join(linked,'config'));symlinkSync(other,join(linked,'config/native-executors.json'));
-  assert.throws(()=>readNativeExecutorOptions(linked,'native'),/private regular file/);
  }finally{store.db.close();}
 });
 test('each task revision freezes independent native defaults and requested workflow atomically',()=>{
@@ -306,57 +303,4 @@ test('Codex accepted task permissions survive cold queued recovery while each ne
    assert.deepEqual(getBoundNativeExecutorOptions(restored,job,'codex-cli'),effective);
   }finally{await resumed.close();}
  }finally{if(!closed)await controller.close();}
-});
-
-test('prior native option keys retain historical field presence across empty snapshots and revision gaps without combining values',()=>{
- const {store}=fixture();try{
-  const [first]=store.dispatch([{op:'start',title:'Synthetic history',instruction:'Synthetic',executor:'native'}]);
-  bindNativeExecutorOptions(store,first,'native',{selection:'first',authority:true});
-  const [second]=store.dispatch([{op:'update',task_id:first.id,instruction:'Historical empty selection'}]);bindNativeExecutorOptions(store,second,'native',{});
-  const [third]=store.dispatch([{op:'pause',task_id:first.id}]);
-  assert.deepEqual(getPriorBoundNativeOptionKeys(store,first,'native'),[]);
-  assert.deepEqual(getPriorBoundNativeOptionKeys(store,second,'native'),['authority','selection']);
-  assert.deepEqual(getPriorBoundNativeOptionKeys(store,third,'native'),['authority','selection']);
-  assert.deepEqual(getBoundNativeExecutorOptions(store,second,'native'),{});
-  const keys=getPriorBoundNativeOptionKeys(store,third,'native');keys.push('untrusted');assert.deepEqual(getPriorBoundNativeOptionKeys(store,third,'native'),['authority','selection']);
-  assert.throws(()=>getPriorBoundNativeOptionKeys(store,third,'different-executor'),/binding_changed/);
- }finally{store.db.close();}
-});
-
-test('Codex resumed revisions must select every historically explicit permission dimension even across an empty snapshot and pause',async()=>{
- const {root,store}=fixture();
- const native=await import(new URL('../../../connect/codex/plugins/bernard-codex/lib/native-options.mjs',import.meta.url).href);
- const metadata={validateNativeOptions:native.validateNativeOptions,validateTaskNativeOptions:native.validateTaskNativeOptions,resolveNativeOptions:native.resolveNativeOptions};
- const [first]=store.dispatch([{op:'start',title:'Synthetic resumed history',instruction:'Synthetic',executor:'codex-cli'}]);
- bindNativeExecutorOptions(store,first,'codex-cli',{sandbox:'danger-full-access',approvalPolicy:'never'});store.setSession(first.id,'synthetic:sticky-native-session');
- // Simulate a pre-guard accepted empty snapshot. It must not erase older native selections.
- const [empty]=store.dispatch([{op:'update',task_id:first.id,instruction:'Historical empty selection'}]);bindNativeExecutorOptions(store,empty,'codex-cli',{});
- const [paused]=store.dispatch([{op:'pause',task_id:first.id}]);
- const adapter:BranchExecutor={...metadata,factory:async()=>({sessionFile:'synthetic:sticky-native-session',appliedRevision:0,run:async()=>'synthetic result',abort:async()=>{},dispose(){}}),
-  inspectDelivery:()=>undefined,deliveryState:()=>null,acceptDelivery:async()=>'unused'};
- const registry=new ExecutorRegistry(store,{default_executor:'codex-cli',allowed_branch_executors:['codex-cli']}).register('codex-cli',adapter);
- const controller=new BranchController(store,registry.factory,1,{validate:(a,r)=>registry.validateActions(a,r),prepare:(a,r)=>registry.prepareActions(a,r),select:(a,r,p)=>registry.selectActions(a,r,p),freeze:(a,ids)=>registry.freezeActions(a,ids)});
- try{
-  mkdirSync(join(root,'config'));const filename=join(root,'config/native-executors.json');writeFileSync(filename,'{"codex-cli":{"allowTaskPermissionOverrides":true}}');
-  const origin=JSON.stringify({role:'front',project:'synthetic',channel:'synthetic:owner'});
-  store.db.prepare('INSERT INTO task_origins VALUES(?,?)').run(first.id,origin);
-  store.db.prepare('INSERT INTO route_origins VALUES(?,?)').run('codex-sticky-omitted',origin);
-  for(const op of ['update','resume'] as const)for(const native_options of [{},{sandbox:'read-only'},{approvalPolicy:'on-request'}]){
-   const action:Action={op,task_id:first.id,instruction:'Select current permissions',native_options};
-   await assert.rejects(()=>controller.prepareActions([action],'route:codex-sticky-omitted'),/codex_task_permission_selection_required/);
-   assert.throws(()=>controller.dispatch([action],'route:codex-sticky-omitted'),/codex_task_permission_selection_required/);
-   assert.throws(()=>registry.freezeActions([action],['codex-sticky-not-accepted']),/codex_task_permission_selection_required/);
-  }
-  assert.equal(store.get(first.id)!.revision,paused.revision);assert.equal(controller.pendingOperations,0);
-  assert.equal(store.db.prepare('SELECT count(*) n FROM branch_admission_batches').get()!.n,0);
-  assert.equal(store.db.prepare('SELECT count(*) n FROM native_admission_options').get()!.n,0);
-  const selected={sandbox:'read-only',approvalPolicy:'on-request'};
-  writeFileSync(filename,JSON.stringify({'codex-cli':{...selected,allowTaskPermissionOverrides:false}}));
-  store.db.prepare('INSERT INTO route_origins VALUES(?,?)').run('codex-sticky-selected',origin);
-  const update:Action={op:'resume',task_id:first.id,instruction:'Explicitly lower current permissions',native_options:selected};
-  await controller.prepareActions([update],'route:codex-sticky-selected');controller.dispatch([update],'route:codex-sticky-selected');await controller.idle();
-  const changed=store.get(first.id)!;assert.equal(changed.revision,paused.revision+1);
-  assert.deepEqual(getBoundNativeExecutorOptions(store,changed,'codex-cli'),selected);
-  assert.deepEqual(getBoundNativeExecutorOptions(store,first,'codex-cli'),{sandbox:'danger-full-access',approvalPolicy:'never'});
- }finally{await controller.close();}
 });

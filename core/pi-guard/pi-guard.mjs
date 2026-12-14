@@ -15,7 +15,7 @@ export function projectImages(messages,{imageBudget=24*1024*1024,retainBudget=16
   const blocks=m.content.map((b,j)=>{
    if(b.type!=='image'||typeof b.data!=='string')return b;
    const sha=identity(b),winner=retained.get(sha);
-   if(winner.i!==i||winner.j!==j){duplicates++;return {type:'text',text:`[图片编码SHA256 ${sha} 与本请求保留的工具结果 ${winner.call} 相同；共用该图片。当前帖子的作者、正文和引用关系仍须分别分析。]`};}
+   if(winner.i!==i||winner.j!==j){duplicates++;return {type:'text',text:`[图片编码SHA256 ${sha} 与本请求保留的工具结果 ${winner.call} 相同；共用该图片。]`};}
    bytes+=size(b);
    if(i<lastAssistant)candidates.push({i,b,sha});
    return b;

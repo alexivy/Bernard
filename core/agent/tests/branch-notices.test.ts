@@ -17,7 +17,7 @@ const origin={channel:'feishu:synthetic',project:'synthetic',role:'front'};
 function fixture(){
  const root=mkdtempSync(join(tmpdir(),'branch-notice-')),file=join(root,'state.sqlite');
  const store=new TaskStore(file,root,join(root,'branch'));installOriginTables(store);
- const executor=new SubagentExecutor(store,{stateRoot:root,cwd:root} as any,{} as any,{} as any);
+ const executor=new SubagentExecutor(store,{stateRoot:root,cwd:root} as any);
  const job=store.dispatch([{op:'start',title:'synthetic task',instruction:'original authorization',cwd:root}])[0];
  store.db.prepare('INSERT INTO task_origins VALUES(?,?)').run(job.id,JSON.stringify(origin));
  const report=(message:string)=>Number(store.db.prepare('INSERT INTO branch_reports VALUES(?,?,?,?,?,?)').run(job.id,job.revision,'question',message,'',Date.now()).lastInsertRowid);

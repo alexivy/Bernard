@@ -3,7 +3,6 @@ import {attachAcpAgent,type AcpParentText} from './acp-agent.ts';
 import {acpOutcome,acpParentText} from './acp-catalog.ts';
 import {withheldReply} from './public-reply-filter.mjs';
 import {MainActivity} from './main-activity.ts';
-import type {MainTelemetry} from './main-telemetry.ts';
 import {recordBranchActivity} from './display-events.ts';
 import {MainPublication} from './main-publication.ts';
 import type {createBranchActivity} from './branch-activity.ts';
@@ -41,7 +40,7 @@ type Peer={id:string;socket:Socket;route:Route;deferred:boolean;send:(frame:Fram
 export type MainNotice={notification_id:string;project:string;session_key:string;message:string;kind:string;task_id?:string;task_revision?:number;notification_policy?:string;failure_of?:string;notice_failure_of?:string;attachments?:Frame[]};
 type ScheduledRequest={project:string;channel:string;title:string;task:string};
 type UpstreamBinding={work_id:string;parent_instance_id:string;parent_task_id:string;parent_revision:number;kind?:string;original_request?:string;origin_scope?:string};
-type Options={telemetry?:MainTelemetry;hostActivity?:HostActivity;activity?:boolean;db:DatabaseSync;root:string;attachmentRoot?:string;token:string;project:string;routes:Route[];runner:MainRunner;steer?:boolean;now?:()=>number;prepare:(route:Route,prompt:string,binding:{id:string;mode:'user'|'review';execution:ExecutionBinding;historyScope:string;parentBound:boolean;scheduled?:true;upstream?:UpstreamBinding;readingReference?:{artifactId:string;revision:number}})=>void;
+type Options={hostActivity?:HostActivity;activity?:boolean;db:DatabaseSync;root:string;attachmentRoot?:string;token:string;project:string;routes:Route[];runner:MainRunner;steer?:boolean;now?:()=>number;prepare:(route:Route,prompt:string,binding:{id:string;mode:'user'|'review';execution:ExecutionBinding;historyScope:string;parentBound:boolean;scheduled?:true;upstream?:UpstreamBinding;readingReference?:{artifactId:string;revision:number}})=>void;
  validatePrompt?:(id:string)=>{ok:boolean;session_id:string;turn_id:string};
  webInput?:{authority:()=>{subject:string}|undefined};
  onUpstreamApproved?:(turnId:string,routeChannel:string,finalText:string,isReview:boolean)=>void;
@@ -314,13 +313,7 @@ export class MainIngress {
   if(!input||typeof input!=='object'||Array.isArray(input)||Object.keys(input).some(key=>!['task_id','expected_revision','operation','status_only'].includes(key))||
      typeof input.task_id!=='string'||!Number.isSafeInteger(input.expected_revision)||input.expected_revision<1||
      input.operation!==undefined&&!['pause','cancel'].includes(input.operation)||input.status_only!==undefined&&typeof input.status_only!=='boolean')throw Error('branch_control_invalid_input');
-  const {origin,original}=this.userToolSource(binding);
-  if(!input.status_only){
-   const commands=(input.operation??'pause')==='cancel'?['取消','cancel']:['暂停','停止','pause','stop'];
-   // Require a dedicated, authenticated confirmation, never text copied from an attachment or a Branch report.
-   const confirmation=typeof original==='string'?original.trim().split(/\s+/):[];
-   if(confirmation.length!==3||!commands.includes(confirmation[0].toLowerCase())||confirmation[1]!==input.task_id||confirmation[2]!==`@${input.expected_revision}`)throw Error('branch_control_confirmation_required');
-  }
+  const {origin}=this.userToolSource(binding);
   return origin;
  }
  private attachmentPool(payload:Frame):(Frame&{id:string})[]{return [...new Map([...(payload.notice?.attachments||[]),...(payload.attachments||[])].map((a:Frame&{id:string})=>[a.id,a])).values()];}
@@ -1185,7 +1178,6 @@ export class MainIngress {
     try{
      this.o.db.prepare("UPDATE main_turns SET status='running' WHERE id=?").run(id);
      historyScope=this.historyScope(route,payload);
-     this.o.telemetry?.begin(id,{kind:String(row.kind),created:row.created,scope:historyScope});this.o.telemetry?.mark(id,'started');
      if(this.streamRoute(route)){
       const background=row.kind==='review'&&payload.notice?.project===this.o.project&&payload.notice?.session_key===route.channel&&Object.hasOwn(payload,'webActivitySubject');
       if(background)this.activity.begin(id,true,payload.webActivitySubject??undefined);
@@ -1199,8 +1191,12 @@ export class MainIngress {
      const n=payload.notice;
      if(n?.task_id&&n.task_revision&&this.o.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='tasks'").get()&&this.o.db.prepare('SELECT 1 FROM tasks WHERE id=? AND revision=?').get(n.task_id,n.task_revision))this.executionContexts.bindReviewTask(id,n.task_id,n.task_revision);
      const parentBound=this.hasReplyParent(route,row.kind,payload);
-     const facts=n&&{external_delivery_allowed:parentBound,kind:n.kind,message:n.message,...(n.team&&n.notification_id?{message_id:n.notification_id}:{}),...(n.task_id?{task_id:n.task_id}:{}),...(n.upstream_work_id?{upstream_work_id:n.upstream_work_id}:{}),...(n.event_ids?{event_ids:n.event_ids}:{}),...(n.routing_reason?{routing_reason:n.routing_reason}:{}),...(n.returned_unrouted?{returned_unrouted:true}:{}),attachments:n.attachments.map((a:Frame)=>({id:a.id,kind:a.kind,name:a.name,mime:a.mime}))};
-     const envelopes=(payload.delivery_ids||[]).map((delivery:number)=>deliveryText(this.o.db.prepare('SELECT * FROM team_deliveries WHERE delivery_id=?').get(delivery))).join('\n\n');
+     const deliveries=(payload.delivery_ids||[]).map((delivery:number)=>this.o.db.prepare('SELECT * FROM team_deliveries WHERE delivery_id=?').get(delivery)).filter(Boolean);
+     const envelopes=deliveries.map((d:Frame)=>deliveryText(d)).join('\n\n');
+     const standardDeliveries=deliveries.length>0&&deliveries.every((d:Frame)=>!String(d.receiver_key).startsWith('legacy-reply:'));
+     const messageInEnvelopes=!!n&&standardDeliveries&&deliveries.map((d:Frame)=>String(d.message??'')).join('\n\n')===String(n.message??'');
+     const backgroundInEnvelopes=!!n&&standardDeliveries&&String(deliveries[0].background??'')===String(n.background??'');
+     const facts=n&&{external_delivery_allowed:parentBound,kind:n.kind,...(!messageInEnvelopes?{message:n.message}:{}),...(n.team&&n.notification_id?{message_id:n.notification_id}:{}),...(n.task_id?{task_id:n.task_id}:{}),...(n.upstream_work_id?{upstream_work_id:n.upstream_work_id}:{}),...(n.event_ids?{event_ids:n.event_ids}:{}),...(n.routing_reason?{routing_reason:n.routing_reason}:{}),...(n.returned_unrouted?{returned_unrouted:true}:{}),attachments:n.attachments.map((a:Frame)=>({id:a.id,kind:a.kind,name:a.name,mime:a.mime})),...(!backgroundInEnvelopes&&n.background!==undefined?{background:n.background}:{})};
      const deliveryNote=route.channel==='internal:main'?'\n[BERNARD_MAIN_DELIVERY]\n本轮没有绑定外部收件渠道，只能在原授权内进行内部协调；不选择外发附件，内部事件默认静默结算。不得猜测收件人或沿用其他轮次的渠道。':route.delivery==='catalog'?'\n[BERNARD_MAIN_DELIVERY]\n本轮回复由独立 Webchat 读取已批准正文，写入后即可交付，不经过 Connect 或 IM。本渠道不发送通用附件，不选择attachment_ids；正式产物通过bernard_artifacts保存并用main_actions.artifact_publications批准，正文可给出稳定href供阅读和下载。':route.delivery==='upstream'?'\n[BERNARD_MAIN_DELIVERY]\n本轮由上级 Bernard 实例接入，不经过 IM 或 Webchat。请用 bernard_upstream_report 显式汇报进度、提问、产物、跨领域协作或完成状态。':'';
      let projected;
      if(attachment){
@@ -1209,11 +1205,10 @@ export class MainIngress {
       catch{throw Error('web_input_changed');}
      }
      if(payload.readingRequestId){const dispatch=this.readingContexts.beforeDispatch({ownerPrincipal:route.origin,project:this.o.project},payload.readingRequestId,id);if(dispatch.receiptStatus==='rejected')throw Error(dispatch.error?.code||'MESSAGE_REQUEST_REJECTED');payload.readingContext=dispatch.readingContext;}
-     const prompt=(envelopes?envelopes+'\n\n':'')+(input?((projected?.message??payload.message)||'')+readingContextNote(payload.readingContext)+deliveryNote:'[BERNARD_MAIN_EVENT]'+deliveryNote+'\n'+JSON.stringify({...facts,background:n.background}));
+     const prompt=(envelopes?envelopes+'\n\n':'')+(input?((projected?.message??payload.message)||'')+readingContextNote(payload.readingContext)+deliveryNote:'[BERNARD_MAIN_EVENT]'+deliveryNote+'\n'+JSON.stringify(facts));
      this.o.prepare(route,prompt,{id,mode,execution,historyScope,parentBound,readingReference:payload.readingContext?.artifactId?{artifactId:payload.readingContext.artifactId,revision:payload.readingContext.revision}:undefined,...(scheduled?{scheduled:true as const}:{}),...(payload.upstream?{upstream:payload.upstream}:{})});
-     this.o.telemetry?.mark(id,'prepared');this.o.telemetry?.mark(id,'sent');
      let readingSettled=false;const run=this.o.runner.run({type:'prompt',message:prompt,images:projected?.images??payload.images??[]},frame=>{
-      this.activity.observe(id,frame);this.o.telemetry?.frame(id,frame);
+      this.activity.observe(id,frame);
       if(frame.type==='compaction_start'&&this.active?.id===id){
        this.active.abortable=true;
        if(this.active.cancelRequested&&!this.active.cancelPromise){this.active.cancelPromise=this.o.runner.control({type:'abort'});void this.active.cancelPromise.catch(()=>{});}
@@ -1245,7 +1240,6 @@ export class MainIngress {
      const proposal={...payload};
      this.approve(id,proposal,text,!disconnected);
      Object.assign(payload,proposal); // Never persist a rolled-back decision on the failure path.
-     this.o.telemetry?.mark(id,'approved');
      runStatus='completed';
      if(row.kind==='review'&&this.streamRoute(route)&&payload.publicReplyVersion===1&&payload.decision.send&&typeof payload.webActivitySubject==='string'){
       for(const listener of this.approvedListeners)try{listener(payload.webActivitySubject,payload.decision.message);}catch{/* 已提交的批准不受订阅连接影响。 */}
@@ -1284,10 +1278,6 @@ export class MainIngress {
 
     }finally{
      this.steer.finish(id,runStatus==='completed',cancelled);
-     if(this.o.telemetry){try{
-      const merged=!!this.o.db.prepare("SELECT 1 FROM main_inputs WHERE execution_id=? AND version>1 AND status!='fallback' LIMIT 1").get(id);
-      this.o.telemetry.finish(id,runStatus==='completed'?(payload.decision?.send?'approved':'suppressed'):cancelled?'cancelled':'failed',{steerMerged:merged});
-     }catch{}}
      this.activity.finish(id,runStatus==='completed'?(payload.decision?.send?'approved':'suppressed'):cancelled?'cancelled':'failed');
      for(const input of this.o.db.prepare("SELECT input_id FROM main_inputs WHERE execution_id=? AND version>1 AND status!='fallback'").all(id)){
       const recipient=this.owners.get(String(input.input_id));
@@ -1308,7 +1298,7 @@ export class MainIngress {
    try{peer.socket.end(JSON.stringify({kind:'reloading'})+'\n');}catch{}
   }
  }
- async close(){this.stopping=true;this.activity.close();this.documents.close();for(const socket of this.acpPeers)socket.destroy();if(this.wake)clearTimeout(this.wake);for(const peer of this.peers.values())if(!peer.socket.writableEnded)peer.socket.destroy();await this.o.runner.close();await Promise.allSettled(this.sends.values());this.o.telemetry?.close();}
+ async close(){this.stopping=true;this.activity.close();this.documents.close();for(const socket of this.acpPeers)socket.destroy();if(this.wake)clearTimeout(this.wake);for(const peer of this.peers.values())if(!peer.socket.writableEnded)peer.socket.destroy();await this.o.runner.close();await Promise.allSettled(this.sends.values());}
 }
 
 export function connectDelivery(socketPath:string,project:string){

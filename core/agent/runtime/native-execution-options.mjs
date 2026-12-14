@@ -1,5 +1,5 @@
-import {existsSync,lstatSync,readFileSync,realpathSync} from 'node:fs';
-import {dirname,isAbsolute,join,relative,resolve,sep} from 'node:path';
+import {existsSync,readFileSync,statSync} from 'node:fs';
+import {isAbsolute,join,relative,resolve,sep} from 'node:path';
 
 const object=value=>value!==null&&typeof value==='object'&&!Array.isArray(value)&&[Object.prototype,null].includes(Object.getPrototypeOf(value));
 const copy=value=>JSON.parse(JSON.stringify(value));
@@ -32,38 +32,25 @@ function withinPrivate(base,target){
  const rel=relative(base,target);
  return rel!==''&&rel!=='..'&&!rel.startsWith('..'+sep)&&!isAbsolute(rel);
 }
+const configCache=new Map();
 function readNativeExecutorConfig(root,executor){
  if(!validExecutor(executor))fail('executor');
- const base=realpathSync(resolve(root));
+ const base=resolve(root);
  const override=process.env.BERNARD_NATIVE_EXECUTORS_FILE?.trim();
- let directory,filename;
- if(override){
-  const resolved=resolve(override);
-  if(!withinPrivate(base,resolved))fail('configuration must be a private regular file');
-  directory=dirname(resolved);
-  filename=resolved;
-  try{
-   const directoryInfo=lstatSync(directory);
-   if(directoryInfo.isSymbolicLink()||!directoryInfo.isDirectory()||realpathSync(directory)!==directory)fail('configuration directory must be private');
-  }catch{fail('configuration directory must be private');}
+ const filename=override?resolve(override):join(base,'config','native-executors.json');
+ if(override&&!withinPrivate(base,filename))fail('configuration must be a private regular file');
+ if(!existsSync(filename))return {};
+ const stat=statSync(filename);
+ const cached=configCache.get(filename);
+ let sections;
+ if(cached&&cached.mtimeMs===stat.mtimeMs&&cached.size===stat.size){
+  sections=cached.sections;
  }else{
-  directory=join(base,'config');
-  filename=join(directory,'native-executors.json');
-  try{const directoryInfo=lstatSync(directory);if(directoryInfo.isSymbolicLink()||!directoryInfo.isDirectory()||realpathSync(directory)!==directory)fail('configuration directory must be private');}
-  catch(error){if(error.code==='ENOENT')return {};throw error;}
+  let value;try{value=JSON.parse(readFileSync(filename,'utf8'));}catch{fail('configuration is not valid JSON');}
+  sections=validateNativeExecutorsConfig(value);
+  configCache.set(filename,{mtimeMs:stat.mtimeMs,size:stat.size,sections});
  }
- if(!existsSync(filename)){
-  // A dangling link is an invalid explicit configuration, not a missing default.
-  try{lstatSync(filename);fail('configuration is not a regular file');}catch(error){if(error.code!=='ENOENT')throw error;}
-  return {};
- }
- const info=lstatSync(filename);
- if(realpathSync(directory)!==directory||info.isSymbolicLink()||!info.isFile()||info.nlink!==1||info.size>65536)fail('configuration must be a private regular file');
- let value;try{value=JSON.parse(readFileSync(filename,'utf8'));}catch{fail('configuration is not valid JSON');}
- const sections=validateNativeExecutorsConfig(value);
- const selected=Object.hasOwn(sections,executor)?sections[executor]:{};
- if((executor==='codex-cli'||executor==='antigravity-cli')&&Object.hasOwn(selected,'proxy')&&(info.mode&0o077))fail('proxy configuration must be private');
- return selected;
+ return Object.hasOwn(sections,executor)?copy(sections[executor]):{};
 }
 
 function validateNativeProxy(value){
@@ -86,13 +73,16 @@ export function readNativeExecutorProxy(root,executor='codex-cli'){
  return Object.hasOwn(value,'proxy')?validateNativeProxy(value.proxy):{};
 }
 
+const installedDbs=new WeakSet();
 function install(store){
+ if(installedDbs.has(store.db))return;
  store.db.exec(`CREATE TABLE IF NOT EXISTS native_executor_options(
   task_id TEXT NOT NULL,revision INTEGER NOT NULL,executor TEXT NOT NULL,options TEXT NOT NULL,created INTEGER NOT NULL,
   PRIMARY KEY(task_id,revision));
   CREATE TABLE IF NOT EXISTS task_native_option_requests(
    task_id TEXT NOT NULL,revision INTEGER NOT NULL,options TEXT NOT NULL,PRIMARY KEY(task_id,revision));
   CREATE TABLE IF NOT EXISTS native_admission_options(operation_id TEXT PRIMARY KEY,executor TEXT NOT NULL,options TEXT NOT NULL);`);
+ installedDbs.add(store.db);
 }
 export function recordNativeAdmissionOptions(store,operationId,executor,options){
  const value=validateNativeExecutorOptions(executor,options);install(store);
@@ -124,18 +114,6 @@ export function getBoundNativeExecutorOptions(store,job,executor){
  if(!row)return undefined;
  if(row.executor!==executor)throw Error('native_executor_options_binding_changed');
  return validateNativeExecutorOptions(executor,JSON.parse(row.options));
-}
-
-/** Historical field presence only; never combine past option or authority values. */
-export function getPriorBoundNativeOptionKeys(store,job,executor){
- if(!validExecutor(executor))fail('executor');install(store);
- const rows=store.db.prepare('SELECT executor,options FROM native_executor_options WHERE task_id=? AND revision<? ORDER BY revision').all(job.id,job.revision);
- const keys=new Set();
- for(const row of rows){
-  if(row.executor!==executor)throw Error('native_executor_options_binding_changed');
-  for(const key of Object.keys(validateNativeExecutorOptions(executor,JSON.parse(row.options))))keys.add(key);
- }
- return [...keys].sort();
 }
 
 /** A resumed revision keeps its original mode, including an explicit empty default. */

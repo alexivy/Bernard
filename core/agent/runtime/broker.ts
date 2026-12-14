@@ -4,7 +4,7 @@ import { createServer } from 'node:net';
 import { readFileSync,mkdirSync,existsSync,unlinkSync,chmodSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { createAgentSession,DefaultResourceLoader,ModelRuntime,SessionManager,SettingsManager,type ExtensionContext } from '@earendil-works/pi-coding-agent';
+import { ModelRuntime } from '@earendil-works/pi-coding-agent';
 import { readConfig } from '../src/config.ts';
 import { TaskStore } from '../src/store.ts';
 import { taskSnapshot, taskResultPage } from '../src/prompts.ts';
@@ -15,7 +15,6 @@ import { SubagentExecutor } from './subagent-worker.ts';
 import { createHash } from 'node:crypto';
 import type {Origin} from './broker-client.ts';
 import { preparePlanAuthorization } from './authorization.ts';
-import { toolkitWebSocketPath } from '../../dependencies/toolkit-package.ts';
 import {roleModel} from './model-roles.ts';
 import {createMainService} from './main-service.ts';
 import {createProfileController,PROFILE_SWITCH_EXIT_CODE} from './profile-switch.ts';
@@ -28,10 +27,10 @@ import {eventKey,transaction} from './team-messages.ts';
 import {ExecutorRegistry,lazyExecutor} from './executors.ts';
 import {BranchReportHost} from './branch-reports.ts';
 import {NativeInteractions} from './native-interactions.ts';
-import {ResultHandoffs} from './result-handoff.ts';
 import {parseWorkOrder} from './work-orders.ts';
 import {WorkDispatcher} from './work-dispatch.ts';
 import {BernardConfigReadOnly} from './bernard-config.ts';
+import {VisibleHistoryService} from './visible-history.ts';
 import {instanceIdForRoot,loadBranchInstancesConfig,validatePathRefs} from './branch-instance-protocol.ts';
 import {UpstreamIngress} from './upstream-ingress.ts';
 import {createBernardBranchExecutor} from './bernard-branch-executor.ts';
@@ -51,14 +50,6 @@ const modelProfile={allowModelNetwork:false,refreshOnCreate:false,modelsPath:joi
 const runtime=await ModelRuntime.create(modelProfile);
 const model=roleModel(runtime,settings,'branch');
 const provider=model.provider,modelId=model.id;
-let context:ExtensionContext|undefined;let extensionApi:any;
-const loader=new DefaultResourceLoader({cwd,agentDir,noExtensions:true,additionalExtensionPaths:[process.env.BERNARD_GUARD_EXTENSION||join(agentDir,'extensions/pi-guard.ts'),toolkitWebSocketPath()],noPromptTemplates:true,noThemes:true,
- settingsManager:SettingsManager.inMemory({}),extensionFactories:[pi=>{extensionApi=pi;pi.on('session_start',(_e,ctx)=>{context=ctx;});}]});
-await loader.reload();
-const {session}=await createAgentSession({cwd,agentDir,modelRuntime:runtime,model,resourceLoader:loader,
- settingsManager:SettingsManager.inMemory({}),sessionManager:SessionManager.inMemory(cwd),tools:[]});
-await session.bindExtensions({mode:'json'});
-if(!context)throw new Error('Pi没有提供模型上下文');
 const branchConfig=join(state,'branch-config.json');
 const activeLimit=existsSync(branchConfig)?JSON.parse(readFileSync(branchConfig,'utf8')).max_active_branches:3;
 if(!Number.isSafeInteger(activeLimit)||activeLimit<1)throw new Error('活跃branch上限必须是正整数');
@@ -68,6 +59,7 @@ const config={...readConfig(cwd),maxConcurrent:activeLimit,cwd,stateRoot:join(st
  workerThinking:settings.bernardModelThinking?.branch||settings.defaultThinkingLevel||'low',
  mainMaxTokens:model.maxTokens,workerMaxTokens:model.maxTokens,contextWindow:model.contextWindow};
 const store=new TaskStore(join(state,'tasks.sqlite'),cwd,config.workspaceRoot);installOriginTables(store);
+const visibleHistory=new VisibleHistoryService(store.db);
 const configControl=new BernardConfigReadOnly(store,cwd);
 const executionContexts=new ExecutionContexts(store.db);
 const instanceId=instanceIdForRoot(cwd);
@@ -89,10 +81,11 @@ let stopping=false;
 const reportHost=new BranchReportHost(store,config);
 // Late-bound: the controller and interactions are built before mainIngress exists, and recover()/kick() can fire first.
 let branchSignal:()=>void=()=>{};
+let scheduleTick:()=>void=()=>{};
 const interactions=new NativeInteractions(store,state);
 interactions.setChangeSignal(()=>branchSignal());
 onBranchActivityInserted(store.db,()=>branchSignal());
-const piExecutor=new SubagentExecutor(store,config,context,extensionApi,reportHost);await piExecutor.initialize();
+const piExecutor=new SubagentExecutor(store,config,reportHost);await piExecutor.initialize();
 const policyFile=join(state,'execution-policy.json');
 const executionPolicy=existsSync(policyFile)?JSON.parse(readFileSync(policyFile,'utf8')):{default_executor:'pi-subagents-sdk',allowed_branch_executors:['pi-subagents-sdk','codex-cli']};
 const branchInstances=loadBranchInstancesConfig(cwd,state,socket).filter(entry=>entry.enabled);
@@ -176,7 +169,7 @@ for(const entry of remoteRunners){
   if(!PHASE1_SUPPORTED_EXECUTORS.includes(target))continue;
   const execId=formatRemoteExecutorId(entry.id,target);
   executor.register(execId,createRemoteBranchExecutor({
-   entry,targetExecutor:target,store,config,reportHost,interactions,parentInstanceId:instanceId,env:remoteRunnerTokens,
+   entry,targetExecutor:target,store,config,reportHost,interactions,parentInstanceId:instanceId,memoryRoot,env:remoteRunnerTokens,
   }));
  }
 }
@@ -193,8 +186,14 @@ const controller=new BranchController(store,activityWorker(activity,'branch',exe
  consumesLocalSlot:id=>executor.consumesLocalSlot(id),
  taskConsumesLocalSlot:taskId=>executor.taskConsumesLocalSlot(taskId),
 },()=>branchSignal());
-const resultHandoffs=new ResultHandoffs(store,executionContexts);
-controller.setResultHandoff((job,runId,signal)=>resultHandoffs.wait(job,runId,signal));
+controller.setReviewReportHandler((job,report,runId)=>{
+ reportHost.notice(job,{
+  kind:'review',
+  background:`分支只读复盘与记忆候选报告（事项 ${job.id} v${job.revision}：${job.title}；内部审阅并决定是否写入 Bernard-mem，纯内部沉淀无需通知用户）`,
+  message:report,
+ },0,eventKey('branch-review',job.id,job.revision,runId));
+ branchSignal();
+});
 await executor.recover();
 const dispatcher=new WorkDispatcher(controller,{
  beforeDispatch:async(id,actions,origin)=>preparePlanAuthorization(store,id,actions,origin),
@@ -215,7 +214,7 @@ upstream.bind({controller,main:mainIngress,artifacts:mainIngress?.artifacts});
 teamRuntime=new TeamRuntime(store,controller,executor,mainIngress,activity);
 if(mainIngress){
  mainIngress.setBranchActivity(createBranchActivity(store.db,(id,revision)=>interactions.isWaiting(id,revision),{stopping:(id,revision)=>controller.isStopping(id,revision)}));
- branchSignal=()=>mainIngress.branchChanged();
+ branchSignal=()=>{mainIngress.branchChanged();scheduleTick();};
  mainIngress.setTeamMessageValidator((origin,messages)=>teamRuntime.validateMainTeamMessages(origin,messages));
  interactions.setNotifier(notice=>mainIngress.enqueue(notice),origin=>{
   const route=mainIngress.route(origin.channel);
@@ -346,6 +345,11 @@ async function api(data:any){
   if(!mainIngress||!data.execution)throw Error('main_execution_required');
   return mainIngress.stageActions(data.execution,data.actions);
  }
+ if(data.op==='main_history'){
+  if(!mainIngress||!data.execution)throw Error('main_execution_required');
+  mainIngress.validateToolExecution(data.execution);
+  return visibleHistory.request(data.input);
+ }
  if(data.op==='main_config'){
   if(!mainIngress||!data.execution)throw Error('main_execution_required');
   mainIngress.validateToolExecution(data.execution);
@@ -356,7 +360,6 @@ async function api(data:any){
   mainIngress.validateToolExecution(data.execution);
   return {ready:true};
  }
- if(data.op==='execution_tool_finished'){executionContexts.toolFinished(data.execution,String(data.receipt));return {recorded:true};}
  if(data.op==='dispatch_policy')return {...controller.executionPolicy(),specialists:controller.specialists(),native_options:controller.nativeOptionDescriptions()};
  if(data.op==='health')return {ready:true,instance_id:instanceId,upstream_enabled:upstream.enabled(),host_activity:activity.status(),pi:'1.10.0',model:`${provider}/${modelId}`,tasks:store.count(),
   executor:executionPolicy.default_executor,optional_executors:executionPolicy.allowed_branch_executors.filter((x:string)=>x!==executionPolicy.default_executor),
@@ -376,26 +379,6 @@ async function api(data:any){
   if(typeof data.id!=='string'||!data.id)throw Error('notification_id_required');
   if(['notice_retry','team_retry'].includes(data.op))return teamRuntime.retry(data.id);
   return mainIngress.retry(data.id);
- }
- if(data.op==='executor_submit'){
-  if(data.executor!=='codex-cli'||!data.request_key||!data.task||!data.title)throw new Error('Explicit Codex task parameters required');
-  if(!data.origin?.channel?.startsWith('feishu:')||!data.origin?.project||!data.confirmation?.trim())throw new Error('Missing explicit owner notification route');
-  if(data.cwd!==undefined&&typeof data.cwd!=='string')throw new Error('Codex cwd must be a path string');
-  const cwd=data.cwd||undefined;
-  const id='codex-trial-'+createHash('sha256').update(String(data.request_key)).digest('hex');
-  const origin={channel:String(data.origin.channel),project:String(data.origin.project),role:'front',
-   confirmation:String(data.confirmation).slice(0,80000),notification_policy:'final_only',executor:'codex-cli'};
-  const prior=store.db.prepare('SELECT origin FROM route_origins WHERE route_id=?').get(id);
-  if(prior&&String(prior.origin)!==JSON.stringify(origin))throw new Error('Trial receipt origin changed');
-  store.db.prepare('INSERT OR IGNORE INTO route_origins VALUES(?,?)').run(id,JSON.stringify(origin));
-  const actions=[{op:'start' as const,title:String(data.title),instruction:String(data.task),cwd}];
-  if(!controller.hasAdmission(`route:${id}`))await controller.prepareActions(actions,`route:${id}`);
-  const jobs=controller.dispatch(actions,`route:${id}`);
-  const admission=controller.admissionStatus(`route:${id}`);
-  store.db.prepare("INSERT OR IGNORE INTO routes(id,request,context,status,result) VALUES(?,?,'',?,?)")
-   .run(id,String(data.task),admission.pending?'waiting_capacity':'completed',JSON.stringify({tasks:jobs.map(j=>({id:j.id})),pending_branches:admission.pending}));
-  const binding=executionContexts.create('request:'+id,origin,'user');executionContexts.recordAccepted(binding.id,id);executionContexts.linkTasks(id,jobs);
-  return {read_task:'route:'+id,executor:'codex-cli',pending:admission.pending,tasks:jobs.map(j=>({id:j.id,status:j.status}))};
  }
  if(data.op==='schedule_submit'){
   if(!mainIngress?.authorized(data.token))throw Error('main_capability_required');
@@ -439,15 +422,12 @@ async function api(data:any){
   linkUpstreamSubtasks();
   return result;
  }
- if(data.op==='result_handoff')return resultHandoffs.acknowledge(data.proofs,data.origin);
  if(data.op==='route'){
-  const result={...routeState(String(data.id)),...(mainIngress&&data.execution&&executionContexts.forRequest(data.execution).origin.role==='front'?{notifications:mainIngress.notificationInfo('route:'+data.id,data.execution)}:{})},proofs=resultHandoffs.offer(result.tasks,data.origin);
-  return proofs.length?{...result,_bernard_result_handoffs:proofs}:result;
+  return {...routeState(String(data.id)),...(mainIngress&&data.execution&&executionContexts.forRequest(data.execution).origin.role==='front'?{notifications:mainIngress.notificationInfo('route:'+data.id,data.execution)}:{})};
  }
  if(data.op==='read'){
   const job=store.get(store.resolveId(String(data.id)))!;const start=Math.max(0,Number(data.offset)||0);
-  const result={...job,...taskResultPage(job,start),...(mainIngress&&data.execution&&executionContexts.forRequest(data.execution).origin.role==='front'?{notifications:mainIngress.notificationInfo('task:'+job.id+'@'+job.revision,data.execution)}:{})},proofs=resultHandoffs.offer([job],data.origin);
-  return proofs.length?{...result,_bernard_result_handoffs:proofs}:result;
+  return {...job,...taskResultPage(job,start),...(mainIngress&&data.execution&&executionContexts.forRequest(data.execution).origin.role==='front'?{notifications:mainIngress.notificationInfo('task:'+job.id+'@'+job.revision,data.execution)}:{})};
  }
  if(data.op==='list')return taskSnapshot(store.list(),String(data.query||''),Number(data.offset)||0);
  throw new Error('未知 Bernard 操作');
@@ -459,8 +439,8 @@ const server=createServer(client=>{
   buffer+=chunk;if(buffer.length>64*1024*1024){client.destroy();return;}
   if(handled||!buffer.includes('\n'))return;handled=true;
   try{const data=JSON.parse(buffer.slice(0,buffer.indexOf('\n')));
-   if(data.op==='conversation'&&mainIngress){mainIngress.attach(client,data);return;}
-   void api(data).then(value=>client.end(JSON.stringify({ok:true,data:value})+'\n')).catch(error=>client.end(JSON.stringify({ok:false,error:String(error.message).slice(0,300),...(error instanceof ToolFailure&&error.context.effect==='none'?{effect:'none'}:{})})+'\n'));}
+   if(data.op==='conversation'&&mainIngress){mainIngress.attach(client,data);scheduleTick();return;}
+   void api(data).then(value=>{scheduleTick();client.end(JSON.stringify({ok:true,data:value})+'\n');}).catch(error=>client.end(JSON.stringify({ok:false,error:String(error.message).slice(0,300),...(error instanceof ToolFailure&&error.context.effect==='none'?{effect:'none'}:{})})+'\n'));}
   catch(error){client.end(JSON.stringify({ok:false,error:(error as Error).message.slice(0,300)})+'\n');}
  });client.on('error',()=>{});
 });
@@ -496,19 +476,43 @@ async function deliverNotices(){
     reportHost.notice(job,{kind:job.pause_reason==='waiting_reply'?'question':'failed',message:job.error!});
   }
  }catch{}
- finally{try{teamRuntime.kick();}finally{resultHandoffs.refresh();delivering=false;}}
+ finally{try{teamRuntime.kick();}finally{delivering=false;}}
 }
-controller.kick();deliverProfileOutcome();const timer=setInterval(()=>{interactions.sweep();controller.kick();dispatcher.refreshAdmissions();mainIngress?.kick();deliverProfileOutcome();void deliverNotices();},500);
+let activeTimer:ReturnType<typeof setInterval>|undefined,tickScheduled=false;
+function hasActiveWork(){
+ if(controller.occupiedSlots>0||controller.waitingNewBranches>0||controller.pendingOperations>0)return true;
+ if(store.db.prepare("SELECT 1 FROM native_interactions WHERE status='pending' LIMIT 1").get())return true;
+ if(store.pending().length>0)return true;
+ if(store.db.prepare("SELECT 1 FROM team_deliveries WHERE status IN ('pending','inflight') LIMIT 1").get())return true;
+ if(mainIngress&&store.db.prepare("SELECT 1 FROM main_turns WHERE status IN ('pending','running') LIMIT 1").get())return true;
+ return false;
+}
+function runTick(){
+ tickScheduled=false;
+ if(stopping)return;
+ interactions.sweep();controller.kick();dispatcher.refreshAdmissions();mainIngress?.kick();deliverProfileOutcome();void deliverNotices();
+ if(hasActiveWork()){
+  if(!activeTimer)activeTimer=setInterval(runTick,500);
+ }else if(activeTimer){
+  clearInterval(activeTimer);activeTimer=undefined;
+ }
+}
+scheduleTick=()=>{
+ if(stopping||tickScheduled)return;
+ tickScheduled=true;
+ setImmediate(runTick);
+};
+runTick();
 const recoveryTimer=setInterval(()=>void recoverReports(),30000),receiptTimer=setInterval(()=>void reconcileReceipts(),30000);recoveryTimer.unref();receiptTimer.unref();
 console.log(JSON.stringify({ready:true,socket,instance_id:instanceId}));
 releaseStartup();
 async function close(exitCode=0){
- if(stopping)return;stopping=true;clearInterval(timer);clearInterval(recoveryTimer);clearInterval(receiptTimer);server.close();
+ if(stopping)return;stopping=true;if(activeTimer)clearInterval(activeTimer);clearInterval(recoveryTimer);clearInterval(receiptTimer);server.close();
  const release=await activity.acquire('shutdown').catch(()=>()=>{});
  try{
   if(exitCode===PROFILE_SWITCH_EXIT_CODE)mainIngress?.notifyReloading();
   await googleLoginController?.close();
-  interactions.close();await teamRuntime.close();await mainIngress?.close();await dispatcher.close();await controller.close();await executor.close();session.dispose();if(existsSync(socket))unlinkSync(socket);
+  interactions.close();await teamRuntime.close();await mainIngress?.close();await dispatcher.close();await controller.close();await executor.close();if(existsSync(socket))unlinkSync(socket);
  }
  finally{release();await activity.close();}
  process.exit(exitCode);

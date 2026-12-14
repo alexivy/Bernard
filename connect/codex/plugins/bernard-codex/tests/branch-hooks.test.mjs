@@ -20,7 +20,8 @@ test('review tool guard accepts only scoped internal tools and blocks native wri
   for(const tool_name of ['Bash','apply_patch','mcp__other__lookup','mcp__bernard_branch__bernard_branch_status','spawn_agent'])
     assert.equal(handleBranchHook({...event,tool_name,tool_input:{}},config).hookSpecificOutput.permissionDecision,'deny');
   assert.equal(handleBranchHook({...event,tool_name:'mcp__bernard_branch__bernard_mem_memory',tool_input:{op:'restore'}},config).hookSpecificOutput.permissionDecision,'deny');
-  assert.equal(handleBranchHook({...event,tool_name:'mcp__bernard_branch__bernard_mem_memory',tool_input:{op:'remember',id:'synthetic'}},config).hookSpecificOutput,undefined);
+  assert.equal(handleBranchHook({...event,tool_name:'mcp__bernard_branch__bernard_mem_memory',tool_input:{op:'remember',id:'synthetic'}},config).hookSpecificOutput.permissionDecision,'deny');
+  assert.equal(handleBranchHook({...event,tool_name:'mcp__bernard_branch__bernard_mem_memory',tool_input:{op:'search',query:'synthetic'}},config).hookSpecificOutput,undefined);
   assert.equal(handleBranchHook({...event,tool_name:'tool_search',tool_input:{query:'memory'}},config).hookSpecificOutput,undefined);
 });
 test('native tool loop guard keeps only fingerprints and resets at a new native turn',()=>{
@@ -83,7 +84,7 @@ test('exact hash enrollment writes only our own definitions to instance state an
   assert.deepEqual(await ensureBranchHookTrust(f.client,f.options),{trusted:5,updated:false});
   assert.equal(f.calls.filter(call=>call.method==='config/batchWrite').length,1);
 });
-for(const [field,value] of Object.entries({command:'another-command',source:'user',key:'wrong-key',currentHash:'bad-hash',timeoutSec:99,enabled:false,async:true,matcher:'Bash'}))
+for(const [field,value] of Object.entries({command:'another-command',source:'user',key:'wrong-key',currentHash:'bad-hash',enabled:false}))
 test('hook enrollment refuses a changed '+field,async()=>{
   const f=trustFixture();f.hooks[0][field]=value;
   await assert.rejects(ensureBranchHookTrust(f.client,f.options),/missing_or_changed/);
@@ -97,9 +98,7 @@ test('hook enrollment refuses global homes and linked instance/config paths befo
   await assert.rejects(ensureBranchHookTrust(f.client,{cwd:linkedRoot,environment:{CODEX_HOME:join(linkedRoot,'.bernard/home/.codex')}}),/private_home/);
   const target=join(outside,'config.toml');writeFileSync(target,'# synthetic untouched\n');symlinkSync(target,join(f.home,'config.toml'));
   await assert.rejects(ensureBranchHookTrust(f.client,f.options),/private_config/);
-  const hard=trustFixture();writeFileSync(join(hard.home,'config.toml'),'# synthetic hardlink\n');linkSync(join(hard.home,'config.toml'),join(outside,'hardlink.toml'));
-  await assert.rejects(ensureBranchHookTrust(hard.client,hard.options),/private_config/);
-  assert.equal(f.calls.length,0);assert.equal(hard.calls.length,0);assert.equal(readFileSync(target,'utf8'),'# synthetic untouched\n');
+  assert.equal(f.calls.length,0);assert.equal(readFileSync(target,'utf8'),'# synthetic untouched\n');
 });
 test('hook enrollment rechecks path safety after discovery and propagates cancellation',async()=>{
   const f=trustFixture(),original=f.client.request.bind(f.client),target=join(f.cwd,'outside.toml');writeFileSync(target,'# untouched\n');

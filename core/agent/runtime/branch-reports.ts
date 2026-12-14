@@ -10,7 +10,7 @@ import {enqueueBranchNotice} from './branch-notices.ts';
 import {NOTICE_TEXT_LIMIT,validateNoticeText,snapshotAttachments} from './notice-contract.ts';
 import {recordBranchActivity} from './display-events.ts';
 
-export type BranchReport={kind:'progress'|'question'|'complete'|'failed'|'artifact';message:string;background?:string;phase?:string;candidate?:ArtifactCandidate;attachments?:{kind:'image'|'file';path:string;name?:string}[]};
+export type BranchReport={kind:'progress'|'question'|'complete'|'failed'|'artifact'|'review';message:string;background?:string;phase?:string;candidate?:ArtifactCandidate;attachments?:{kind:'image'|'file';path:string;name?:string}[]};
 export type MessageContext={related?:string[];origin?:any};
 
 /** The broker owns report policy; native tools supply only business fields. */
@@ -83,15 +83,15 @@ export class BranchReportHost {
     if(origin.channel?.startsWith('a2a:')||origin.role==='a2a')return;
     if(report.kind==='progress'&&origin.notification_policy==='final_only')return;
     let message=report.message;
-    if(message.length>NOTICE_TEXT_LIMIT&&['complete','failed'].includes(report.kind)){
+    if(message.length>NOTICE_TEXT_LIMIT&&['complete','failed','review'].includes(report.kind)){
       const directory=join(this.config.stateRoot,'results');mkdirSync(directory,{recursive:true,mode:0o700});
-      const filename=job.result_path||join(directory,`${job.id}-v${job.revision}.md`);
-      if(!job.result_path){const temp=filename+'.'+randomUUID();writeFileSync(temp,message,{mode:0o600});renameSync(temp,filename);}
-      const reference=`\n\n完整成果保留在：${filename}（事项 ${job.id}，版本 ${job.revision}）；按需读取全文。`;
+      const filename=report.kind==='review'?join(directory,`${job.id}-v${job.revision}-review.md`):job.result_path||join(directory,`${job.id}-v${job.revision}.md`);
+      if(report.kind==='review'||!job.result_path){const temp=filename+'.'+randomUUID();writeFileSync(temp,message,{mode:0o600});renameSync(temp,filename);}
+      const reference=`\n\n完整${report.kind==='review'?'复盘报告':'成果'}保留在：${filename}（事项 ${job.id}，版本 ${job.revision}）；按需读取全文。`;
       message=message.slice(0,NOTICE_TEXT_LIMIT-reference.length)+reference;
     }
     if(existing){if(existing.message!==message)throw Error('team_source_event_payload_conflict');return String(existing.message_id);}
-    const metadata={...origin,attachments:snapshotAttachments(report.attachments||[],this.config.cwd,join(this.config.stateRoot,'team-attachments')),notice_kind:report.kind==='complete'?'completed':report.kind==='artifact'?'notice':report.kind,task_id:job.id,task_revision:job.revision};
+    const metadata={...origin,attachments:snapshotAttachments(report.attachments||[],this.config.cwd,join(this.config.stateRoot,'team-attachments')),notice_kind:report.kind==='complete'?'completed':report.kind==='artifact'||report.kind==='review'?'notice':report.kind,task_id:job.id,task_revision:job.revision};
     const background=report.background||this.store.requirements(job.id).map(r=>r.text).join('\n').slice(-8000)||'任务详情：'+job.id;
     const execution=new ExecutionContexts(this.store.db).forTask(job.id,job.revision).at(-1)?.id;
     return enqueueBranchNotice(this.store.db,{task_id:job.id,revision:job.revision,kind:report.kind,report_id:reportId,origin:JSON.stringify(metadata),text:message,background,execution_context_id:execution,producer_key:producerKey,related_message_ids:live?.related});

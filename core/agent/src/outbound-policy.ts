@@ -1,6 +1,6 @@
 import type {ExtensionFactory} from '@earendil-works/pi-coding-agent';
 
-const platform='(?:feishu|lark|telegram|slack|discord|dingtalk|wecom|wechat|weixin|whatsapp|qq|qqbot|line|weibo|max|teams|matrix|mattermost|zulip)';
+const platform='(?:feishu|lark|telegram|slack|discord|dingtalk|wecom|wechat|weixin|whatsapp|qq|qqbot|weibo|teams|matrix|mattermost|zulip)';
 const mutation='(?:send|reply|post|publish|create|update|patch|delete|upload)';
 export function directMessageDelivery(name:string,input:unknown){
   const payload=JSON.stringify(input??{});

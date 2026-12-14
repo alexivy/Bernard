@@ -7,13 +7,13 @@ import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {ControlChannel,RESULT_BYTES} from './branch-process.ts';
 import {sessionPath,preflightSession} from './pi-session-budget.ts';
-import {NativeReceiptBatch,nativeFileVersion} from './team-receiver.ts';
+import {nativeFileVersion} from './team-receiver.ts';
 import type {BernardMemReviewHandle,BernardMemPreparedReview} from '../src/bernard-mem/index.ts';
 
 const socket=new Socket({fd:3,readable:true,writable:true});
 let serial=0,stopping=false,initialized=false,session:any,host:any,manager:any,pluginId:string|undefined;
 let init:any,pi:any,context:any,aborted=false,settled=false,businessReady=false,reviewStarted=false;
-let preparedReview:BernardMemPreparedReview|undefined,reviewTask:Promise<void>|undefined;
+let preparedReview:BernardMemPreparedReview|undefined,reviewTask:Promise<string|undefined>|undefined;
 const abort=new AbortController(),pending=new Map<number,{resolve:(x:any)=>void;reject:(e:Error)=>void}>();
 const channel=new ControlChannel(socket,frame=>{
  if(frame.type==='stop'){void stop();return;}
@@ -40,24 +40,6 @@ async function stop(){
 }
 process.on('SIGTERM',()=>void stop());process.on('SIGINT',()=>void stop());
 async function handle(op:string,data:any):Promise<any>{
- if(op==='evidence'){
-  if(initialized)throw Error('pi_child_already_initialized');initialized=true;
-  const file=sessionPath(data.file);if(!Array.isArray(data.deliveries)||data.deliveries.length>128||data.deliveries.some((d:any)=>d.target_session!==file))throw Error('pi_evidence_binding_invalid');
-  const batch=new NativeReceiptBatch(data.deliveries||[]);
-  const latest=batch.latestUser(file),receipts=(data.deliveries||[]).map((d:any)=>batch.inspect(d));
-  if(latest.version!==nativeFileVersion(file))throw Error('team_session_changed_during_scan');
-  let resultVerified=false;
-  if(typeof data.expectedResult==='string'){
-   preflightSession(file);
-   const {SessionManager}=await import('@earendil-works/pi-coding-agent');
-   const sm=SessionManager.open(file),messages=sm.buildSessionProjection().messages;
-   const last=messages.at(-1);
-   resultVerified=last?.role==='assistant'&&!['error','aborted'].includes(last.stopReason)&&last.content.every((b:any)=>b.type==='text'||b.type==='thinking')&&
-    last.content.filter((b:any)=>b.type==='text').map((b:any)=>b.text).join('').trim()===data.expectedResult;
-   if(latest.version!==nativeFileVersion(file))throw Error('team_session_changed_during_scan');
-  }
-  return {latest,receipts,resultVerified};
- }
  if(op==='initialize'){
   if(initialized)throw Error('pi_child_already_initialized');initialized=true;init=data;
   if(data.oldFile){const {legacyImageInspector,ImageBudget,imageLimits}=await import('./pi-image-budget.ts');const images=legacyImageInspector();let sessionId='';preflightSession(sessionPath(data.oldFile),entry=>{if(entry.type==='session'){if(typeof entry.id!=='string'||!/^[a-zA-Z0-9-]{1,128}$/.test(entry.id))throw Error('pi_session_header_invalid');sessionId=entry.id;}images.visit(entry);});if(!sessionId)throw Error('pi_session_header_invalid');new ImageBudget(join(data.oldFile,'..','image-assets',sessionId),imageLimits(),images.bytes());(globalThis as any)[Symbol.for('bernard.pi.legacy.image.bytes')]=images.bytes();init.oldVersion=nativeFileVersion(data.oldFile);}
@@ -105,7 +87,7 @@ async function handle(op:string,data:any):Promise<any>{
   if(!businessReady||reviewStarted||abort.signal.aborted)throw Error('pi_memory_review_not_ready');
   reviewStarted=true;
   if(!preparedReview)return {reviewed:false};
-  try{reviewTask=preparedReview.run(abort.signal);await reviewTask;return {reviewed:true};}
+  try{reviewTask=preparedReview.run(abort.signal);const report=await reviewTask;return {reviewed:true,...(report?{report}:{})};}
   catch{throw Error(abort.signal.aborted?'pi_memory_review_aborted':'pi_memory_review_failed');}
  }
  if(op==='run'){

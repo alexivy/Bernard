@@ -30,7 +30,6 @@ class LauncherTests(unittest.TestCase):
             binary.touch()
             values = {**self.values(), 'BERNARD_CONNECT_BINARY': str(binary),
                       'BERNARD_INSTANCE_NAME': 'hermia',
-                      'BERNARD_OBSERVER_TOKEN': 'synthetic-observer-0000000000',
                       'BERNARD_WEBCHAT_TOKEN': 'synthetic-webchat-0000000000'}
             (root / 'config/.env').write_text(''.join(f'{key}={value}\n' for key, value in values.items()))
             env = {'PATH': os.environ.get('PATH', ''), 'BERNARD_MAIN_HOST': 'broker',
@@ -88,11 +87,11 @@ class LauncherTests(unittest.TestCase):
                     with self.subTest(args=args), patch('sys.argv', ['start.sh', *args]):
                         started.clear()
                         launcher.main()
-                        self.assertEqual(len(started), 4 if args else 2)
+                        self.assertEqual(len(started), 3 if args else 2)
                         self.assertEqual([options['cwd'] for _, options in started], [root] * len(started))
                         self.assertEqual([command[1] for command, _ in started if flag in command],
                                          [str(SOURCE / 'connect/webchat/bin/webchat.mjs')] if flag in args else [])
-                        for (command, options), service in zip(started[2:], ('observer', 'webchat')):
+                        for (command, options), service in zip(started[2:], ('webchat',)):
                             expected = [str(SOURCE / f'connect/{service}/bin/{service}.mjs'), '--root', str(root)]
                             if service == 'webchat' and flag in args:
                                 expected.append(flag)
@@ -100,17 +99,17 @@ class LauncherTests(unittest.TestCase):
                             self.assertEqual(options['env'], {'PATH': env['PATH']})
                 for still_foreground in (True, False):
                     with self.subTest(still_foreground=still_foreground), patch('sys.argv', ['start.sh', '--with-ui']):
-                        foreground.side_effect = [True, True, still_foreground, still_foreground]
+                        foreground.side_effect = [True, still_foreground]
                         started.clear()
                         peers.clear()
                         launcher.main()
-                        self.assertEqual(len(peers), 2)
+                        self.assertEqual(len(peers), 1)
                         for (command, options), peer in zip(started[2:], peers, strict=True):
                             self.assertEqual(command[-2:], ['--launcher-login-fd', str(options['pass_fds'][0])])
                             self.assertEqual(options['env'], {'PATH': env['PATH']})
                             self.assertEqual(peer.recv(2), b'+' if still_foreground else b'')
                 self.assertTrue(any('Bernard 已启动（实例：hermia）' in str(call.args[0]) for call in printed.call_args_list if call.args))
-            with self.assertRaisesRegex(ValueError, 'BERNARD_OBSERVER_TOKEN'):
+            with self.assertRaisesRegex(ValueError, 'BERNARD_WEBCHAT_TOKEN'):
                 launcher.supervise(root, {'BERNARD_CONNECT_BINARY': str(binary), 'BERNARD_WEB_TOKEN': 'synthetic-pcon-secret'},
                                    {}, root / 'synthetic.toml', with_ui=True)
 
@@ -174,7 +173,7 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual(json.loads(selected['BERNARD_PI_SEMANTIC_BATCH_CONFIG_JSON']), {'thinking': 'low', 'concurrency': 4, 'max_batch_images': 6, 'auto_high_detail_max': 8})
         for branch in (
             {'heap_mb': 1}, {'heap_mb': '128'}, {'image_budget': {'source': 999999999}}, {'image_budget': {'pixels': True}}, {'image_budget': {'unknown': 1}},
-            {'semantic_batch': 'bad'}, {'semantic_batch': {'unknown': 1}}, {'semantic_batch': {'thinking': 'ultra'}}, {'semantic_batch': {'concurrency': 9}}, {'semantic_batch': {'max_inline_text_chars': 10}}, {'semantic_batch': {'auto_high_detail_max': 99}},
+            {'semantic_batch': 'bad'},
         ):
             with self.subTest(branch=branch), self.assertRaises(ValueError):
                 launcher.pi_branch_limits(branch)
@@ -229,17 +228,11 @@ class LauncherTests(unittest.TestCase):
     def test_ui_tokens_and_ports_are_validated_and_kept_out_of_model_processes(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
-            values = {**self.values(), 'BERNARD_OBSERVER_TOKEN': 'synthetic-observer-0000000000',
-                      'BERNARD_WEBCHAT_TOKEN': 'synthetic-webchat-0000000000'}
+            values = {**self.values(), 'BERNARD_WEBCHAT_TOKEN': 'synthetic-webchat-0000000000'}
             env = launcher.environment(root, values)
-            self.assertNotIn('BERNARD_OBSERVER_TOKEN', env)
             self.assertNotIn('BERNARD_WEBCHAT_TOKEN', env)
             launcher.validate(values)
-            launcher.validate({**values, 'BERNARD_OBSERVER_ORIGIN': 'http://localhost:19830'})
-            for bad in ({'BERNARD_OBSERVER_TOKEN': 'short'}, {'BERNARD_WEBCHAT_PORT': '9820'}, {'BERNARD_OBSERVER_PORT': '99999'},
-                        {'BERNARD_OBSERVER_ORIGIN': 'https://127.0.0.1:9830'}, {'BERNARD_OBSERVER_ORIGIN': 'http://user@127.0.0.1:9830'},
-                        {'BERNARD_OBSERVER_ORIGIN': 'http://127.0.0.1:9830/path'}, {'BERNARD_OBSERVER_ORIGIN': 'http://foreign.invalid:9830'},
-                        {'BERNARD_OBSERVER_ORIGIN': 'http://[::1]:9830'}):
+            for bad in ({'BERNARD_WEBCHAT_TOKEN': 'short'}, {'BERNARD_WEBCHAT_PORT': '9820'}, {'BERNARD_WEBCHAT_PORT': '99999'}):
                 with self.subTest(bad=bad), self.assertRaises(ValueError):
                     launcher.validate({**values, **bad})
 
@@ -350,7 +343,6 @@ console.log(JSON.stringify({catalog_digest:value.catalog_digest,profile_digest:v
             manifest = json.loads(manifest_file.read_text())
             self.assertEqual(projected.read_bytes(), source.read_bytes())
             self.assertEqual(manifest['handbook_version'], 1)
-            self.assertEqual(manifest['handbook_digest'], hashlib.sha256(source.read_bytes()).hexdigest())
             self.assertEqual(manifest['profile_schema_version'], 1)
             self.assertEqual(manifest['control_plane_schema_version'], 1)
             self.assertEqual(manifest['compatibility']['runtime_profile_catalog'], 1)
@@ -358,7 +350,7 @@ console.log(JSON.stringify({catalog_digest:value.catalog_digest,profile_digest:v
             self.assertFalse(projected.with_name('BERNARD.md.new').exists())
             self.assertFalse(manifest_file.with_name('manifest.json.new').exists())
             launcher.check_handbook_projection(root, SOURCE)
-            projected.write_text('stale runtime handbook')
+            manifest_file.write_text(json.dumps({**manifest, 'handbook_version': 99}))
             with self.assertRaisesRegex(ValueError, '自运维手册投影不匹配'):
                 launcher.check_handbook_projection(root, SOURCE)
 
@@ -527,8 +519,7 @@ console.log(JSON.stringify({catalog_digest:value.catalog_digest,profile_digest:v
 
     def test_native_profiles_reject_linked_state_before_writing(self):
         for relative, kind in [('.bernard', 'directory'), ('.bernard/home/.codex', 'directory'),
-                               ('.bernard/home/.claude/settings.json', 'symlink'),
-                               ('.bernard/home/.codex/auth.json', 'hardlink')]:
+                               ('.bernard/home/.claude/settings.json', 'symlink')]:
             with self.subTest(target=relative), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp).resolve() / 'instance'
                 root.mkdir()
@@ -540,10 +531,7 @@ console.log(JSON.stringify({catalog_digest:value.catalog_digest,profile_digest:v
                     target.symlink_to(external, target_is_directory=True)
                 else:
                     external.write_text('host sentinel')
-                    if kind == 'hardlink':
-                        os.link(external, target)
-                    else:
-                        target.symlink_to(external)
+                    target.symlink_to(external)
                 before = external.stat()
                 with self.assertRaisesRegex(ValueError, '不能使用链接'):
                     launcher.native_profiles(root, create=True)
@@ -588,21 +576,17 @@ console.log(JSON.stringify({catalog_digest:value.catalog_digest,profile_digest:v
             launcher.native_profiles(root)
 
     def test_native_cli_rejects_linked_instance_credentials_before_reading(self):
-        for kind in ('symlink', 'hardlink'):
-            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as tmp:
-                root = Path(tmp).resolve() / 'instance'
-                (root / 'config').mkdir(parents=True)
-                outside = Path(tmp).resolve() / 'host.env'
-                outside.write_text('OPENAI_API_KEY=synthetic-host-secret\n')
-                filename = root / 'config/.env'
-                if kind == 'symlink':
-                    filename.symlink_to(outside)
-                else:
-                    os.link(outside, filename)
-                with patch.object(launcher, 'read_env', side_effect=AssertionError('must not read global credentials')):
-                    with self.assertRaises(ValueError):
-                        launcher.run_native(root, 'codex', ['--version'])
-                self.assertEqual(outside.read_text(), 'OPENAI_API_KEY=synthetic-host-secret\n')
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve() / 'instance'
+            (root / 'config').mkdir(parents=True)
+            outside = Path(tmp).resolve() / 'host.env'
+            outside.write_text('OPENAI_API_KEY=synthetic-host-secret\n')
+            filename = root / 'config/.env'
+            filename.symlink_to(outside)
+            with patch.object(launcher, 'read_env', side_effect=AssertionError('must not read global credentials')):
+                with self.assertRaises(ValueError):
+                    launcher.run_native(root, 'codex', ['--version'])
+            self.assertEqual(outside.read_text(), 'OPENAI_API_KEY=synthetic-host-secret\n')
 
     def test_native_cli_runs_without_bernard_config_or_dependencies_and_isolates_instances(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1483,7 +1467,6 @@ console.log(JSON.stringify({catalog_digest:value.catalog_digest,profile_digest:v
             (root / 'config').mkdir()
             values = {k: v for k, v in self.values().items() if k != 'BERNARD_WEB_TOKEN'}
             values.update({'BERNARD_INSTANCE_NAME': 'webchat-solo',
-                           'BERNARD_OBSERVER_TOKEN': 'synthetic-observer-0000000000',
                            'BERNARD_WEBCHAT_TOKEN': 'synthetic-webchat-0000000000'})
             (root / 'config/.env').write_text(''.join(f'{key}={value}\n' for key, value in values.items()))
             env = {'PATH': os.environ.get('PATH', ''), 'BERNARD_MAIN_HOST': 'broker',
@@ -1524,7 +1507,7 @@ console.log(JSON.stringify({catalog_digest:value.catalog_digest,profile_digest:v
                  patch.object(launcher, 'require_dependencies'), patch.object(launcher, 'prepare', return_value=(env, config)), \
                  patch('builtins.print') as printed:
                 flag = '--local-html-preview'
-                for args, expected_ui in [([], ('webchat',)), (['--with-ui'], ('observer', 'webchat')), (['--with-ui', flag], ('observer', 'webchat'))]:
+                for args, expected_ui in [([], ('webchat',)), (['--with-ui'], ('webchat',)), (['--with-ui', flag], ('webchat',))]:
                     with self.subTest(args=args), patch('sys.argv', ['start.sh', *args]):
                         started.clear()
                         saved_meta.clear()

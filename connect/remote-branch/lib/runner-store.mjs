@@ -15,6 +15,8 @@ function boundedPayload(payload) {
     ...(payload?.error !== undefined ? { error: String(payload.error).slice(0, 4000) } : {}),
     ...(payload?.interaction_id !== undefined ? { interaction_id: String(payload.interaction_id) } : {}),
     ...(payload?.artifact_id !== undefined ? { artifact_id: String(payload.artifact_id) } : {}),
+    ...(payload?.delivery_key !== undefined ? { delivery_key: String(payload.delivery_key) } : {}),
+    ...(payload?.receipt !== undefined ? { receipt: payload.receipt } : {}),
     truncated: true,
   };
   return JSON.stringify(slim);
@@ -44,6 +46,7 @@ export class RunnerStore {
         status TEXT NOT NULL,
         pid_group INTEGER,
         session_id TEXT,
+        prior_option_keys TEXT NOT NULL DEFAULT '[]',
         result_text TEXT,
         error TEXT,
         created INTEGER NOT NULL,
@@ -89,11 +92,33 @@ export class RunnerStore {
         created INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS artifacts_by_work ON artifacts(work_id, created);
+      CREATE TABLE IF NOT EXISTS deliveries (
+        delivery_key TEXT PRIMARY KEY,
+        work_id TEXT NOT NULL,
+        parent_revision INTEGER NOT NULL,
+        text TEXT NOT NULL,
+        status TEXT NOT NULL,
+        receipt TEXT,
+        created INTEGER NOT NULL,
+        updated INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS deliveries_by_work ON deliveries(work_id, created);
     `);
+    const runCols = new Set(this.db.prepare('PRAGMA table_info(runs)').all().map(r => String(r.name)));
+    if (!runCols.has('prior_option_keys')) {
+      this.db.exec("ALTER TABLE runs ADD COLUMN prior_option_keys TEXT NOT NULL DEFAULT '[]'");
+    }
   }
 
   getRun(workId) {
-    return this.db.prepare('SELECT * FROM runs WHERE work_id=?').get(workId);
+    const row = this.db.prepare('SELECT * FROM runs WHERE work_id=?').get(workId);
+    if (!row) return undefined;
+    let priorOptionKeys = [];
+    try {
+      const parsed = JSON.parse(String(row.prior_option_keys || '[]'));
+      if (Array.isArray(parsed)) priorOptionKeys = parsed.map(String);
+    } catch {}
+    return { ...row, prior_option_keys: priorOptionKeys };
   }
 
   activeRunCount() {
@@ -107,14 +132,34 @@ export class RunnerStore {
 
   createRun(entry) {
     const now = Date.now();
+    const priorKeys = JSON.stringify([...new Set((entry.prior_option_keys || []).map(String))].sort());
     this.db.prepare(`
-      INSERT INTO runs(work_id,parent_instance_id,parent_task_id,parent_revision,executor,title,workspace_key,workspace_dir,output_dir,status,pid_group,session_id,result_text,error,created,updated,ended)
-      VALUES(?,?,?,?,?,?,?,?,?,'running',NULL,NULL,NULL,NULL,?,?,NULL)
+      INSERT INTO runs(work_id,parent_instance_id,parent_task_id,parent_revision,executor,title,workspace_key,workspace_dir,output_dir,status,pid_group,session_id,prior_option_keys,result_text,error,created,updated,ended)
+      VALUES(?,?,?,?,?,?,?,?,?,'running',NULL,NULL,?,NULL,NULL,?,?,NULL)
     `).run(
       entry.work_id, entry.parent_instance_id, entry.parent_task_id, entry.parent_revision,
-      entry.executor, entry.title, entry.workspace_key, entry.workspace_dir, entry.output_dir, now, now,
+      entry.executor, entry.title, entry.workspace_key, entry.workspace_dir, entry.output_dir,
+      priorKeys, now, now,
     );
     return this.getRun(entry.work_id);
+  }
+
+  resumeRun(entry) {
+    const workId = entry.work_id ?? entry.workId;
+    const parentRevision = Number(entry.parent_revision ?? entry.parentRevision);
+    const title = entry.title;
+    const outputDir = entry.output_dir ?? entry.outputDir;
+    const priorKeys = JSON.stringify([...new Set((entry.prior_option_keys ?? entry.priorOptionKeys ?? []).map(String))].sort());
+    const now = Date.now();
+    const res = this.db.prepare(`
+      UPDATE runs
+      SET parent_revision=?, title=?, output_dir=?, prior_option_keys=?,
+          status='running', pid_group=NULL, result_text=NULL, error=NULL, updated=?, ended=NULL
+      WHERE work_id=? AND status IN ('completed','failed','cancelled','interrupted')
+    `).run(parentRevision, title, outputDir, priorKeys, now, workId);
+    if (res.changes === 0) return undefined;
+    this.notify(workId);
+    return this.getRun(workId);
   }
 
   setPidGroup(workId, pidGroup) {
@@ -329,6 +374,67 @@ export class RunnerStore {
         size: Number(row.size),
         sha256: String(row.sha256),
         created: Number(row.created),
+      }));
+  }
+
+  getDelivery(deliveryKey) {
+    const row = this.db.prepare('SELECT * FROM deliveries WHERE delivery_key=?').get(deliveryKey);
+    if (!row) return undefined;
+    return {
+      delivery_key: String(row.delivery_key),
+      work_id: String(row.work_id),
+      parent_revision: Number(row.parent_revision),
+      text: String(row.text),
+      status: String(row.status),
+      receipt: parse(row.receipt) ?? null,
+      created: Number(row.created),
+      updated: Number(row.updated),
+    };
+  }
+
+  recordDeliveryAccepted(entry) {
+    const deliveryKey = String(entry.delivery_key ?? entry.deliveryKey);
+    const workId = String(entry.work_id ?? entry.workId);
+    const parentRevision = Number(entry.parent_revision ?? entry.parentRevision);
+    const text = String(entry.text ?? '');
+    const now = Date.now();
+    this.db.prepare(`
+      INSERT INTO deliveries(delivery_key,work_id,parent_revision,text,status,receipt,created,updated)
+      VALUES(?,?,?,?,'accepted',NULL,?,?)
+    `).run(deliveryKey, workId, parentRevision, text, now, now);
+    return this.getDelivery(deliveryKey);
+  }
+
+  markDeliveryDelivered(deliveryKey, receipt) {
+    const now = Date.now();
+    const res = this.db.prepare(`
+      UPDATE deliveries SET status='delivered',receipt=?,updated=? WHERE delivery_key=?
+    `).run(JSON.stringify(receipt), now, deliveryKey);
+    if (res.changes > 0) {
+      const row = this.getDelivery(deliveryKey);
+      if (row) this.notify(row.work_id);
+      return row;
+    }
+    return undefined;
+  }
+
+  deleteDelivery(deliveryKey) {
+    const res = this.db.prepare('DELETE FROM deliveries WHERE delivery_key=?').run(deliveryKey);
+    return res.changes > 0;
+  }
+
+  listDeliveries(workId) {
+    return this.db.prepare('SELECT * FROM deliveries WHERE work_id=? ORDER BY created ASC')
+      .all(workId)
+      .map(row => ({
+        delivery_key: String(row.delivery_key),
+        work_id: String(row.work_id),
+        parent_revision: Number(row.parent_revision),
+        text: String(row.text),
+        status: String(row.status),
+        receipt: parse(row.receipt) ?? null,
+        created: Number(row.created),
+        updated: Number(row.updated),
       }));
   }
 

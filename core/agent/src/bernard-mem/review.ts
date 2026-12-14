@@ -2,11 +2,12 @@ import {
   createAgentSession,DefaultResourceLoader,ModelRuntime,SessionManager,SettingsManager,getAgentDir,
   type AgentSession,type ExtensionAPI,type ExtensionContext,type ToolDefinition,type SessionEntry,
 } from '@earendil-works/pi-coding-agent';
-import {lstatSync,mkdirSync,readFileSync,mkdtempSync,writeFileSync,rmSync,realpathSync} from 'node:fs';
+import {existsSync,readFileSync,mkdtempSync,writeFileSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
-import {join,resolve,dirname,basename} from 'node:path';
+import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {MemoryStore,reviewToolWrite,dispatch} from '@bernard/mem';
+import {MemoryStore,READ_ONLY_MEMORY_OPS,readonlyToolCatalog,dispatch} from '@bernard/mem';
+import {Type} from 'typebox';
 import type {BernardMemConfig} from './config.ts';
 import {promptFile} from '../prompt-files.ts';
 import {installExternalToolErrors,safeErrorText,toolFailure} from '../tool-errors.ts';
@@ -15,6 +16,13 @@ export {reviewToolWrite} from '@bernard/mem';
 
 export const MEMORY_REVIEW_PROMPT=promptFile('common/memory-review.md');
 const READ_TOOLS=['read','grep','find','ls'];
+const REVIEW_REPORT_LIMIT=32*1024;
+export function normalizeReviewReport(value:unknown):string|undefined{
+  if(typeof value!=='string')return undefined;
+  const trimmed=value.trim();
+  if(!trimmed||/^NO_REVIEW_CANDIDATES\b/i.test(trimmed))return undefined;
+  return trimmed.length>REVIEW_REPORT_LIMIT?trimmed.slice(0,REVIEW_REPORT_LIMIT)+'\n…[复盘报告已截短]':trimmed;
+}
 
 /** Copies are deliberately owned by a new manager: native compaction must never
  * append to the branch, share mutable messages, or rotate its persisted session. */
@@ -33,10 +41,6 @@ function snapshotEntries(context:ExtensionContext){
   return entries;
 }
 export function reviewSnapshot(context:ExtensionContext){return SessionManager.inMemory(context.cwd,undefined,snapshotEntries(context));}
-function freeze<T>(value:T):T{
-  if(value&&typeof value==='object'){for(const child of Object.values(value))freeze(child);Object.freeze(value);}
-  return value;
-}
 // Provider registrations may contain public stream/OAuth callbacks. Copy their
 // data without resolving credentials or cloning callbacks into another context.
 function configurationCopy<T>(value:T):T{
@@ -51,19 +55,8 @@ export type PreparedMemoryReview={sessionId:string;error?:unknown;snapshot?:{
   settings:ReturnType<ExtensionAPI['getSettings']>;thinkingLevel:ReturnType<ExtensionAPI['getThinkingLevel']>;systemPrompt:string;
 }};
 
-function toolDirectory(config:BernardMemConfig){
-  // Reusable-tool writes require an explicit launcher-owned tools directory.
-  if(!config.toolsRoot)return;
-  const parent=dirname(resolve(config.toolsRoot));
-  if(lstatSync(parent).isSymbolicLink())throw Error('memory_review_tool_directory_invalid');
-  const directory=join(realpathSync(parent),basename(config.toolsRoot));
-  try{const stat=lstatSync(directory);if(stat.isSymbolicLink()||!stat.isDirectory())throw Error('memory_review_tool_directory_invalid');}
-  catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;mkdirSync(directory,{mode:0o700});}
-  return directory;
-}
-
 export class MemoryReview {
-  private active?:Promise<void>;
+  private active?:Promise<string|undefined>;
   private aborter?:AbortController;
   private closed=false;
   private state:'idle'|'running'|'completed'|'aborted'|'failed'='idle';
@@ -73,7 +66,10 @@ export class MemoryReview {
   private config:BernardMemConfig;
   private knowledgeTool:Omit<ToolDefinition,'execute'>;
   constructor(config:BernardMemConfig,knowledgeTool:ToolDefinition){
-    this.config=config;const {execute:_execute,...definition}=knowledgeTool;this.knowledgeTool=definition;
+    this.config=config;
+    const ro=readonlyToolCatalog[0];
+    const {execute:_execute,...definition}=knowledgeTool;
+    this.knowledgeTool={...definition,name:ro.name,description:ro.description,parameters:Type.Unsafe<Record<string,unknown>>(ro.inputSchema),annotations:ro.annotations};
   }
   get status(){return {state:this.state,...(this.lastError?{last_error:this.lastError}:{})};}
   // Local copies only: no store open, loader/runtime creation, or auth lookup
@@ -81,47 +77,49 @@ export class MemoryReview {
   prepare(pi:ExtensionAPI,context:ExtensionContext):PreparedMemoryReview{
     const sessionId=context.sessionManager.getSessionId();
     try{
-      const model=freeze(structuredClone(context.model)),agentDir=getAgentDir();
+      const model=structuredClone(context.model),agentDir=getAgentDir();
       let profile:Record<string,unknown>|undefined;
       try{
         const local=JSON.parse(readFileSync(join(agentDir,'models.json'),'utf8'));
         if(model&&local.providers?.[model.provider])profile={providers:{[model.provider]:local.providers[model.provider]}};
       }catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;}
-      return Object.freeze({sessionId,snapshot:Object.freeze({cwd:context.cwd,agentDir,entries:freeze(snapshotEntries(context)),model,profile:freeze(profile),
-        registered:model?freeze(configurationCopy(context.modelRegistry.getRegisteredProviderConfig(model.provider))):undefined,
-        nativeProvider:model?freeze(configurationCopy(context.modelRegistry.getRegisteredNativeProvider(model.provider))):undefined,
-        settings:freeze(structuredClone(pi.getSettings())),thinkingLevel:context.thinkingLevel??pi.getThinkingLevel(),systemPrompt:context.getSystemPrompt()})});}
-    catch(error){return Object.freeze({sessionId,error});}
+      return {sessionId,snapshot:{cwd:context.cwd,agentDir,entries:snapshotEntries(context),model,profile,
+        registered:model?configurationCopy(context.modelRegistry.getRegisteredProviderConfig(model.provider)):undefined,
+        nativeProvider:model?configurationCopy(context.modelRegistry.getRegisteredNativeProvider(model.provider)):undefined,
+        settings:structuredClone(pi.getSettings()),thinkingLevel:context.thinkingLevel??pi.getThinkingLevel(),systemPrompt:context.getSystemPrompt()}};}
+    catch(error){return {sessionId,error};}
   }
-  async run(prepared:PreparedMemoryReview,signal:AbortSignal){
+  async run(prepared:PreparedMemoryReview,signal:AbortSignal):Promise<string|undefined>{
     if(this.closed)throw Error('memory_review_closed');
     if(this.active)return this.active;
     const task=this.execute(prepared,signal);this.active=task;
-    try{await task;}finally{if(this.active===task)this.active=undefined;}
+    try{return await task;}finally{if(this.active===task)this.active=undefined;}
   }
   async close(){
     this.closed=true;this.aborter?.abort();await this.active?.catch(()=>{});
     this.store?.close();this.store=undefined;
     if(this.modelDir){rmSync(this.modelDir,{recursive:true,force:true});this.modelDir=undefined;}
   }
-  private async execute(prepared:PreparedMemoryReview,parentSignal:AbortSignal){
+  private async execute(prepared:PreparedMemoryReview,parentSignal:AbortSignal):Promise<string|undefined>{
     const aborter=new AbortController();this.aborter=aborter;
     const cancel=()=>aborter.abort();
     parentSignal?.addEventListener('abort',cancel,{once:true});
     if(parentSignal?.aborted)cancel();
-    let session:AgentSession|undefined,compactions=0,calls=0,cancellation:Promise<void>|undefined;
+    let session:AgentSession|undefined,cancellation:Promise<void>|undefined;
     const stop=()=>{cancellation??=session?.abort().catch(()=>{});};
     aborter.signal.addEventListener('abort',stop,{once:true});
     this.state='running';this.lastError=undefined;
     try{
-      this.store=MemoryStore.open(this.config.root,{mode:'read-write',create:true});
+      if(existsSync(join(this.config.root,'memory.sqlite'))){
+        this.store=MemoryStore.open(this.config.root,{mode:'read-only',create:false});
+      }
       aborter.signal.throwIfAborted();
       if(prepared.error)throw prepared.error;
       const source=prepared.snapshot;if(!source)throw Error('memory_review_not_prepared');
       const model=source.model;if(!model)throw Error('memory_review_model_unavailable');
       // Only the isolated manager is mutable. The handed-off business projection
       // stays frozen even if native review compaction rewrites its own history.
-      const snapshot=SessionManager.inMemory(source.cwd,undefined,structuredClone(source.entries)),directory=toolDirectory(this.config);
+      const snapshot=SessionManager.inMemory(source.cwd,undefined,structuredClone(source.entries));
       // All runtime/auth setup is post-handoff. A private models file retains
       // profile model headers/OAuth semantics without reopening mutable config
       // or holding the original session's ModelRegistry alive.
@@ -139,7 +137,7 @@ export class MemoryReview {
       }
       const effective=structuredClone(source.settings);
       const settings=SettingsManager.inMemory({...effective,cacheWarming:'off',compaction:{...effective.compaction,enabled:true}});
-      const tools=[...READ_TOOLS,...(directory?['write','edit']:[]),this.knowledgeTool.name];
+      const tools=[...READ_TOOLS,this.knowledgeTool.name];
       const loader=new DefaultResourceLoader({cwd:source.cwd,agentDir:source.agentDir,settingsManager:settings,noExtensions:true,noContextFiles:true,
         // Keep the review's role in its own system prompt across native compaction.
         noSkills:true,noPromptTemplates:true,noThemes:true,systemPrompt:source.systemPrompt+'\n\n'+MEMORY_REVIEW_PROMPT,
@@ -148,13 +146,8 @@ export class MemoryReview {
           installExternalToolErrors(reviewPi);
           reviewPi.on('tool_call',event=>{
             const input=event.input as Record<string,unknown>;
-            if(!tools.includes(event.toolName)||event.toolName===this.knowledgeTool.name&&['restore','delete','delete_topic','replace_topic'].includes(String(input.op)))
-              return {block:true,reason:'内部复盘仅允许检索、保存知识和已验证工具，不执行恢复或删除/替换维护操作。'};
-            if(['write','edit'].includes(event.toolName)){
-              if(!directory||!reviewToolWrite(directory,source.cwd,input.path))
-                return {block:true,reason:'复盘文件写入只能位于指定工具目录，且不能经过符号链接。'};
-              mkdirSync(directory,{recursive:true,mode:0o700});
-            }
+            if(!tools.includes(event.toolName)||event.toolName===this.knowledgeTool.name&&!(READ_ONLY_MEMORY_OPS as readonly string[]).includes(String(input.op)))
+              return {block:true,reason:'内部只读复盘仅允许检索共享记忆与只读文件，不直接写入记忆库或磁盘；请把候选结论写入复盘报告交由 main 处理。'};
           });
         }]});
       await loader.reload();
@@ -163,27 +156,33 @@ export class MemoryReview {
       ({session}=await createAgentSession({cwd:source.cwd,modelRuntime:runtime,model:{...model},
         thinkingLevel:source.thinkingLevel,settingsManager:settings,sessionManager:snapshot,
         resourceLoader:loader,tools,customTools:[{...this.knowledgeTool,
-          // Bind directly to the capsule's store, never to the original
+          // Bind directly to the capsule's read-only store, never to the original
           // extension context (which upstream may already have shut down).
           execute:async(id,raw,signal,_update,context)=>{const params=raw as Record<string,unknown>;try{
             const manager=context.sessionManager,sessionId=manager.getSessionId();
             const turn=[...manager.getBranch()].reverse().find(entry=>entry.type==='message'&&entry.message.role==='user')?.id;
-            const value=await dispatch(this.store!,this.knowledgeTool.name,params,{actor:'ai',client:'pi',session:sessionId,turn,
+            if(!this.store&&existsSync(join(this.config.root,'memory.sqlite'))){
+              this.store=MemoryStore.open(this.config.root,{mode:'read-only',create:false});
+            }
+            if(!this.store){
+              const op=String(params.op||'');
+              if(op==='topics')return {content:[{type:'text',text:JSON.stringify({topics:[],observation:{recorded:false,reason:'not_initialized'}})}],details:{}};
+              if(op==='search')return {content:[{type:'text',text:JSON.stringify({total:0,documents:[],next_offset:null,observation:{recorded:false,reason:'not_initialized'}})}],details:{}};
+              throw Error('记忆库尚未初始化。');
+            }
+            const value=await dispatch(this.store,this.knowledgeTool.name,params,{actor:'ai',client:'pi',session:sessionId,turn,mode:'read-only',
               requestId:`pi:${sessionId}:${id}`,signal});
             return {content:[{type:'text',text:JSON.stringify(value)}],details:{}};
           }catch(error){return toolFailure(error,{tool:this.knowledgeTool.name,op:typeof params.op==='string'?params.op:undefined});}}}]}));
       await session.bindExtensions({mode:'json'});
-      session.subscribe(event=>{
-        if(event.type==='compaction_end'&&event.result)compactions++;
-        if(event.type==='message_end'&&event.message.role==='assistant')calls++;
-      });
       aborter.signal.throwIfAborted();
-      await session.prompt('[BERNARD_MEMORY_REVIEW]\n请按内部知识复盘规则审查以上资料。\n知识根：'+this.config.root+
-        '\n'+(directory?'已验证复用工具目录：'+directory:'本实例未配置复用工具目录，不写脚本或模板。'),{expandPromptTemplates:false});
+      await session.prompt('[BERNARD_MEMORY_REVIEW]\n请按内部只读复盘规则审查以上资料，并输出面向 main 的精炼复盘/总结/记忆候选报告（若无可沉淀候选，仅回复 NO_REVIEW_CANDIDATES）。\n共享记忆根（只读）：'+this.config.root,{expandPromptTemplates:false});
       aborter.signal.throwIfAborted();
       const last=[...session.messages].reverse().find(message=>message.role==='assistant');
       if(last?.role!=='assistant'||last.stopReason!=='stop')throw Error('memory_review_incomplete');
+      const reportText=normalizeReviewReport(session.getLastAssistantText());
       this.state='completed';
+      return reportText;
     }catch(error){
       this.state=aborter.signal.aborted?'aborted':'failed';
       if(this.state==='failed')this.lastError=safeErrorText(error);
@@ -194,8 +193,6 @@ export class MemoryReview {
       parentSignal?.removeEventListener('abort',cancel);
       aborter.signal.removeEventListener('abort',stop);
       this.aborter=undefined;
-      // Diagnostics contain no prompt, model output, credentials, or tool bodies.
-      try{this.store?.metric({kind:'memory_review',session:prepared.sessionId,state:this.state,calls,compactions});}catch{/* Best-effort diagnostics must not fail the branch. */}
     }
   }
 }

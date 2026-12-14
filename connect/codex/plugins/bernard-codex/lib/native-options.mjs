@@ -25,21 +25,13 @@ export function validateCodexTaskNativeOptions(value={}){
   return validateCodexNativeOptions(value);
 }
 /** Only the instance owner can authorize task-level permission selection. */
-export function validateNativeOptionTransition(nextOptions,context={}){
-  const next=validateCodexNativeOptions(nextOptions);
-  if(context.hasSession){
-    if(['sandbox','approvalPolicy'].some(key=>context.priorOptionKeys?.includes(key)&&!Object.hasOwn(next,key)))
-      throw Error('codex_task_permission_selection_required');
-  }
-  return next;
-}
-export function resolveNativeOptions(hostOptions={},taskOptions={},context={}){
+export function resolveNativeOptions(hostOptions={},taskOptions={}){
   const host=validateCodexNativeOptions(hostOptions),task=validateCodexTaskNativeOptions(taskOptions);
   for(const key of ['sandbox','approvalPolicy'])if(Object.hasOwn(task,key)&&
     (!Object.hasOwn(host,key)||!isDeepStrictEqual(task[key],host[key]))&&host.allowTaskPermissionOverrides!==true)
       throw Error('codex_task_permission_capability_required');
-  return validateNativeOptionTransition(Object.fromEntries(nativeKeys.filter(key=>Object.hasOwn(task,key)||Object.hasOwn(host,key))
-    .map(key=>[key,Object.hasOwn(task,key)?task[key]:host[key]])),context);
+  return validateCodexNativeOptions(Object.fromEntries(nativeKeys.filter(key=>Object.hasOwn(task,key)||Object.hasOwn(host,key))
+    .map(key=>[key,Object.hasOwn(task,key)?task[key]:host[key]])));
 }
 export function codexThreadOptions(options){
   const value=validateCodexNativeOptions(options),result={};
@@ -52,5 +44,5 @@ export function codexTurnOptions(options,native){
   return {collaborationMode:{mode:value.collaborationMode,settings:{model:native.model,developer_instructions:null,
     ...(native.reasoningEffort!==undefined&&native.reasoningEffort!==null?{reasoning_effort:native.reasoningEffort}:{})}}};
 }
-export const taskNativeOptionsDescription='任务native_options支持collaborationMode:"plan"|"default"、sandbox:"read-only"|"workspace-write"|"danger-full-access"及原生approvalPolicy；sandbox/approvalPolicy改变实例显式默认或实例未显式选值时，需要实例allowTaskPermissionOverrides:true，任务不能设置该宿主开关。已有原生会话曾显式选过的权限维度，后续版本须继续显式选值，不能省略以继承旧权限。';
+export const taskNativeOptionsDescription='任务native_options支持collaborationMode:"plan"|"default"、sandbox:"read-only"|"workspace-write"|"danger-full-access"及原生approvalPolicy；sandbox/approvalPolicy改变实例显式默认或实例未显式选值时，需要实例allowTaskPermissionOverrides:true，任务不能设置该宿主开关。';
 export {validateCodexNativeOptions as validateNativeOptions,validateCodexTaskNativeOptions as validateTaskNativeOptions};

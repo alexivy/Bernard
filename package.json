@@ -9,7 +9,8 @@
   "workspaces": [
     "core/agent",
     "core/bernard-mem",
-    "connect/webchat"
+    "connect/webchat",
+    "connect/remote-branch-mcp"
   ],
   "dependencies": {
     "@anthropic-ai/claude-agent-sdk": "0.3.346",
@@ -31,20 +32,19 @@
     "test:agent-interaction": "node core/agent/tests/run-main-steer-isolated.mjs core/agent/tests/main-parent-final.integration.mjs core/agent/tests/main-parent-commentary.integration.mjs core/agent/tests/bernard-branch-instances.integration.mjs",
     "test:branch-instances": "node --experimental-strip-types --test core/agent/tests/branch-instance-protocol.test.ts core/agent/tests/bernard-branch-instances.integration.mjs",
     "check:webchat": "npm run check --workspace connect/webchat",
-    "observer": "node connect/observer/bin/observer.mjs",
-    "test:observer": "node --test connect/observer/tests/*.test.mjs",
-    "test:observer-native": "BERNARD_TEST_OBSERVER_CODEX=1 node --experimental-strip-types --test connect/observer/tests/native-readers.integration.mjs",
     "test:claude-branch": "node --experimental-strip-types --test connect/claude-code/tests/*.test.mjs",
     "test:claude-native": "BERNARD_TEST_CLAUDE_PROTOCOL=1 node --experimental-strip-types --test connect/claude-code/tests/*.integration.mjs",
     "test:agy-branch": "node --experimental-strip-types --test connect/antigravity-cli/tests/*.test.mjs",
     "test:agy-native": "BERNARD_TEST_AGY_PROTOCOL=1 node --experimental-strip-types --test connect/antigravity-cli/tests/*.integration.mjs",
     "test:remote-branch": "node --experimental-strip-types --test connect/remote-branch/tests/*.test.mjs",
+    "build:remote-branch-mcp": "npm run build --workspace @bernard/remote-branch-mcp",
+    "test:remote-branch-mcp": "npm run test --workspace @bernard/remote-branch-mcp",
     "test:llm-proxy": "node --experimental-strip-types --test core/dependencies/tests/llm-proxy.test.mjs",
     "test:pi-connect": "BERNARD_TEST_ORIGINAL_CONNECT=1 node --experimental-strip-types --test core/agent/tests/main-service.integration.mjs core/agent/tests/pi-connect-web.integration.mjs",
     "test:main-service": "node --experimental-strip-types --test core/agent/tests/main-ingress.test.ts core/agent/tests/google-login.test.ts core/agent/tests/main-pi.test.ts core/agent/tests/main-adoption.test.ts core/agent/tests/main-service.integration.mjs core/agent/tests/schedule-main.integration.mjs",
     "build:memory": "npm run build --workspace @bernard/mem",
     "test:memory": "npm run test --workspace @bernard/mem",
-    "check": "npm run build:memory && npm run check --workspace core/agent",
+    "check": "npm run build:memory && npm run build:remote-branch-mcp && npm run check --workspace core/agent",
     "test:launcher": "python3 -B -m unittest discover -s core/launcher/tests -p 'test_*.py'",
     "test:guard": "node --experimental-strip-types --test core/pi-guard/guard.test.mjs core/dependencies/tests/*.test.ts core/agent/tests/subagent-package.test.ts"
   }
