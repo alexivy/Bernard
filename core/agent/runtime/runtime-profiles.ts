@@ -132,9 +132,9 @@ export function resolveRemoteRuntimeSnapshot(request:RuntimeRequest,executorId:s
  const inner=match[1],raw=validateRuntimeRequest(request);
  const selectedProfileId=raw.profile??null;
  const model=raw.model||'';
- if(!selectedProfileId&&!model)invalid('runtime_model_required');
- const reasoning=selectedProfileId?{}:oneOffReasoning(inner,raw.reasoning_level);
- const native=selectedProfileId?{}:nativeReasoning(inner,reasoning);
+ if(!selectedProfileId&&!model&&raw.reasoning_level===undefined)invalid('runtime_model_required');
+ const reasoning=selectedProfileId||raw.reasoning_level===undefined?{}:oneOffReasoning(inner,raw.reasoning_level);
+ const native=selectedProfileId||raw.reasoning_level===undefined?{}:nativeReasoning(inner,reasoning);
  const source=selectedProfileId?['remote-profile:'+selectedProfileId]:['remote-one-off'];
  const body={
   executor:executorId,connection_ref:'remote:'+inner,requested:raw,
@@ -144,7 +144,7 @@ export function resolveRemoteRuntimeSnapshot(request:RuntimeRequest,executorId:s
   profile_id:selectedProfileId,profile_digest:null,
   binding_revision:context.binding_revision??null,operation_revision:context.operation_revision??null,
   adapter:{id:executorId,version:context.adapter_version??'v1'},
-  capability_summary:{model_override:true,reasoning_override:!selectedProfileId,permission_effect:'none' as const},
+  capability_summary:{model_override:Boolean(model||selectedProfileId),reasoning_override:raw.reasoning_level!==undefined,permission_effect:'none' as const},
   source_chain:source,
  };
  return deepFreeze({...body,snapshot_digest:canonicalDigest(body)});

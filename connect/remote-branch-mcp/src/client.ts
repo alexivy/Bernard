@@ -24,6 +24,7 @@ import {
   RemoteRpcError,
   RemoteRpcInvoker,
   RemoteRunnerEntry,
+  RemoteRuntimePolicy,
   RemoteSteerResult,
   RemoteSubmitResult,
   RemoteWorkEvent,
@@ -64,6 +65,7 @@ export interface RunnerSummary {
   configured_workspaces: string[];
   workspaces?: string[];
   max_concurrent?: number;
+  runtime_policy?: Record<string, RemoteRuntimePolicy>;
   capabilities?: RemoteCapabilities;
   no_main?: boolean;
   version?: number;
@@ -432,6 +434,7 @@ export class RemoteBranchClient {
             configured_workspaces: runner.workspaces,
             workspaces: Array.isArray(data.workspaces) ? data.workspaces : [],
             max_concurrent: data.max_concurrent,
+            ...(data.runtime_policy && Object.keys(data.runtime_policy).length ? { runtime_policy: data.runtime_policy } : {}),
             capabilities: data.capabilities,
             no_main: data.no_main,
             version: data.version,

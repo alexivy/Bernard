@@ -1070,7 +1070,7 @@ def remote_runners_config(root, profile=None):
         raise ValueError('config/remote-runners.json 最多声明 64 个远端 runner')
     allowed_fields = {
         'id', 'enabled', 'description', 'url', 'auth_token', 'auth_token_env', 'auth_token_file',
-        'executors', 'workspaces', 'max_inflight', 'memory_read',
+        'executors', 'workspaces', 'max_inflight', 'memory_read', 'review',
     }
     seen_ids = set()
     normalized = []
@@ -1124,14 +1124,20 @@ def remote_runners_config(root, profile=None):
         memory_read = item.get('memory_read', False)
         if type(memory_read) is not bool:
             raise ValueError(f'config/remote-runners.json runner {rid} 的 memory_read 必须为布尔值')
-        normalized.append({
+        review = item.get('review')
+        if review is not None and type(review) is not bool:
+            raise ValueError(f'config/remote-runners.json runner {rid} 的 review 必须为布尔值')
+        entry = {
             'id': rid, 'enabled': enabled, 'description': desc.strip(),
             'url': raw_url.strip().rstrip('/'), **auth_entry,
             'executors': list(dict.fromkeys(executors)),
             'workspaces': list(dict.fromkeys(workspaces)),
             'max_inflight': max_inflight,
             'memory_read': memory_read,
-        })
+        }
+        if review is not None:
+            entry['review'] = review
+        normalized.append(entry)
     return {'runners': normalized}
 
 

@@ -20,6 +20,10 @@ export const MAX_MEM_QUERY_RESPONSE_BYTES = 1 * 1024 * 1024;
 export const REMOTE_EXECUTOR_TYPES = Object.freeze(['codex-cli', 'claude-code', 'antigravity-cli', 'pi-subagents-sdk']);
 export const PHASE1_SUPPORTED_EXECUTORS = Object.freeze(['codex-cli', 'antigravity-cli']);
 export const SUPPORTED_REMOTE_EXECUTORS = PHASE1_SUPPORTED_EXECUTORS;
+export const REMOTE_REASONING_LEVELS = Object.freeze({
+  'antigravity-cli': Object.freeze(['low', 'medium', 'high', 'xhigh', 'max']),
+  'codex-cli': Object.freeze(['minimal', 'low', 'medium', 'high', 'xhigh']),
+});
 export const RUNNER_ID_RE = /^[a-z][a-z0-9_-]{0,63}$/;
 export const WORKSPACE_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
@@ -113,7 +117,7 @@ export function validateRemoteRunnersConfig(raw) {
   const seenIds = new Set();
   const allowed = new Set([
     'id', 'enabled', 'description', 'url', 'auth_token', 'auth_token_env', 'auth_token_file',
-    'executors', 'workspaces', 'max_inflight', 'memory_read',
+    'executors', 'workspaces', 'max_inflight', 'memory_read', 'review',
   ]);
   return raw.runners.map(item => {
     if (!isObj(item) || Object.keys(item).some(k => !allowed.has(k))) throw Error('remote_runner_entry_invalid');
@@ -157,6 +161,9 @@ export function validateRemoteRunnersConfig(raw) {
     if (item.memory_read !== undefined && typeof item.memory_read !== 'boolean') {
       throw Error('remote_runner_memory_read_invalid');
     }
+    if (item.review !== undefined && typeof item.review !== 'boolean') {
+      throw Error('remote_runner_review_invalid');
+    }
     const memory_read = item.memory_read === true;
     return {
       id,
@@ -170,6 +177,7 @@ export function validateRemoteRunnersConfig(raw) {
       workspaces,
       max_inflight,
       memory_read,
+      ...(item.review !== undefined ? { review: item.review } : {}),
     };
   });
 }
@@ -193,6 +201,153 @@ export function resolveRunnerAuthToken(entry, env = process.env) {
     throw Error('remote_runner_auth_token_missing:' + entry.id);
   }
   return value;
+}
+
+export function validateRunnerRuntimePolicy(raw, executor) {
+  const prefix = executor === 'antigravity-cli' ? 'antigravity' : executor === 'codex-cli' ? 'codex' : null;
+  if (!prefix) throw Error('runner_runtime_policy_executor_unsupported');
+  if (!isObj(raw)) throw Error(`runner_${prefix}_runtime_policy_invalid`);
+  const allowed = new Set(['default_model', 'allowed_models', 'default_reasoning_level', 'allowed_reasoning_levels']);
+  if (Object.keys(raw).some(k => !allowed.has(k))) {
+    throw Error(`runner_${prefix}_runtime_policy_unknown_field`);
+  }
+  const validLevels = REMOTE_REASONING_LEVELS[executor];
+  const policy = {};
+
+  if (raw.default_model !== undefined) {
+    if (typeof raw.default_model !== 'string' || !raw.default_model.trim() || raw.default_model.trim().length > 256 || /[\0\r\n]/.test(raw.default_model)) {
+      throw Error(`runner_${prefix}_runtime_policy_default_model_invalid`);
+    }
+    policy.default_model = raw.default_model.trim();
+  }
+
+  if (raw.allowed_models !== undefined) {
+    if (!Array.isArray(raw.allowed_models) || !raw.allowed_models.length || raw.allowed_models.length > 64) {
+      throw Error(`runner_${prefix}_runtime_policy_allowed_models_invalid`);
+    }
+    const models = [];
+    const seen = new Set();
+    for (const item of raw.allowed_models) {
+      if (typeof item !== 'string' || !item.trim() || item.trim().length > 256 || /[\0\r\n]/.test(item)) {
+        throw Error(`runner_${prefix}_runtime_policy_allowed_models_invalid`);
+      }
+      const trimmed = item.trim();
+      if (!seen.has(trimmed)) {
+        seen.add(trimmed);
+        models.push(trimmed);
+      }
+    }
+    if (!policy.default_model) {
+      throw Error(`runner_${prefix}_runtime_policy_default_model_required`);
+    }
+    if (!seen.has(policy.default_model)) {
+      throw Error(`runner_${prefix}_runtime_policy_default_model_not_allowed`);
+    }
+    policy.allowed_models = models;
+  }
+
+  if (raw.default_reasoning_level !== undefined) {
+    if (typeof raw.default_reasoning_level !== 'string') {
+      throw Error(`runner_${prefix}_runtime_policy_default_reasoning_invalid`);
+    }
+    const level = raw.default_reasoning_level.trim().toLowerCase();
+    if (!validLevels.includes(level)) {
+      throw Error(`runner_${prefix}_runtime_policy_default_reasoning_invalid`);
+    }
+    policy.default_reasoning_level = level;
+  }
+
+  if (raw.allowed_reasoning_levels !== undefined) {
+    if (!Array.isArray(raw.allowed_reasoning_levels) || !raw.allowed_reasoning_levels.length || raw.allowed_reasoning_levels.length > validLevels.length) {
+      throw Error(`runner_${prefix}_runtime_policy_allowed_reasoning_invalid`);
+    }
+    const levels = [];
+    const seen = new Set();
+    for (const item of raw.allowed_reasoning_levels) {
+      if (typeof item !== 'string') {
+        throw Error(`runner_${prefix}_runtime_policy_allowed_reasoning_invalid`);
+      }
+      const level = item.trim().toLowerCase();
+      if (!validLevels.includes(level)) {
+        throw Error(`runner_${prefix}_runtime_policy_allowed_reasoning_invalid`);
+      }
+      if (!seen.has(level)) {
+        seen.add(level);
+        levels.push(level);
+      }
+    }
+    if (!policy.default_reasoning_level) {
+      throw Error(`runner_${prefix}_runtime_policy_default_reasoning_required`);
+    }
+    if (!seen.has(policy.default_reasoning_level)) {
+      throw Error(`runner_${prefix}_runtime_policy_default_reasoning_not_allowed`);
+    }
+    policy.allowed_reasoning_levels = levels;
+  }
+
+  return policy;
+}
+
+/** Resolve effective executor runtime by applying runner default + allowlist policy.
+ * When an allowlist is configured, caller values outside the allowlist fall back to the runner default. */
+export function resolveRunnerRuntime(runtime, policy = {}, executor) {
+  const validLevels = REMOTE_REASONING_LEVELS[executor];
+  if (!validLevels) throw Error('remote_runtime_executor_unsupported');
+  if (runtime !== undefined && runtime !== null && !isObj(runtime)) {
+    throw Error('remote_runtime_invalid');
+  }
+  const safePolicy = isObj(policy) ? policy : {};
+  const requestedModel = typeof runtime?.resolved_model === 'string' && runtime.resolved_model.trim()
+    ? runtime.resolved_model.trim()
+    : typeof runtime?.model === 'string' && runtime.model.trim()
+      ? runtime.model.trim()
+      : undefined;
+  const nativeReasoningKey = executor === 'antigravity-cli' ? 'thoughtLevel' : 'reasoningEffort';
+  const rawReasoning = typeof runtime?.resolved_native_reasoning?.[nativeReasoningKey] === 'string' && runtime.resolved_native_reasoning[nativeReasoningKey].trim()
+    ? runtime.resolved_native_reasoning[nativeReasoningKey].trim().toLowerCase()
+    : typeof runtime?.reasoning_level === 'string' && runtime.reasoning_level.trim()
+      ? runtime.reasoning_level.trim().toLowerCase()
+      : undefined;
+
+  const fallbacks = [];
+  let effectiveModel;
+  if (Array.isArray(safePolicy.allowed_models)) {
+    if (requestedModel && safePolicy.allowed_models.includes(requestedModel)) {
+      effectiveModel = requestedModel;
+    } else {
+      effectiveModel = safePolicy.default_model;
+      if (requestedModel && requestedModel !== effectiveModel) {
+        fallbacks.push({ field: 'model', requested: requestedModel, applied: effectiveModel });
+      }
+    }
+  } else {
+    effectiveModel = requestedModel || safePolicy.default_model;
+  }
+
+  let effectiveReasoning;
+  if (Array.isArray(safePolicy.allowed_reasoning_levels)) {
+    if (rawReasoning && safePolicy.allowed_reasoning_levels.includes(rawReasoning)) {
+      effectiveReasoning = rawReasoning;
+    } else {
+      effectiveReasoning = safePolicy.default_reasoning_level;
+      if (rawReasoning && rawReasoning !== effectiveReasoning) {
+        fallbacks.push({ field: 'reasoning_level', requested: rawReasoning, applied: effectiveReasoning });
+      }
+    }
+  } else {
+    if (rawReasoning && !validLevels.includes(rawReasoning)) {
+      throw Error('remote_runtime_reasoning_invalid');
+    }
+    effectiveReasoning = rawReasoning || safePolicy.default_reasoning_level;
+  }
+
+  const normalizedRuntime = (effectiveModel || effectiveReasoning)
+    ? {
+        ...(effectiveModel ? { model: effectiveModel } : {}),
+        ...(effectiveReasoning ? { [nativeReasoningKey]: effectiveReasoning } : {}),
+      }
+    : undefined;
+  return { runtime: normalizedRuntime, fallbacks };
 }
 
 export function validateRunnerConfig(raw) {
@@ -255,7 +410,7 @@ export function validateRunnerConfig(raw) {
   let codex = {};
   if (raw.codex !== undefined) {
     if (!isObj(raw.codex)) throw Error('runner_codex_config_invalid');
-    const codexAllowed = new Set(['command', 'codex_home', 'native_options', 'proxy', 'env']);
+    const codexAllowed = new Set(['command', 'codex_home', 'native_options', 'runtime_policy', 'proxy', 'env']);
     if (Object.keys(raw.codex).some(k => !codexAllowed.has(k))) throw Error('runner_codex_config_unknown_field');
     if (raw.codex.command !== undefined && (typeof raw.codex.command !== 'string' || !raw.codex.command.trim())) {
       throw Error('runner_codex_command_invalid');
@@ -264,14 +419,18 @@ export function validateRunnerConfig(raw) {
       throw Error('runner_codex_home_invalid');
     }
     if (raw.codex.native_options !== undefined && !isObj(raw.codex.native_options)) throw Error('runner_codex_native_options_invalid');
+    const codexRuntimePolicy = raw.codex.runtime_policy !== undefined
+      ? validateRunnerRuntimePolicy(raw.codex.runtime_policy, 'codex-cli')
+      : undefined;
     if (raw.codex.proxy !== undefined && !isObj(raw.codex.proxy)) throw Error('runner_codex_proxy_invalid');
     if (raw.codex.env !== undefined && !isObj(raw.codex.env)) throw Error('runner_codex_env_invalid');
     codex = structuredClone(raw.codex);
+    if (codexRuntimePolicy !== undefined) codex.runtime_policy = codexRuntimePolicy;
   }
   let antigravity = {};
   if (raw.antigravity !== undefined) {
     if (!isObj(raw.antigravity)) throw Error('runner_antigravity_config_invalid');
-    const agyAllowed = new Set(['command', 'agy_home', 'use_host_profile', 'native_options', 'proxy', 'env']);
+    const agyAllowed = new Set(['command', 'agy_home', 'use_host_profile', 'native_options', 'runtime_policy', 'proxy', 'env']);
     if (Object.keys(raw.antigravity).some(k => !agyAllowed.has(k))) throw Error('runner_antigravity_config_unknown_field');
     if (raw.antigravity.command !== undefined && (typeof raw.antigravity.command !== 'string' || !raw.antigravity.command.trim() || /[\0\r\n]/.test(raw.antigravity.command))) {
       throw Error('runner_antigravity_command_invalid');
@@ -286,10 +445,14 @@ export function validateRunnerConfig(raw) {
       throw Error('runner_antigravity_home_conflict');
     }
     if (raw.antigravity.native_options !== undefined && !isObj(raw.antigravity.native_options)) throw Error('runner_antigravity_native_options_invalid');
+    const agyRuntimePolicy = raw.antigravity.runtime_policy !== undefined
+      ? validateRunnerRuntimePolicy(raw.antigravity.runtime_policy, 'antigravity-cli')
+      : undefined;
     if (raw.antigravity.proxy !== undefined && !isObj(raw.antigravity.proxy)) throw Error('runner_antigravity_proxy_invalid');
     if (raw.antigravity.env !== undefined && !isObj(raw.antigravity.env)) throw Error('runner_antigravity_env_invalid');
     antigravity = structuredClone(raw.antigravity);
     if (antigravity.agy_home !== undefined) antigravity.agy_home = normalize(antigravity.agy_home);
+    if (agyRuntimePolicy !== undefined) antigravity.runtime_policy = agyRuntimePolicy;
   }
   return {
     runner_id: raw.runner_id,

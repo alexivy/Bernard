@@ -9,12 +9,14 @@ Allows a Bernard instance (**A**) — or any compatible MCP client — to dispat
 
 ## Phase 2 Protocol Capabilities
 
-`remote_handshake` advertises `capabilities: { signed_requests: false, tls: false, long_poll: true, artifacts: ["markdown", "html"], steer: true, resume: true, delivery_ack: true, memory_read: true }`:
+`remote_handshake` advertises `capabilities: { signed_requests: false, tls: false, long_poll: true, artifacts: ["markdown", "html"], steer: true, resume: true, delivery_ack: true, memory_read: true, branch_status: true, review: true }`:
 
+- **Core branch status & waiting-reply protocol (`branch_status: true`)**: Exposes `bernard_branch_status` (`progress` / `question` / `artifact`) to remote `codex-cli` / `antigravity-cli` runs via the tool bridge. `question` cleanly interrupts the turn into `waiting_reply` (preserving `session_id`), surfaces `WAITING_FOR_USER` on **A**, and resumes on the same revision & native session once `main` answers via `bernard_answer_question`.
+- **Isolated post-completion read-only review (`remote_review` / `remote_cancel_review`)**: Enabled by default when `memory_read: true` on **A** (or overridden via optional `review: true/false` in `config/remote-runners.json`). After business completion, **A**'s `Controller.reviewCompleted` triggers a separate read-only review session on **B** (with `bernard_review_read` and read-only `bernard_mem_memory` over the same long-poll channel) and forwards memory candidates to `main`.
 - **Optional remote read-only Bernard-mem proxy + versioned tool cache (`memory_read: true` in A's `config/remote-runners.json`, default `false`)**: Reuses the single-direction A↔B long-poll channel (`remote_poll_events` -> `pending_mem_queries` -> `remote_reply_mem_query`) so plain remote `codex-cli` / `antigravity-cli` runners can read A's `knowledge`/`notebook`/`matter`/`tool` assets via `bernard_mem_memory` (`topics`/`search`/`read`/`revisions` only, never exposing A's host paths or write operations). Tool assets are cached on B under `<state_dir>/mem-tool-cache/` by `(parent_instance_id, tool_id, revision)` with lightweight `not_modified` revalidation and automatic old-revision pruning.
 
 - **Running `remote_steer` + deterministic delivery ACK**: Delivers mid-run follow-up instructions to active `codex-cli` (`turn/steer`) and `antigravity-cli` (`send`) turns with idempotent `delivery_key` deduplication, persisted `deliveries` ledger, `delivery_acked` event, safe `409 work_not_running` (`details.effect === "none"`) rollback when no turn is active, and `502 steer_uncertain` -> `remote_inspect_delivery` verification (no blind resend).
-- **Cross-revision same-session `remote_resume`**: Resumes terminal works (`completed` / `failed` / `cancelled` / `interrupted`) with a persisted native `session_id` (`codex` `thread/resume`, `agy` `session/resume`) strictly inside the original `workspace_dir`. Enforces permission continuity on both A and B (`sandbox`/`approvalPolicy` for Codex, `mode`/`sandbox` for Antigravity): any permission dimension explicitly selected in prior revisions must be re-selected on resume.
+- **Cross-revision same-session `remote_resume`**: Resumes terminal works (`completed` / `failed` / `cancelled` / `interrupted` / `waiting_reply`) strictly inside the original `workspace_dir` (reusing persisted native `session_id` via `codex` `thread/resume` or `agy` `session/resume`, or starting a fresh session in the original workspace if the prior revision ended before establishing a `session_id`). Enforces permission continuity on both A and B (`sandbox`/`approvalPolicy` for Codex, `mode`/`sandbox` for Antigravity): any permission dimension explicitly selected in prior revisions must be re-selected on resume.
 - **`remote_get_work_state`**: Reports `parent_revision`, `session_id`, and `resumable` alongside status, active children, pending interactions, and artifacts.
 
 ## Quick Start (macOS / Linux)
@@ -91,8 +93,17 @@ Example (`use_host_profile: true`):
 }
 ```
 
-Optional fields under `antigravity`:
+Optional fields under `antigravity` (and `runtime_policy` is also supported under `codex`):
 - `command`: Absolute path to `agy.exe` or `agy.cmd` (omit to resolve from `PATH`/`PATHEXT`).
+- `runtime_policy`: Runner-side default & allowlist policy for model and reasoning level (`default_model`, `allowed_models`, `default_reasoning_level`, `allowed_reasoning_levels`). When an allowlist is set, the matching `default_*` field is required and must be inside the allowlist. If `main` omits a field or sends a value outside the allowlist, the runner automatically falls back to its `default_*` value; caller values inside the allowlist take effect. Advertised via `remote_handshake` so **A**'s `main` sees the policy. Example:
+  ```json
+  "runtime_policy": {
+    "default_model": "<agy-model-id>",
+    "allowed_models": ["<agy-model-id>"],
+    "default_reasoning_level": "medium",
+    "allowed_reasoning_levels": ["medium", "high"]
+  }
+  ```
 - `proxy`: Explicit proxy override (e.g. `{ "HTTPS_PROXY": "http://127.0.0.1:7890" }`); loopback `127.0.0.1,localhost,::1` is always merged into `NO_PROXY`. Omit in `use_host_profile: true` mode to inherit host proxy settings.
 - `env`: Extra non-protected environment variables for the ACP host.
 

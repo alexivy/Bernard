@@ -11,6 +11,14 @@ import { createToolBridge } from '../../codex/plugins/bernard-codex/lib/tool-bri
 import { sanitize } from '../../codex/plugins/bernard-codex/lib/context.mjs';
 import { readonlyToolCatalog, READ_ONLY_MEMORY_OPS } from '@bernard/mem';
 import { collectMarkdownHtmlArtifacts } from './artifacts.mjs';
+import {
+  BRANCH_STATUS_TOOL_DEF,
+  REVIEW_READ_TOOL_DEF,
+  executeReviewRead,
+  materializeBranchArtifactCandidate,
+  validateBranchStatusArgs,
+} from './branch-status-tools.mjs';
+import { resolveRunnerRuntime } from './protocol.mjs';
 
 const FOREIGN_ENV_RE = /^(?:OPENAI_|ANTHROPIC_|CLAUDE_|CODEX_|AGY_|ANTIGRAVITY_|TADA_|AWS_|AZURE_|BEDROCK_|VERTEX_|GOOGLE_|GEMINI_|GCLOUD_|CLOUD_ML_|CLOUDSDK_|PI_CODING_AGENT_DIR$|NODE_OPTIONS$|LD_PRELOAD$|DYLD_INSERT_LIBRARIES$|BERNARD_|PI_|(?:HTTP|HTTPS|ALL|NO)_PROXY$)/i;
 const PROXY_KEYS = new Set(['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY', 'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy']);
@@ -140,25 +148,17 @@ export function createRemoteCodexDriver({
     const taskOptions = extractCodexTaskOptions(native_options);
     const resolved = resolveNativeOptions(hostNativeOptions, taskOptions);
     const selectedOptionKeys = ['sandbox', 'approvalPolicy', 'collaborationMode'].filter(k => Object.hasOwn(taskOptions, k));
-    let normalizedRuntime;
-    if (runtime !== undefined && runtime !== null) {
-      if (typeof runtime !== 'object' || Array.isArray(runtime)) throw Error('remote_runtime_invalid');
-      const model = typeof runtime.resolved_model === 'string' && runtime.resolved_model.trim()
-        ? runtime.resolved_model.trim()
-        : typeof runtime.model === 'string' && runtime.model.trim()
-          ? runtime.model.trim()
-          : undefined;
-      const reasoningEffort = typeof runtime.resolved_native_reasoning?.reasoningEffort === 'string'
-        ? runtime.resolved_native_reasoning.reasoningEffort
-        : typeof runtime.reasoning_level === 'string' && runtime.reasoning_level.trim()
-          ? runtime.reasoning_level.trim()
-          : undefined;
-      if (reasoningEffort && !['minimal', 'low', 'medium', 'high', 'xhigh'].includes(reasoningEffort)) {
-        throw Error('remote_runtime_reasoning_invalid');
-      }
-      normalizedRuntime = { ...(model ? { model } : {}), ...(reasoningEffort ? { reasoningEffort } : {}) };
-    }
-    return { resolvedNativeOptions: resolved, runtime: normalizedRuntime, selectedOptionKeys };
+    const { runtime: normalizedRuntime, fallbacks } = resolveRunnerRuntime(
+      runtime,
+      config.codex?.runtime_policy,
+      'codex-cli',
+    );
+    return {
+      resolvedNativeOptions: resolved,
+      runtime: normalizedRuntime,
+      selectedOptionKeys,
+      runtimeFallbacks: fallbacks,
+    };
   }
 
   async function inspectDelivery({ deliveryKey, text, sessionId, workspaceDir } = {}) {
@@ -207,6 +207,8 @@ export function createRemoteCodexDriver({
       onProgress,
       requestInteraction,
       onArtifacts,
+      branchStatusEnabled = false,
+      onBranchStatus,
       memoryRead,
       queryMemory,
     }) {
@@ -224,8 +226,12 @@ export function createRemoteCodexDriver({
         ...(memoryRead?.enabled && memoryRead.prompt ? [memoryRead.prompt] : []),
         '你是受 Bernard 远程调度的独立 Codex 执行分支。',
         '所有对外 IM/Web 输出由上级 Bernard 唯一 main 审阅发送；禁止直接外发消息或递归创建 Bernard 任务。',
+        ...(branchStatusEnabled ? [
+          '动手前先核对前提与现状：若发现关键前提冲突、高代价歧义或不可逆方案选择，不得静默脑补跑完实现，立即调用 bernard_branch_status(kind="question") 说明已核实事实与选项并等待确认。',
+          '有值得告知的新进展时可调用 bernard_branch_status(kind="progress") 并继续工作；需要实时交付正式 Markdown/HTML 候选产物时可调用 bernard_branch_status(kind="artifact", candidate=...)。',
+        ] : []),
         ...(memoryRead?.enabled ? ['当前分支已接入上级 main 共享记忆的只读代理（bernard_mem_memory，仅支持 topics/search/read/revisions，不写入）；如有值得沉淀的新知识或工具候选，请在最终答复末尾列出。'] : []),
-        `如需交付可持续阅读的正式 Markdown 或 HTML 报告/静态页产物，请将最终文件写入专属产物目录：${artifactsDir}（仅 .md 与 .html 会被回传，单文件 ≤ 8MiB）。`,
+        `如需交付可持续阅读的正式 Markdown 或 HTML 报告/静态页产物，也可将最终文件写入专属产物目录：${artifactsDir}（仅 .md 与 .html 会被回传，单文件 ≤ 8MiB）。`,
         '直接将业务结论作为最终答复返回；不要在答复中倾倒原始日志或密钥。',
       ].join('\n');
 
@@ -246,28 +252,76 @@ export function createRemoteCodexDriver({
       let threadId;
       let activeTurnId;
       let guardFailure;
+      let questionState = null;
       let lastProgressAt = 0;
       const pendingFileChanges = new Map();
       const businessAbort = new AbortController();
       const runSignal = AbortSignal.any([signal, businessAbort.signal]);
+      let session;
+      const wantMem = memoryRead?.enabled && typeof queryMemory === 'function';
+      const wantStatus = branchStatusEnabled && typeof onBranchStatus === 'function';
+      const bridgeDefs = [
+        ...(wantMem ? readonlyToolCatalog : []),
+        ...(wantStatus ? [BRANCH_STATUS_TOOL_DEF] : []),
+      ];
+      const approvedTools = bridgeDefs.map(t => t.name);
       let memBridge;
-      if (memoryRead?.enabled && typeof queryMemory === 'function') {
+      if (bridgeDefs.length) {
         memBridge = await createToolBridge({
           cwd: workspaceDir,
           environment: env,
-          definitions: () => readonlyToolCatalog,
-          approvedTools: ['bernard_mem_memory'],
+          definitions: () => bridgeDefs,
+          approvedTools,
           execute: async (req, toolSignal) => {
-            if (req.tool !== 'bernard_mem_memory' || !READ_ONLY_MEMORY_OPS.includes(req.arguments?.op)) {
-              return { success: false, contentItems: [{ type: 'inputText', text: JSON.stringify({ error: { code: 'MEMORY_READ_ONLY', message: '远端记忆代理仅支持只读操作（topics/search/read/revisions）。' } }) }] };
+            const toolName = req.tool || req.name;
+            if (toolName === 'bernard_mem_memory') {
+              if (!wantMem || !READ_ONLY_MEMORY_OPS.includes(req.arguments?.op)) {
+                return { success: false, contentItems: [{ type: 'inputText', text: JSON.stringify({ error: { code: 'MEMORY_READ_ONLY', message: '远端记忆代理仅支持只读操作（topics/search/read/revisions）。' } }) }] };
+              }
+              try {
+                const combined = AbortSignal.any([runSignal, toolSignal]);
+                const value = await queryMemory({ tool: 'bernard_mem_memory', arguments: req.arguments, signal: combined });
+                return { success: true, contentItems: [{ type: 'inputText', text: JSON.stringify(value) }] };
+              } catch (err) {
+                return { success: false, contentItems: [{ type: 'inputText', text: JSON.stringify({ error: { code: err?.code || 'REMOTE_MEM_QUERY_FAILED', message: sanitize(String(err?.message || err), 600).text } }) }] };
+              }
             }
-            try {
-              const combined = AbortSignal.any([runSignal, toolSignal]);
-              const value = await queryMemory({ tool: 'bernard_mem_memory', arguments: req.arguments, signal: combined });
-              return { success: true, contentItems: [{ type: 'inputText', text: JSON.stringify(value) }] };
-            } catch (err) {
-              return { success: false, contentItems: [{ type: 'inputText', text: JSON.stringify({ error: { code: err?.code || 'REMOTE_MEM_QUERY_FAILED', message: sanitize(String(err?.message || err), 600).text } }) }] };
+            if (toolName === 'bernard_branch_status') {
+              if (!wantStatus) {
+                return { success: false, contentItems: [{ type: 'inputText', text: JSON.stringify({ error: { code: 'BRANCH_STATUS_UNAVAILABLE', message: '当前远端执行未开启 bernard_branch_status。' } }) }] };
+              }
+              try {
+                const parsed = validateBranchStatusArgs(req.arguments);
+                const callId = String(req.callId || randomUUID());
+                let artifact = null;
+                if (parsed.kind === 'artifact') {
+                  artifact = materializeBranchArtifactCandidate(parsed.candidate, {
+                    workspaceDir,
+                    artifactsDir: join(outputDir, 'status-artifacts'),
+                    extraSourceRoots: [artifactsDir],
+                  });
+                }
+                const saved = await onBranchStatus({
+                  ...parsed,
+                  callId,
+                  ...(artifact ? { artifact } : {}),
+                });
+                if (parsed.kind === 'question') {
+                  if (!questionState) {
+                    questionState = { callId, background: parsed.background, message: parsed.message, phase: parsed.phase };
+                  }
+                  setTimeout(() => {
+                    businessAbort.abort();
+                    if (session && threadId) void session.interrupt({ threadId }).catch(() => {});
+                  }, 0).unref();
+                  return { success: true, contentItems: [{ type: 'inputText', text: JSON.stringify({ accepted: true, paused: true, waiting_reply: true, ...(saved || {}) }) }] };
+                }
+                return { success: true, contentItems: [{ type: 'inputText', text: JSON.stringify({ accepted: true, ...(saved || {}) }) }] };
+              } catch (err) {
+                return { success: false, contentItems: [{ type: 'inputText', text: JSON.stringify({ error: { code: 'BRANCH_STATUS_INVALID', message: sanitize(String(err?.message || err), 600).text } }) }] };
+              }
             }
+            return { success: false, contentItems: [{ type: 'inputText', text: JSON.stringify({ error: { code: 'BRANCH_TOOL_FORBIDDEN', message: '当前执行模式不提供此工具。' } }) }] };
           },
         });
       }
@@ -332,7 +386,7 @@ export function createRemoteCodexDriver({
         },
       });
 
-      const session = sessionFactory(client);
+      session = sessionFactory(client);
       try {
         await client.start();
         if (client.child?.pid) onPidGroup?.(client.child.pid);
@@ -464,6 +518,9 @@ export function createRemoteCodexDriver({
         writeFileSync(hookDescriptorPath, JSON.stringify(hookDescriptor), { mode: 0o600 });
         businessAbort.abort();
 
+        if (questionState && !signal.aborted) {
+          return { waitingReply: questionState, sessionId: threadId };
+        }
         if (guardFailure) throw Error(guardFailure);
         signal.throwIfAborted();
         if (result.status !== 'completed') {
@@ -476,6 +533,9 @@ export function createRemoteCodexDriver({
         if (artifacts.length) onArtifacts?.(artifacts);
         return { text: finalText, planOnly: !!result.planOnly, sessionId: threadId };
       } catch (err) {
+        if (questionState && !signal.aborted) {
+          return { waitingReply: questionState, sessionId: threadId };
+        }
         if (guardFailure) throw Error(guardFailure);
         if (signal.aborted) {
           const e = Error('远端 Codex 执行已取消。');
@@ -493,6 +553,126 @@ export function createRemoteCodexDriver({
         try { session.dispose(); } catch {}
         await client.close().catch(() => {});
         await memBridge?.close().catch(() => {});
+      }
+    },
+
+    async review({
+      outputDir,
+      sessionId,
+      workspaceDir,
+      prompt,
+      runtime,
+      memoryRead,
+      queryMemory,
+      signal,
+    }) {
+      if (!sessionId) throw Error('codex_review_session_required');
+      mkdirSync(outputDir, { recursive: true, mode: 0o700 });
+      const { runtime: normalizedRuntime } = resolveRunnerRuntime(
+        runtime,
+        config.codex?.runtime_policy,
+        'codex-cli',
+      );
+      const hookDescriptorPath = join(outputDir, 'review-hook.json');
+      const hookDescriptor = {
+        state: outputDir,
+        instructions: memoryRead?.enabled && memoryRead.prompt ? memoryRead.prompt : '',
+        review: prompt,
+        mode: 'review',
+        nativeSubagents: false,
+        businessActive: false,
+        nativeThreads: [],
+      };
+      writeFileSync(hookDescriptorPath, JSON.stringify(hookDescriptor), { mode: 0o600 });
+
+      const { env, codexHome } = buildCodexEnv(config, baseEnv, { hookDescriptorPath });
+      const wantMem = memoryRead?.enabled && typeof queryMemory === 'function';
+      const reviewDefs = [
+        ...(wantMem ? readonlyToolCatalog : []),
+        REVIEW_READ_TOOL_DEF,
+      ];
+      const reviewBridge = await createToolBridge({
+        cwd: workspaceDir,
+        environment: env,
+        definitions: () => reviewDefs,
+        approvedTools: reviewDefs.map(t => t.name),
+        execute: async (req, toolSignal) => {
+          const toolName = req.tool || req.name;
+          if (toolName === 'bernard_mem_memory') {
+            if (!wantMem || !READ_ONLY_MEMORY_OPS.includes(req.arguments?.op)) {
+              return { success: false, contentItems: [{ type: 'inputText', text: JSON.stringify({ error: { code: 'MEMORY_READ_ONLY', message: '复盘仅支持只读记忆操作。' } }) }] };
+            }
+            try {
+              const combined = AbortSignal.any([signal, toolSignal]);
+              const value = await queryMemory({ tool: 'bernard_mem_memory', arguments: req.arguments, signal: combined });
+              return { success: true, contentItems: [{ type: 'inputText', text: JSON.stringify(value) }] };
+            } catch (err) {
+              return { success: false, contentItems: [{ type: 'inputText', text: JSON.stringify({ error: { code: err?.code || 'REMOTE_MEM_QUERY_FAILED', message: sanitize(String(err?.message || err), 600).text } }) }] };
+            }
+          }
+          if (toolName === 'bernard_review_read') {
+            try {
+              const value = executeReviewRead(req.arguments, { workspaceDir });
+              return { success: true, contentItems: [{ type: 'inputText', text: JSON.stringify(value) }] };
+            } catch (err) {
+              return { success: false, contentItems: [{ type: 'inputText', text: JSON.stringify({ error: { code: 'REVIEW_READ_FAILED', message: sanitize(String(err?.message || err), 600).text } }) }] };
+            }
+          }
+          return { success: false, contentItems: [{ type: 'inputText', text: JSON.stringify({ error: { code: 'REVIEW_TOOL_FORBIDDEN', message: '复盘模式不提供此工具。' } }) }] };
+        },
+      });
+
+      const client = appServerFactory({
+        command,
+        args: [...branchHookArgs(), ...nativeCodexConfigArgs()],
+        cwd: workspaceDir,
+        env,
+      });
+      const reviewSession = sessionFactory(client);
+      let reviewThreadId;
+      try {
+        await client.start();
+        signal.throwIfAborted();
+        if (!skipHookTrust) {
+          await ensureRunnerHookTrust(client, { codexHome, cwd: workspaceDir, signal });
+        }
+        signal.throwIfAborted();
+        const fork = await reviewSession.forkThread({
+          threadId: sessionId,
+          sandbox: 'read-only',
+          approvalPolicy: 'never',
+          ...(normalizedRuntime?.model ? { model: normalizedRuntime.model } : {}),
+          config: {
+            'features.shell_tool': false,
+            web_search: 'disabled',
+            ...(normalizedRuntime?.reasoningEffort ? { model_reasoning_effort: normalizedRuntime.reasoningEffort } : {}),
+            ...(reviewBridge?.config || {}),
+          },
+        });
+        reviewThreadId = fork?.thread?.id;
+        if (!reviewThreadId) throw Error('codex_review_thread_missing');
+        const turnNative = {
+          model: normalizedRuntime?.model || fork?.model,
+          reasoningEffort: normalizedRuntime?.reasoningEffort ?? fork?.reasoningEffort,
+        };
+        const reviewed = await reviewSession.runTurn({
+          threadId: reviewThreadId,
+          input: [textInput(prompt)],
+          ...codexTurnOptions({ collaborationMode: 'default' }, turnNative),
+          signal,
+        });
+        signal.throwIfAborted();
+        if (reviewed?.status !== 'completed') {
+          throw Error('Codex远端复盘未正常完成：' + sanitize(reviewed?.error?.message || reviewed?.status || 'unknown', 1000).text);
+        }
+        return { report: typeof reviewed.text === 'string' ? reviewed.text.trim() : '' };
+      } finally {
+        if (reviewThreadId) {
+          try { await reviewSession.interrupt({ threadId: reviewThreadId }); } catch {}
+        }
+        try { reviewSession.dispose(); } catch {}
+        await client.close().catch(() => {});
+        await reviewBridge.close().catch(() => {});
       }
     },
   };

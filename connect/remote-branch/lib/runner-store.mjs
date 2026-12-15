@@ -4,17 +4,25 @@ import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { MAX_EVENT_PAYLOAD_BYTES } from './protocol.mjs';
 
-const TERMINAL_STATUSES = new Set(['completed', 'failed', 'cancelled', 'interrupted']);
+const TERMINAL_STATUSES = new Set(['completed', 'failed', 'cancelled', 'interrupted', 'waiting_reply']);
 const parse = value => (value ? JSON.parse(String(value)) : undefined);
 
 function boundedPayload(payload) {
   const raw = JSON.stringify(payload ?? {});
   if (Buffer.byteLength(raw, 'utf8') <= MAX_EVENT_PAYLOAD_BYTES) return raw;
   const slim = {
+    ...(payload?.kind !== undefined ? { kind: String(payload.kind) } : {}),
+    ...(payload?.call_id !== undefined ? { call_id: String(payload.call_id) } : {}),
+    ...(payload?.background !== undefined ? { background: String(payload.background).slice(0, 2000) } : {}),
+    ...(payload?.phase !== undefined ? { phase: String(payload.phase).slice(0, 120) } : {}),
     ...(payload?.message !== undefined ? { message: String(payload.message).slice(0, 4000) + '\n[事件正文已截断]' } : {}),
+    ...(payload?.report !== undefined ? { report: String(payload.report).slice(0, 10000) + '\n[复盘正文已截断]' } : {}),
     ...(payload?.error !== undefined ? { error: String(payload.error).slice(0, 4000) } : {}),
+    ...(payload?.review_id !== undefined ? { review_id: String(payload.review_id) } : {}),
     ...(payload?.interaction_id !== undefined ? { interaction_id: String(payload.interaction_id) } : {}),
     ...(payload?.artifact_id !== undefined ? { artifact_id: String(payload.artifact_id) } : {}),
+    ...(payload?.artifact !== undefined ? { artifact: payload.artifact } : {}),
+    ...(payload?.candidate_meta !== undefined ? { candidate_meta: payload.candidate_meta } : {}),
     ...(payload?.delivery_key !== undefined ? { delivery_key: String(payload.delivery_key) } : {}),
     ...(payload?.receipt !== undefined ? { receipt: payload.receipt } : {}),
     truncated: true,
@@ -47,6 +55,7 @@ export class RunnerStore {
         pid_group INTEGER,
         session_id TEXT,
         prior_option_keys TEXT NOT NULL DEFAULT '[]',
+        last_resume_key TEXT,
         result_text TEXT,
         error TEXT,
         created INTEGER NOT NULL,
@@ -108,6 +117,9 @@ export class RunnerStore {
     if (!runCols.has('prior_option_keys')) {
       this.db.exec("ALTER TABLE runs ADD COLUMN prior_option_keys TEXT NOT NULL DEFAULT '[]'");
     }
+    if (!runCols.has('last_resume_key')) {
+      this.db.exec('ALTER TABLE runs ADD COLUMN last_resume_key TEXT');
+    }
   }
 
   getRun(workId) {
@@ -150,13 +162,14 @@ export class RunnerStore {
     const title = entry.title;
     const outputDir = entry.output_dir ?? entry.outputDir;
     const priorKeys = JSON.stringify([...new Set((entry.prior_option_keys ?? entry.priorOptionKeys ?? []).map(String))].sort());
+    const resumeKey = entry.resume_key ?? entry.resumeKey ?? null;
     const now = Date.now();
     const res = this.db.prepare(`
       UPDATE runs
-      SET parent_revision=?, title=?, output_dir=?, prior_option_keys=?,
+      SET parent_revision=?, title=?, output_dir=?, prior_option_keys=?, last_resume_key=?,
           status='running', pid_group=NULL, result_text=NULL, error=NULL, updated=?, ended=NULL
-      WHERE work_id=? AND status IN ('completed','failed','cancelled','interrupted')
-    `).run(parentRevision, title, outputDir, priorKeys, now, workId);
+      WHERE work_id=? AND status IN ('completed','failed','cancelled','interrupted','waiting_reply')
+    `).run(parentRevision, title, outputDir, priorKeys, resumeKey, now, workId);
     if (res.changes === 0) return undefined;
     this.notify(workId);
     return this.getRun(workId);
@@ -332,19 +345,21 @@ export class RunnerStore {
     for (const row of rows) this.closeInteraction(String(row.interaction_id), reason);
   }
 
-  recordArtifact({ artifactId = randomUUID(), workId, parentRevision, name, format, path, size, sha256 }) {
+  recordArtifact({ artifactId = randomUUID(), workId, parentRevision, name, format, path, size, sha256, emitEvent = true }) {
     const now = Date.now();
     this.db.prepare(`
       INSERT INTO artifacts(artifact_id,work_id,parent_revision,name,format,path,size,sha256,created)
       VALUES(?,?,?,?,?,?,?,?,?)
     `).run(artifactId, workId, parentRevision, name, format, path, size, sha256, now);
-    this.appendEvent(workId, parentRevision, 'artifact', {
-      artifact_id: artifactId,
-      name,
-      format,
-      size,
-      sha256,
-    });
+    if (emitEvent) {
+      this.appendEvent(workId, parentRevision, 'artifact', {
+        artifact_id: artifactId,
+        name,
+        format,
+        size,
+        sha256,
+      });
+    }
     return this.getArtifact(artifactId);
   }
 

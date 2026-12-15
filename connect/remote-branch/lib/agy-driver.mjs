@@ -11,14 +11,22 @@ import { nativeInteraction } from '../../antigravity-cli/lib/native-interaction.
 import { createToolBridge } from '../../codex/plugins/bernard-codex/lib/tool-bridge.mjs';
 import { sanitize } from '../../codex/plugins/bernard-codex/lib/context.mjs';
 import { readonlyToolCatalog, READ_ONLY_MEMORY_OPS } from '@bernard/mem';
+import { readTranscriptExcerpt } from '../../antigravity-cli/lib/transcript.mjs';
 import { collectMarkdownHtmlArtifacts } from './artifacts.mjs';
+import {
+  BRANCH_STATUS_TOOL_DEF,
+  REVIEW_READ_TOOL_DEF,
+  executeReviewRead,
+  materializeBranchArtifactCandidate,
+  validateBranchStatusArgs,
+} from './branch-status-tools.mjs';
+import { resolveRunnerRuntime } from './protocol.mjs';
 
 const FOREIGN_ENV_RE = /^(?:OPENAI_|ANTHROPIC_|CLAUDE_|CODEX_|AGY_|ANTIGRAVITY_|TADA_|AWS_|AZURE_|BEDROCK_|VERTEX_|GOOGLE_|GEMINI_|GCLOUD_|CLOUD_ML_|CLOUDSDK_|PI_CODING_AGENT_DIR$|NODE_OPTIONS$|LD_PRELOAD$|DYLD_INSERT_LIBRARIES$|BERNARD_|PI_|(?:HTTP|HTTPS|ALL|NO)_PROXY$)/i;
 const HOST_PROFILE_STRIP_RE = /^(?:BERNARD_|TADA_|PI_|PI_CODING_AGENT_DIR$|NODE_OPTIONS$|LD_PRELOAD$|DYLD_INSERT_LIBRARIES$)/i;
 const PROXY_KEYS = new Set(['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY', 'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy']);
 const PROXY_KEY_RE = /^(?:HTTP|HTTPS|ALL|NO)_PROXY$/i;
 const ACTIVE_PROXY_RE = /^(?:HTTP|HTTPS|ALL)_PROXY$/i;
-const VALID_THOUGHT_LEVELS = new Set(['low', 'medium', 'high', 'xhigh', 'max']);
 const LOOPBACK_NO_PROXY = ['127.0.0.1', 'localhost', '::1'];
 
 function mergeNoProxyValues(rawValues = []) {
@@ -178,25 +186,17 @@ export function createRemoteAgyDriver({
     const taskOptions = extractAgyTaskOptions(native_options);
     const resolved = resolveNativeOptions(hostNativeOptions, taskOptions);
     const selectedOptionKeys = ['mode', 'sandbox'].filter(k => Object.hasOwn(taskOptions, k));
-    let normalizedRuntime;
-    if (runtime !== undefined && runtime !== null) {
-      if (typeof runtime !== 'object' || Array.isArray(runtime)) throw Error('remote_runtime_invalid');
-      const model = typeof runtime.resolved_model === 'string' && runtime.resolved_model.trim()
-        ? runtime.resolved_model.trim()
-        : typeof runtime.model === 'string' && runtime.model.trim()
-          ? runtime.model.trim()
-          : undefined;
-      const rawThought = typeof runtime.resolved_native_reasoning?.thoughtLevel === 'string' && runtime.resolved_native_reasoning.thoughtLevel.trim()
-        ? runtime.resolved_native_reasoning.thoughtLevel.trim().toLowerCase()
-        : typeof runtime.reasoning_level === 'string' && runtime.reasoning_level.trim()
-          ? runtime.reasoning_level.trim().toLowerCase()
-          : undefined;
-      if (rawThought && !VALID_THOUGHT_LEVELS.has(rawThought)) {
-        throw Error('remote_runtime_reasoning_invalid');
-      }
-      normalizedRuntime = { ...(model ? { model } : {}), ...(rawThought ? { thoughtLevel: rawThought } : {}) };
-    }
-    return { resolvedNativeOptions: resolved, runtime: normalizedRuntime, selectedOptionKeys };
+    const { runtime: normalizedRuntime, fallbacks } = resolveRunnerRuntime(
+      runtime,
+      config.antigravity?.runtime_policy,
+      'antigravity-cli',
+    );
+    return {
+      resolvedNativeOptions: resolved,
+      runtime: normalizedRuntime,
+      selectedOptionKeys,
+      runtimeFallbacks: fallbacks,
+    };
   }
 
   async function inspectDelivery({ deliveryKey, text, sessionId, workspaceDir } = {}) {
@@ -240,6 +240,8 @@ export function createRemoteAgyDriver({
       onProgress,
       requestInteraction,
       onArtifacts,
+      branchStatusEnabled = false,
+      onBranchStatus,
       memoryRead,
       queryMemory,
     }) {
@@ -258,8 +260,12 @@ export function createRemoteAgyDriver({
         '你是受 Bernard 远程调度的独立 Antigravity CLI 执行分支。',
         '所有对外 IM/Web 输出由上级 Bernard 唯一 main 审阅发送；禁止直接外发消息或递归创建 Bernard 任务。',
         '原生权限和计划确认交宿主等待真实用户回复；不要自行批准或替用户作答。',
+        ...(branchStatusEnabled ? [
+          '动手前先核对前提与现状：若发现关键前提冲突、高代价歧义或不可逆方案选择，不得静默脑补跑完实现，立即调用 bernard_branch_status(kind="question") 说明已核实事实与选项并等待确认。',
+          '有值得告知的新进展时可调用 bernard_branch_status(kind="progress") 并继续工作；需要实时交付正式 Markdown/HTML 候选产物时可调用 bernard_branch_status(kind="artifact", candidate=...)。',
+        ] : []),
         ...(memoryRead?.enabled ? ['当前分支已接入上级 main 共享记忆的只读代理（bernard_mem_memory，仅支持 topics/search/read/revisions，不写入）；如有值得沉淀的新知识或工具候选，请在最终答复末尾列出。'] : []),
-        `如需交付可持续阅读的正式 Markdown 或 HTML 报告/静态页产物，请将最终文件写入专属产物目录：${artifactsDir}（仅 .md 与 .html 会被回传，单文件 ≤ 8MiB）。`,
+        `如需交付可持续阅读的正式 Markdown 或 HTML 报告/静态页产物，也可将最终文件写入专属产物目录：${artifactsDir}（仅 .md 与 .html 会被回传，单文件 ≤ 8MiB）。`,
         '直接将业务结论作为最终答复返回；不要在答复中倾倒原始日志或密钥。',
       ].join('\n');
 
@@ -271,26 +277,77 @@ export function createRemoteAgyDriver({
       let diagnostic = '';
       let sessionId;
       let planOnlyText = '';
+      let questionState = null;
       let lastProgressAt = 0;
       const interactionAborts = new Map();
+      let interruptPromise = null;
+      let client;
+      const sendInterrupt = () => {
+        if (!interruptPromise && client) interruptPromise = client.request('interrupt').catch(() => {});
+        return interruptPromise || Promise.resolve();
+      };
+
+      const wantMem = memoryRead?.enabled && typeof queryMemory === 'function';
+      const wantStatus = branchStatusEnabled && typeof onBranchStatus === 'function';
+      const bridgeDefs = [
+        ...(wantMem ? readonlyToolCatalog : []),
+        ...(wantStatus ? [BRANCH_STATUS_TOOL_DEF] : []),
+      ];
+      const approvedTools = bridgeDefs.map(t => t.name);
       let memBridge;
-      if (memoryRead?.enabled && typeof queryMemory === 'function') {
+      if (bridgeDefs.length) {
         memBridge = await createToolBridge({
           cwd: workspaceDir,
           environment: env,
-          definitions: () => readonlyToolCatalog,
-          approvedTools: ['bernard_mem_memory'],
+          definitions: () => bridgeDefs,
+          approvedTools,
           execute: async (req, toolSignal) => {
-            if (req.tool !== 'bernard_mem_memory' || !READ_ONLY_MEMORY_OPS.includes(req.arguments?.op)) {
-              return { success: false, contentItems: [{ type: 'inputText', text: JSON.stringify({ error: { code: 'MEMORY_READ_ONLY', message: '远端记忆代理仅支持只读操作（topics/search/read/revisions）。' } }) }] };
+            const toolName = req.tool || req.name;
+            if (toolName === 'bernard_mem_memory') {
+              if (!wantMem || !READ_ONLY_MEMORY_OPS.includes(req.arguments?.op)) {
+                return { success: false, contentItems: [{ type: 'inputText', text: JSON.stringify({ error: { code: 'MEMORY_READ_ONLY', message: '远端记忆代理仅支持只读操作（topics/search/read/revisions）。' } }) }] };
+              }
+              try {
+                const combined = AbortSignal.any([signal, toolSignal]);
+                const value = await queryMemory({ tool: 'bernard_mem_memory', arguments: req.arguments, signal: combined });
+                return { success: true, contentItems: [{ type: 'inputText', text: JSON.stringify(value) }] };
+              } catch (err) {
+                return { success: false, contentItems: [{ type: 'inputText', text: JSON.stringify({ error: { code: err?.code || 'REMOTE_MEM_QUERY_FAILED', message: sanitize(String(err?.message || err), 600).text } }) }] };
+              }
             }
-            try {
-              const combined = AbortSignal.any([signal, toolSignal]);
-              const value = await queryMemory({ tool: 'bernard_mem_memory', arguments: req.arguments, signal: combined });
-              return { success: true, contentItems: [{ type: 'inputText', text: JSON.stringify(value) }] };
-            } catch (err) {
-              return { success: false, contentItems: [{ type: 'inputText', text: JSON.stringify({ error: { code: err?.code || 'REMOTE_MEM_QUERY_FAILED', message: sanitize(String(err?.message || err), 600).text } }) }] };
+            if (toolName === 'bernard_branch_status') {
+              if (!wantStatus) {
+                return { success: false, contentItems: [{ type: 'inputText', text: JSON.stringify({ error: { code: 'BRANCH_STATUS_UNAVAILABLE', message: '当前远端执行未开启 bernard_branch_status。' } }) }] };
+              }
+              try {
+                const parsed = validateBranchStatusArgs(req.arguments);
+                const callId = String(req.callId || randomUUID());
+                let artifact = null;
+                if (parsed.kind === 'artifact') {
+                  artifact = materializeBranchArtifactCandidate(parsed.candidate, {
+                    workspaceDir,
+                    artifactsDir: join(outputDir, 'status-artifacts'),
+                    extraSourceRoots: [artifactsDir],
+                  });
+                }
+                const saved = await onBranchStatus({
+                  ...parsed,
+                  callId,
+                  ...(artifact ? { artifact } : {}),
+                });
+                if (parsed.kind === 'question') {
+                  if (!questionState) {
+                    questionState = { callId, background: parsed.background, message: parsed.message, phase: parsed.phase };
+                  }
+                  setTimeout(() => { void sendInterrupt(); }, 0).unref();
+                  return { success: true, contentItems: [{ type: 'inputText', text: JSON.stringify({ accepted: true, paused: true, waiting_reply: true, ...(saved || {}) }) }] };
+                }
+                return { success: true, contentItems: [{ type: 'inputText', text: JSON.stringify({ accepted: true, ...(saved || {}) }) }] };
+              } catch (err) {
+                return { success: false, contentItems: [{ type: 'inputText', text: JSON.stringify({ error: { code: 'BRANCH_STATUS_INVALID', message: sanitize(String(err?.message || err), 600).text } }) }] };
+              }
             }
+            return { success: false, contentItems: [{ type: 'inputText', text: JSON.stringify({ error: { code: 'BRANCH_TOOL_FORBIDDEN', message: '当前执行模式不提供此工具。' } }) }] };
           },
         });
       }
@@ -344,7 +401,7 @@ export function createRemoteAgyDriver({
         },
       };
 
-      const client = clientFactory({
+      client = clientFactory({
         cwd: workspaceDir,
         environment: env,
         onStderr: chunk => {
@@ -382,10 +439,14 @@ export function createRemoteAgyDriver({
               .catch(err => {
                 if (!combinedSignal.aborted) {
                   settleResult(Error('agy_interaction_response_failed: ' + sanitize(String(err?.message || err), 1000).text));
-                  void client.request('interrupt').catch(() => {});
+                  void sendInterrupt();
                 }
               })
               .finally(() => interactionAborts.delete(req.requestId));
+            return;
+          }
+          if (questionState && (message.failure || message.ended)) {
+            settleResult(undefined, { type: 'result', subtype: 'waiting_reply', is_error: false, waitingReply: questionState });
             return;
           }
           if (planOnlyText && (message.failure || message.ended)) {
@@ -408,6 +469,10 @@ export function createRemoteAgyDriver({
             return;
           }
           if (event.type === 'result') {
+            if (questionState) {
+              settleResult(undefined, { ...event, subtype: 'waiting_reply', is_error: false, waitingReply: questionState });
+              return;
+            }
             if (planOnlyText) {
               settleResult(undefined, { ...event, subtype: 'success', is_error: false, result: planOnlyText, planOnly: true });
               return;
@@ -423,7 +488,7 @@ export function createRemoteAgyDriver({
 
       const onSignalAbort = () => {
         cancelLocalInteractions();
-        void client.request('interrupt').catch(() => {});
+        void sendInterrupt();
       };
       signal.addEventListener('abort', onSignalAbort, { once: true });
 
@@ -439,7 +504,7 @@ export function createRemoteAgyDriver({
             mode: 'branch',
             nativeOptions: resolvedNativeOptions,
             instructions: branchInstructions,
-            ...(mcpServer ? { mcpServer, approvedTools: ['bernard_mem_memory'] } : {}),
+            ...(mcpServer ? { mcpServer, approvedTools } : {}),
             ...(normalizedRuntime && Object.keys(normalizedRuntime).length ? { runtime: normalizedRuntime } : {}),
             skipGuardHookInstall: useHostProfile,
             useHostProfile,
@@ -494,6 +559,9 @@ export function createRemoteAgyDriver({
         cancelLocalInteractions();
         signal.throwIfAborted();
 
+        if (questionState || completed?.waitingReply) {
+          return { waitingReply: questionState || completed.waitingReply, sessionId };
+        }
         if (!completed.planOnly && (completed.is_error || completed.subtype !== 'success')) {
           throw Error(`Antigravity CLI原生轮次未正常完成（subtype=${completed.subtype || 'unknown'}）`);
         }
@@ -506,6 +574,9 @@ export function createRemoteAgyDriver({
         if (artifacts.length) onArtifacts?.(artifacts);
         return { text: finalText, planOnly: !!completed.planOnly, sessionId };
       } catch (err) {
+        if (questionState && !signal.aborted) {
+          return { waitingReply: questionState, sessionId };
+        }
         if (signal.aborted || err?.code === 'REMOTE_CANCELLED') {
           const e = Error('远端 Antigravity CLI 执行已取消。');
           e.code = 'REMOTE_CANCELLED';
@@ -517,9 +588,149 @@ export function createRemoteAgyDriver({
         try { onHandle?.(null); } catch {}
         signal.removeEventListener('abort', onSignalAbort);
         cancelLocalInteractions();
-        try { await client.request('interrupt'); } catch {}
+        try { await sendInterrupt(); } catch {}
         await client.close().catch(() => {});
         await memBridge?.close().catch(() => {});
+      }
+    },
+
+    async review({
+      workId,
+      parentRevision,
+      title,
+      sessionId,
+      workspaceDir,
+      prompt,
+      runtime,
+      memoryRead,
+      queryMemory,
+      signal,
+    }) {
+      const { env, agyHome, useHostProfile } = buildAgyEnv(config, baseEnv);
+      const { runtime: normalizedRuntime } = resolveRunnerRuntime(
+        runtime,
+        config.antigravity?.runtime_policy,
+        'antigravity-cli',
+      );
+      const wantMem = memoryRead?.enabled && typeof queryMemory === 'function';
+      const reviewDefs = [
+        ...(wantMem ? readonlyToolCatalog : []),
+        REVIEW_READ_TOOL_DEF,
+      ];
+      const reviewApproved = reviewDefs.map(t => t.name);
+      const reviewBridge = await createToolBridge({
+        cwd: workspaceDir,
+        environment: env,
+        definitions: () => reviewDefs,
+        approvedTools: reviewApproved,
+        execute: async (req, toolSignal) => {
+          const toolName = req.tool || req.name;
+          if (toolName === 'bernard_mem_memory') {
+            if (!wantMem || !READ_ONLY_MEMORY_OPS.includes(req.arguments?.op)) {
+              return { success: false, contentItems: [{ type: 'inputText', text: JSON.stringify({ error: { code: 'MEMORY_READ_ONLY', message: '复盘仅支持只读记忆操作。' } }) }] };
+            }
+            try {
+              const combined = AbortSignal.any([signal, toolSignal]);
+              const value = await queryMemory({ tool: 'bernard_mem_memory', arguments: req.arguments, signal: combined });
+              return { success: true, contentItems: [{ type: 'inputText', text: JSON.stringify(value) }] };
+            } catch (err) {
+              return { success: false, contentItems: [{ type: 'inputText', text: JSON.stringify({ error: { code: err?.code || 'REMOTE_MEM_QUERY_FAILED', message: sanitize(String(err?.message || err), 600).text } }) }] };
+            }
+          }
+          if (toolName === 'bernard_review_read') {
+            try {
+              const value = executeReviewRead(req.arguments, {
+                workspaceDir,
+                transcriptReader: sessionId && agyHome
+                  ? ({ offset, limit }) => readTranscriptExcerpt(agyHome, sessionId, { offset, limit })
+                  : undefined,
+              });
+              return { success: true, contentItems: [{ type: 'inputText', text: JSON.stringify(value) }] };
+            } catch (err) {
+              return { success: false, contentItems: [{ type: 'inputText', text: JSON.stringify({ error: { code: 'REVIEW_READ_FAILED', message: sanitize(String(err?.message || err), 600).text } }) }] };
+            }
+          }
+          return { success: false, contentItems: [{ type: 'inputText', text: JSON.stringify({ error: { code: 'REVIEW_TOOL_FORBIDDEN', message: '复盘模式不提供此工具。' } }) }] };
+        },
+      });
+      const mcpServer = reviewBridge?.config?.['mcp_servers.bernard_branch'];
+
+      let resolveReview, rejectReview, settled = false;
+      const reviewPromise = new Promise((resolve, reject) => {
+        resolveReview = resolve;
+        rejectReview = reject;
+      });
+      void reviewPromise.catch(() => {});
+      const settle = (err, value) => {
+        if (settled) return;
+        settled = true;
+        err ? rejectReview(err) : resolveReview(value);
+      };
+      const untilAborted = p => {
+        if (signal.aborted) return Promise.reject(Object.assign(Error('remote_review_aborted'), { code: 'REMOTE_CANCELLED' }));
+        let onAbort;
+        const aborted = new Promise((_, reject) => {
+          onAbort = () => reject(Object.assign(Error('remote_review_aborted'), { code: 'REMOTE_CANCELLED' }));
+          signal.addEventListener('abort', onAbort, { once: true });
+        });
+        return Promise.race([p, aborted]).finally(() => signal.removeEventListener('abort', onAbort));
+      };
+
+      const reviewClient = clientFactory({
+        cwd: workspaceDir,
+        environment: env,
+        onEvent: message => {
+          if (settled || signal.aborted) return;
+          if (message.failure || message.ended) {
+            settle(Error(message.failure || 'agy_review_ended'));
+            return;
+          }
+          const event = message.event;
+          if (event?.type === 'result') {
+            if (event.is_error || event.subtype !== 'success') {
+              settle(Error(`Antigravity CLI复盘未正常完成（subtype=${event.subtype || 'unknown'}）`));
+              return;
+            }
+            settle(undefined, event);
+          }
+        },
+      });
+
+      const onAbort = () => { void reviewClient.request('interrupt').catch(() => {}); };
+      signal.addEventListener('abort', onAbort, { once: true });
+      try {
+        await untilAborted(Promise.race([reviewClient.start(), reviewPromise]));
+        const reviewInstructions = [
+          ...(memoryRead?.enabled && memoryRead.prompt ? [memoryRead.prompt] : []),
+          '你正在执行 Bernard 隔离只读复盘。仅允许使用 bernard_branch 提供的只读共享记忆检索与复盘文件读取接口；如需查阅本次业务对话记录，可调用 bernard_review_read(path="@transcript") 分页读取。不直接写入记忆库或磁盘，最终输出面向 main 的复盘/总结/记忆候选报告（无可沉淀候选时仅回复 NO_REVIEW_CANDIDATES）。',
+        ].join('\n');
+        const reviewNativeOptions = hostNativeOptions?.allowSharedOsKeyring === true ? { allowSharedOsKeyring: true } : {};
+        const started = await untilAborted(Promise.race([
+          reviewClient.request('start', {
+            cwd: workspaceDir,
+            mode: 'review',
+            nativeOptions: reviewNativeOptions,
+            instructions: reviewInstructions,
+            ...(mcpServer ? { mcpServer, approvedTools: reviewApproved } : {}),
+            ...(normalizedRuntime && Object.keys(normalizedRuntime).length ? { runtime: normalizedRuntime } : {}),
+            skipGuardHookInstall: useHostProfile,
+            useHostProfile,
+          }),
+          reviewPromise,
+        ]));
+        const reviewSessionId = started?.sessionId;
+        if (!reviewSessionId || typeof reviewSessionId !== 'string') throw Error('agy_review_session_id_missing');
+        const reviewInput = `${prompt}\n\n[业务会话只读上下文]\n工作：${workId}（v${parentRevision}）${title}\n如需检查业务轮转录详情，调用 bernard_review_read(path="@transcript", offset=0, limit=40)。`;
+        await untilAborted(Promise.race([
+          reviewClient.request('send', { uuid: randomUUID(), sessionId: reviewSessionId, text: reviewInput }),
+          reviewPromise,
+        ]));
+        const completed = await untilAborted(reviewPromise);
+        return { report: typeof completed?.result === 'string' ? completed.result.trim() : '' };
+      } finally {
+        signal.removeEventListener('abort', onAbort);
+        await reviewClient.close().catch(() => {});
+        await reviewBridge.close().catch(() => {});
       }
     },
   };

@@ -13,6 +13,7 @@ import { ExecutorRegistry } from '../../../core/agent/runtime/executors.ts';
 import { BranchReportHost } from '../../../core/agent/runtime/branch-reports.ts';
 import { NativeInteractions } from '../../../core/agent/runtime/native-interactions.ts';
 import { TeamMessages } from '../../../core/agent/runtime/team-messages.ts';
+import { resolveRemoteRuntimeSnapshot } from '../../../core/agent/runtime/runtime-profiles.ts';
 import {
   PHASE1_SUPPORTED_EXECUTORS,
   REMOTE_BRANCH_PROTOCOL_VERSION,
@@ -22,8 +23,10 @@ import {
   isWithinRoot,
   parseRemoteExecutorId,
   remoteHttpRpc,
+  resolveRunnerRuntime,
   resolveWorkspaceDir,
   validateRunnerConfig,
+  validateRunnerRuntimePolicy,
   workIdFor,
 } from '../lib/protocol.mjs';
 import { collectMarkdownHtmlArtifacts } from '../lib/artifacts.mjs';
@@ -1162,6 +1165,8 @@ test('Phase 2 RunnerStore online migration and remote_handshake capabilities', a
         resume: true,
         delivery_ack: true,
         memory_read: true,
+        branch_status: true,
+        review: true,
       });
     } finally {
       await runner.close();
@@ -1954,6 +1959,699 @@ test('Phase 2 A-side remote-branch-executor e2e: acceptDelivery/inspectDelivery/
       assert.equal(resumedThreadIds.length, 1);
       assert.equal(resumedThreadIds[0].threadId, 'thr-e2e-p2');
       assert.equal(resumedThreadIds[0].cwd, join(wsRoot, 'demo-proj'));
+    } finally {
+      await host.controller.close();
+      await host.adapter.close();
+      await runner.close();
+    }
+  } finally {
+    rmSync(aRoot, { recursive: true, force: true });
+    rmSync(bRoot, { recursive: true, force: true });
+  }
+});
+
+test('runner runtime_policy validation and allowlist fallback semantics (antigravity-cli & codex-cli)', () => {
+  const agyPolicy = validateRunnerRuntimePolicy({
+    default_model: 'gemini-4-neon',
+    allowed_models: ['gemini-4-neon'],
+    default_reasoning_level: 'medium',
+    allowed_reasoning_levels: ['medium', 'high'],
+  }, 'antigravity-cli');
+  assert.deepEqual(agyPolicy, {
+    default_model: 'gemini-4-neon',
+    allowed_models: ['gemini-4-neon'],
+    default_reasoning_level: 'medium',
+    allowed_reasoning_levels: ['medium', 'high'],
+  });
+
+  // Invalid policy configs fail fast
+  assert.throws(
+    () => validateRunnerRuntimePolicy({ allowed_models: ['gemini-4-neon'] }, 'antigravity-cli'),
+    /runner_antigravity_runtime_policy_default_model_required/,
+  );
+  assert.throws(
+    () => validateRunnerRuntimePolicy({ default_model: 'other', allowed_models: ['gemini-4-neon'] }, 'antigravity-cli'),
+    /runner_antigravity_runtime_policy_default_model_not_allowed/,
+  );
+  assert.throws(
+    () => validateRunnerRuntimePolicy({ allowed_reasoning_levels: ['medium', 'high'] }, 'antigravity-cli'),
+    /runner_antigravity_runtime_policy_default_reasoning_required/,
+  );
+  assert.throws(
+    () => validateRunnerRuntimePolicy({ default_reasoning_level: 'low', allowed_reasoning_levels: ['medium', 'high'] }, 'antigravity-cli'),
+    /runner_antigravity_runtime_policy_default_reasoning_not_allowed/,
+  );
+  assert.throws(
+    () => validateRunnerRuntimePolicy({ default_reasoning_level: 'minimal' }, 'antigravity-cli'),
+    /runner_antigravity_runtime_policy_default_reasoning_invalid/,
+  );
+  assert.throws(
+    () => validateRunnerRuntimePolicy({ unknown_key: true }, 'codex-cli'),
+    /runner_codex_runtime_policy_unknown_field/,
+  );
+
+  // 1) Caller omits runtime -> runner defaults apply
+  const rDefault = resolveRunnerRuntime(undefined, agyPolicy, 'antigravity-cli');
+  assert.deepEqual(rDefault.runtime, { model: 'gemini-4-neon', thoughtLevel: 'medium' });
+  assert.deepEqual(rDefault.fallbacks, []);
+
+  // 2) Caller passes allowlisted model + reasoning -> caller values take effect
+  const rAllowed = resolveRunnerRuntime({ model: 'gemini-4-neon', reasoning_level: 'high' }, agyPolicy, 'antigravity-cli');
+  assert.deepEqual(rAllowed.runtime, { model: 'gemini-4-neon', thoughtLevel: 'high' });
+  assert.deepEqual(rAllowed.fallbacks, []);
+
+  // 3) Caller passes model NOT in allowlist + reasoning IN allowlist -> model falls back to default, reasoning takes effect
+  const rModelFallback = resolveRunnerRuntime({ model: 'gpt-other', reasoning_level: 'high' }, agyPolicy, 'antigravity-cli');
+  assert.deepEqual(rModelFallback.runtime, { model: 'gemini-4-neon', thoughtLevel: 'high' });
+  assert.deepEqual(rModelFallback.fallbacks, [
+    { field: 'model', requested: 'gpt-other', applied: 'gemini-4-neon' },
+  ]);
+
+  // 4) Caller passes reasoning NOT in allowlist -> reasoning falls back to default
+  const rReasoningFallback = resolveRunnerRuntime({ model: 'gemini-4-neon', reasoning_level: 'low' }, agyPolicy, 'antigravity-cli');
+  assert.deepEqual(rReasoningFallback.runtime, { model: 'gemini-4-neon', thoughtLevel: 'medium' });
+  assert.deepEqual(rReasoningFallback.fallbacks, [
+    { field: 'reasoning_level', requested: 'low', applied: 'medium' },
+  ]);
+
+  // 5) Caller passes ONLY reasoning_level (in allowlist) -> default_model + caller reasoning_level
+  const rReasoningOnly = resolveRunnerRuntime({ reasoning_level: 'high' }, agyPolicy, 'antigravity-cli');
+  assert.deepEqual(rReasoningOnly.runtime, { model: 'gemini-4-neon', thoughtLevel: 'high' });
+  assert.deepEqual(rReasoningOnly.fallbacks, []);
+
+  // 6) Codex policy works identically with reasoningEffort
+  const codexPolicy = validateRunnerRuntimePolicy({
+    default_model: 'gpt-5-codex',
+    allowed_models: ['gpt-5-codex', 'gpt-5.4'],
+    default_reasoning_level: 'medium',
+    allowed_reasoning_levels: ['medium', 'high'],
+  }, 'codex-cli');
+  const cFallback = resolveRunnerRuntime({ model: 'o3-mini', reasoning_level: 'xhigh' }, codexPolicy, 'codex-cli');
+  assert.deepEqual(cFallback.runtime, { model: 'gpt-5-codex', reasoningEffort: 'medium' });
+  assert.equal(cFallback.fallbacks.length, 2);
+
+  // 7) A-side resolveRemoteRuntimeSnapshot allows reasoning_level without model,
+  //    and does not synthesize default reasoning when only model is passed
+  const snapReasoningOnly = resolveRemoteRuntimeSnapshot({ reasoning_level: 'high' }, 'remote:my-mac:antigravity-cli');
+  assert.equal(snapReasoningOnly.resolved_model, '');
+  assert.deepEqual(snapReasoningOnly.resolved_native_reasoning, { thoughtLevel: 'high' });
+  assert.equal(snapReasoningOnly.capability_summary.model_override, false);
+  assert.equal(snapReasoningOnly.capability_summary.reasoning_override, true);
+
+  const snapModelOnly = resolveRemoteRuntimeSnapshot({ model: 'gemini-4-neon' }, 'remote:my-mac:antigravity-cli');
+  assert.equal(snapModelOnly.resolved_model, 'gemini-4-neon');
+  assert.deepEqual(snapModelOnly.resolved_native_reasoning, {});
+  assert.equal(snapModelOnly.capability_summary.model_override, true);
+  assert.equal(snapModelOnly.capability_summary.reasoning_override, false);
+});
+
+test('runner runtime_policy end-to-end: remote_handshake exposes policy, submit/resume enforce allowlist fallback, A-side describes policy', async () => {
+  const aRoot = makeTempDir('rb-rp-a-');
+  const bRoot = makeTempDir('rb-rp-b-');
+  try {
+    const wsRoot = join(bRoot, 'workspaces');
+    mkdirSync(join(wsRoot, 'proj'), { recursive: true });
+    const runnerCfg = validateRunnerConfig({
+      runner_id: 'mac-agy',
+      description: 'Mac AGY Locked Neon Runner',
+      listen: { host: '127.0.0.1', port: 0 },
+      auth_token: TEST_TOKEN,
+      state_dir: join(bRoot, 'state'),
+      allowed_executors: ['antigravity-cli'],
+      workspace_roots: [wsRoot],
+      workspaces: { proj: join(wsRoot, 'proj') },
+      max_concurrent: 3,
+      antigravity: {
+        use_host_profile: true,
+        runtime_policy: {
+          default_model: 'gemini-4-neon',
+          allowed_models: ['gemini-4-neon'],
+          default_reasoning_level: 'medium',
+          allowed_reasoning_levels: ['medium', 'high'],
+        },
+        native_options: { mode: 'default' },
+      },
+    });
+
+    const receivedRuntimes = [];
+    const agyDriver = createRemoteAgyDriver({
+      config: runnerCfg,
+      clientFactory: opts => {
+        const emit = msg => opts.onEvent?.(msg);
+        return {
+          child: { pid: null },
+          async start() { return { ready: true }; },
+          async close() {},
+          async request(method, params = {}) {
+            if (method === 'start') {
+              receivedRuntimes.push(params.runtime || null);
+              return { sessionId: params.resume || 'agy-rp-session-1' };
+            }
+            if (method === 'send') {
+              setImmediate(() => emit({ event: { type: 'result', subtype: 'success', is_error: false, result: 'ok' } }));
+              return { accepted: true };
+            }
+            if (method === 'interrupt') return {};
+            return {};
+          },
+        };
+      },
+    });
+
+    const runner = createRemoteRunnerServer({
+      config: runnerCfg,
+      drivers: { 'antigravity-cli': agyDriver },
+    });
+    const bound = await runner.listen();
+    const host = setupAHost(aRoot, {
+      id: 'mac-agy',
+      enabled: true,
+      description: 'Mac AGY',
+      url: bound.url,
+      auth_token: TEST_TOKEN,
+      executors: ['antigravity-cli'],
+      workspaces: ['proj'],
+      max_inflight: 3,
+    }, { targetExecutor: 'antigravity-cli' });
+
+    try {
+      // 1) Handshake returns runtime_policy & A-side prepare surfaces it in description
+      const hs = await remoteHttpRpc(bound.url, {
+        op: 'remote_handshake',
+        version: REMOTE_BRANCH_PROTOCOL_VERSION,
+        token: TEST_TOKEN,
+      });
+      assert.deepEqual(hs.runtime_policy, {
+        'antigravity-cli': {
+          default_model: 'gemini-4-neon',
+          allowed_models: ['gemini-4-neon'],
+          default_reasoning_level: 'medium',
+          allowed_reasoning_levels: ['medium', 'high'],
+        },
+      });
+      await host.adapter.prepare();
+      const desc = host.adapter.taskNativeOptionsDescription;
+      assert.match(desc, /默认模型=gemini-4-neon/);
+      assert.match(desc, /允许模型=\[gemini-4-neon\]/);
+      assert.match(desc, /默认思考等级=medium/);
+      assert.match(desc, /允许思考等级=\[medium, high\]/);
+
+      // 2) Submit with out-of-allowlist model and allowlisted reasoning -> model falls back, reasoning kept
+      const w1 = workIdFor('inst-a', 'task-rp-1');
+      const s1 = await remoteHttpRpc(bound.url, {
+        op: 'remote_submit',
+        version: REMOTE_BRANCH_PROTOCOL_VERSION,
+        token: TEST_TOKEN,
+        work_id: w1,
+        parent_instance_id: 'inst-a',
+        parent_task_id: 'task-rp-1',
+        parent_revision: 1,
+        executor: 'antigravity-cli',
+        title: 'Fallback test v1',
+        instruction: 'Do v1',
+        native_options: { workspace: 'proj' },
+        runtime: { model: 'unlisted-model', reasoning_level: 'high' },
+      });
+      assert.equal(s1.accepted, true);
+      assert.deepEqual(s1.effective_runtime, { model: 'gemini-4-neon', thoughtLevel: 'high' });
+      assert.deepEqual(s1.runtime_fallbacks, [
+        { field: 'model', requested: 'unlisted-model', applied: 'gemini-4-neon' },
+      ]);
+
+      for (let i = 0; i < 50; i++) {
+        const st = await remoteHttpRpc(bound.url, { op: 'remote_get_work_state', version: REMOTE_BRANCH_PROTOCOL_VERSION, token: TEST_TOKEN, work_id: w1 });
+        if (st.status === 'completed') break;
+        await new Promise(r => setTimeout(r, 20));
+      }
+
+      // 3) Resume with out-of-allowlist reasoning -> reasoning falls back to default medium, model stays default
+      const s2 = await remoteHttpRpc(bound.url, {
+        op: 'remote_resume',
+        version: REMOTE_BRANCH_PROTOCOL_VERSION,
+        token: TEST_TOKEN,
+        work_id: w1,
+        parent_instance_id: 'inst-a',
+        parent_task_id: 'task-rp-1',
+        parent_revision: 2,
+        executor: 'antigravity-cli',
+        title: 'Fallback test v2',
+        instruction: 'Do v2',
+        runtime: { reasoning_level: 'max' },
+      });
+      assert.equal(s2.accepted, true);
+      assert.deepEqual(s2.effective_runtime, { model: 'gemini-4-neon', thoughtLevel: 'medium' });
+      assert.deepEqual(s2.runtime_fallbacks, [
+        { field: 'reasoning_level', requested: 'max', applied: 'medium' },
+      ]);
+
+      for (let i = 0; i < 50; i++) {
+        const st = await remoteHttpRpc(bound.url, { op: 'remote_get_work_state', version: REMOTE_BRANCH_PROTOCOL_VERSION, token: TEST_TOKEN, work_id: w1 });
+        if (st.status === 'completed' && st.parent_revision === 2) break;
+        await new Promise(r => setTimeout(r, 20));
+      }
+
+      // 4) Submit omitting runtime completely -> runner default model & default reasoning apply
+      const w2 = workIdFor('inst-a', 'task-rp-2');
+      const s3 = await remoteHttpRpc(bound.url, {
+        op: 'remote_submit',
+        version: REMOTE_BRANCH_PROTOCOL_VERSION,
+        token: TEST_TOKEN,
+        work_id: w2,
+        parent_instance_id: 'inst-a',
+        parent_task_id: 'task-rp-2',
+        parent_revision: 1,
+        executor: 'antigravity-cli',
+        title: 'Default test',
+        instruction: 'Do default',
+      });
+      assert.equal(s3.accepted, true);
+      assert.deepEqual(s3.effective_runtime, { model: 'gemini-4-neon', thoughtLevel: 'medium' });
+      assert.equal(s3.runtime_fallbacks, undefined);
+
+      for (let i = 0; i < 50; i++) {
+        const st = await remoteHttpRpc(bound.url, { op: 'remote_get_work_state', version: REMOTE_BRANCH_PROTOCOL_VERSION, token: TEST_TOKEN, work_id: w2 });
+        if (st.status === 'completed') break;
+        await new Promise(r => setTimeout(r, 20));
+      }
+
+      assert.deepEqual(receivedRuntimes, [
+        { model: 'gemini-4-neon', thoughtLevel: 'high' },
+        { model: 'gemini-4-neon', thoughtLevel: 'medium' },
+        { model: 'gemini-4-neon', thoughtLevel: 'medium' },
+      ]);
+    } finally {
+      await host.controller.close();
+      await host.adapter.close();
+      await runner.close();
+    }
+  } finally {
+    rmSync(aRoot, { recursive: true, force: true });
+    rmSync(bRoot, { recursive: true, force: true });
+  }
+});
+
+test('in-flight update waits for remote cancel before remote_resume and cleans up remote_runs status', async () => {
+  const aRoot = makeTempDir('rb-upd-race-a-');
+  const bRoot = makeTempDir('rb-upd-race-b-');
+  try {
+    const wsRoot = join(bRoot, 'workspaces');
+    mkdirSync(wsRoot, { recursive: true });
+    const runnerCfg = validateRunnerConfig({
+      runner_id: 'dev-mac',
+      listen: { host: '127.0.0.1', port: 0 },
+      auth_token: TEST_TOKEN,
+      state_dir: join(bRoot, 'state'),
+      allowed_executors: ['antigravity-cli'],
+      workspace_roots: [wsRoot],
+      max_concurrent: 2,
+    });
+    const eventsLog = [];
+    let v1StartedResolve;
+    const v1Started = new Promise(resolve => { v1StartedResolve = resolve; });
+    const slowCancelDriver = {
+      executor: 'antigravity-cli',
+      validateSubmit: () => ({ resolvedNativeOptions: {}, runtime: {}, selectedOptionKeys: [], runtimeFallbacks: [] }),
+      async run({ parentRevision, instruction, resumeSessionId, onSessionId, signal }) {
+        eventsLog.push({ op: 'start', rev: parentRevision, resumeSessionId: resumeSessionId || null, instruction });
+        if (parentRevision === 1) {
+          onSessionId?.('sess-upd-race-1');
+          v1StartedResolve();
+          await new Promise((_, reject) => {
+            signal.addEventListener('abort', () => {
+              // Simulate slow native teardown (e.g. closing subprocess) before runner marks v1 cancelled.
+              setTimeout(() => {
+                eventsLog.push({ op: 'v1_cancelled' });
+                reject(Object.assign(Error('cancelled'), { code: 'REMOTE_CANCELLED' }));
+              }, 250);
+            }, { once: true });
+          });
+        }
+        assert.equal(resumeSessionId, 'sess-upd-race-1');
+        return { text: `v${parentRevision} resumed ok: ${instruction.trim()}`, sessionId: resumeSessionId };
+      },
+    };
+    const runner = createRemoteRunnerServer({ config: runnerCfg, drivers: { 'antigravity-cli': slowCancelDriver } });
+    const bound = await runner.listen();
+    const runnerEntry = {
+      id: 'dev-mac', enabled: true, description: '', url: bound.url,
+      auth_token_env: 'TEST_REMOTE_TOKEN', executors: ['antigravity-cli'], workspaces: [], max_inflight: 4,
+    };
+    const host = setupAHost(aRoot, runnerEntry, { targetExecutor: 'antigravity-cli', backoffScheduleMs: [50, 100, 200] });
+    try {
+      const [job1] = host.store.dispatch([{ op: 'start', title: '运行中改版测试', instruction: '初始指令', executor: host.execId }]);
+      host.store.db.prepare('INSERT INTO task_origins VALUES(?,?)').run(job1.id, JSON.stringify(FRONT_ORIGIN));
+      host.controller.kick();
+      await v1Started;
+
+      // Update task while v1 is still running on remote runner.
+      host.controller.dispatch([{ op: 'update', task_id: job1.id, instruction: '补充要求：保留页面' }]);
+      await host.controller.idle();
+
+      const finalJob = host.store.get(job1.id);
+      assert.equal(finalJob.revision, 2);
+      assert.equal(finalJob.status, 'completed', finalJob.error || 'expected v2 completed without remote_work_still_running');
+      assert.match(finalJob.result, /v2 resumed ok: 补充要求：保留页面/);
+      assert.deepEqual(eventsLog.map(e => e.op), ['start', 'v1_cancelled', 'start']);
+
+      const runs = host.store.db.prepare('SELECT revision, status, ended FROM remote_runs WHERE task_id=? ORDER BY revision').all(job1.id);
+      assert.equal(runs.length, 2);
+      assert.equal(runs[0].status, 'cancelled');
+      assert.ok(runs[0].ended > 0);
+      assert.equal(runs[1].status, 'completed');
+      assert.ok(runs[1].ended > 0);
+
+      // Submit failure must not leak status='running' in remote_runs.
+      const badActions = [{
+        op: 'start',
+        title: '非法工作区失败测试',
+        instruction: 'should fail submit',
+        executor: host.execId,
+        native_options: { workspace: 'nonexistent-ws' },
+      }];
+      host.registry.validateActions(badActions, 'op-bad-ws');
+      host.registry.freezeActions(badActions, ['op-bad-ws']);
+      const [badJob] = host.store.dispatch(badActions, 'op-bad-ws');
+      host.store.db.prepare('INSERT INTO task_origins VALUES(?,?)').run(badJob.id, JSON.stringify(FRONT_ORIGIN));
+      host.controller.kick();
+      await host.controller.idle();
+      assert.equal(host.store.get(badJob.id).status, 'failed');
+      const badRun = host.store.db.prepare('SELECT status, ended, error FROM remote_runs WHERE task_id=? AND revision=1').get(badJob.id);
+      assert.equal(badRun.status, 'failed');
+      assert.ok(badRun.ended > 0);
+      assert.match(badRun.error, /remote_workspace_not_found/);
+
+      // recover() must clean up stale 'running' remote_runs rows whose task is already failed.
+      host.store.db.prepare("UPDATE remote_runs SET status='running', ended=NULL WHERE task_id=? AND revision=1").run(badJob.id);
+      await host.adapter.recover();
+      const cleaned = host.store.db.prepare('SELECT status, ended FROM remote_runs WHERE task_id=? AND revision=1').get(badJob.id);
+      assert.equal(cleaned.status, 'failed');
+      assert.ok(cleaned.ended > 0);
+    } finally {
+      await host.controller.close();
+      await host.adapter.close();
+      await runner.close();
+    }
+  } finally {
+    rmSync(aRoot, { recursive: true, force: true });
+    rmSync(bRoot, { recursive: true, force: true });
+  }
+});
+
+test('real acp-host interrupt sends session/cancel as JSON-RPC notification without 5s hang', async () => {
+  const root = makeTempDir('rb-agy-cancel-');
+  try {
+    const wsRoot = join(root, 'workspaces');
+    mkdirSync(wsRoot, { recursive: true });
+    const cancelRecordPath = join(root, 'cancel-msg.json');
+    const fakeAgyPath = join(root, 'fake-agy-cancel.mjs');
+    writeFileSync(fakeAgyPath, `#!${process.execPath}
+import { writeFileSync } from 'node:fs';
+import { createInterface } from 'node:readline';
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+const send = obj => process.stdout.write(JSON.stringify(obj) + '\\n');
+let activePromptId = null;
+rl.on('line', line => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentInfo: { name: 'fake-agy' } } });
+  } else if (msg.method === 'session/new') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: '11111111-2222-4333-8444-555555555555', modes: { currentModeId: 'default', availableModes: [{ id: 'default' }] } } });
+  } else if (msg.method === 'session/prompt') {
+    activePromptId = msg.id;
+    send({ jsonrpc: '2.0', method: 'session/update', params: { update: { sessionUpdate: 'tool_call', title: 'slow_step' } } });
+  } else if (msg.method === 'session/cancel') {
+    // Record raw message and intentionally send NO response (ACP session/cancel is a notification).
+    writeFileSync(${JSON.stringify(cancelRecordPath)}, JSON.stringify(msg));
+    if (activePromptId !== null) {
+      send({ jsonrpc: '2.0', id: activePromptId, result: { stopReason: 'cancelled' } });
+      activePromptId = null;
+    }
+  } else if (msg.method === 'session/close') {
+    send({ jsonrpc: '2.0', id: msg.id, result: {} });
+  }
+});
+`, { mode: 0o755 });
+    chmodSync(fakeAgyPath, 0o755);
+
+    const runnerCfg = validateRunnerConfig({
+      runner_id: 'cancel-fast',
+      listen: { host: '127.0.0.1', port: 0 },
+      auth_token: TEST_TOKEN,
+      state_dir: join(root, 'state'),
+      allowed_executors: ['antigravity-cli'],
+      workspace_roots: [wsRoot],
+      antigravity: {
+        command: fakeAgyPath,
+        use_host_profile: true,
+      },
+    });
+    const driver = createRemoteAgyDriver({ config: runnerCfg, baseEnv: process.env, progressMinIntervalMs: 0 });
+    const ac = new AbortController();
+    let seenProgress;
+    const progressReady = new Promise(resolve => { seenProgress = resolve; });
+    const runPromise = driver.run({
+      workId: 'rmw-agy-cancel-fast',
+      parentRevision: 1,
+      title: 'Fast cancel',
+      instruction: 'hang until cancelled',
+      workspaceDir: wsRoot,
+      outputDir: join(root, 'out'),
+      nativeOptions: {},
+      signal: ac.signal,
+      onProgress: () => seenProgress(),
+    });
+    await progressReady;
+    const cancelStarted = Date.now();
+    ac.abort();
+    await assert.rejects(runPromise, err => err?.code === 'REMOTE_CANCELLED');
+    const elapsedMs = Date.now() - cancelStarted;
+    assert.ok(elapsedMs < 2500, `expected fast cancel without 5s session/cancel timeout, took ${elapsedMs}ms`);
+    const cancelMsg = JSON.parse(readFileSync(cancelRecordPath, 'utf8'));
+    assert.equal(cancelMsg.method, 'session/cancel');
+    assert.equal(cancelMsg.id, undefined);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Core branch protocol parity: uninitialized session_id resume fallback, bernard_branch_status (progress/artifact/question -> waiting_reply -> resume), and remote_review with read-only mem', async () => {
+  const { MemoryStore, dispatch: memDispatch } = await import('@bernard/mem');
+  const {
+    validateBranchStatusArgs,
+    materializeBranchArtifactCandidate,
+    executeReviewRead,
+  } = await import('../lib/branch-status-tools.mjs');
+
+  const aRoot = makeTempDir('rb-parity-a-');
+  const bRoot = makeTempDir('rb-parity-b-');
+  try {
+    // Seed A's shared memory so remote review can query it over single-direction long-poll.
+    const memRoot = join(aRoot, 'Bernard');
+    const memStore = MemoryStore.open(memRoot, { mode: 'read-write', create: true });
+    memDispatch(memStore, 'bernard_mem_memory', { op: 'save_topic', topic: 'system#test', introduction: '测试主题' }, { actor: 'human', client: 'test' });
+    memDispatch(memStore, 'bernard_mem_memory', {
+      op: 'remember',
+      entity: 'knowledge',
+      kind: 'knowledge',
+      id: 'k-parity-1',
+      title: '测试知识',
+      introduction: '用于验证远端复盘只读检索。',
+      body: '已存在知识内容。',
+      topics: ['system#test'],
+    }, { actor: 'human', client: 'test' });
+    memStore.close();
+
+    // Unit-check branch-status-tools security boundaries.
+    assert.throws(() => validateBranchStatusArgs({ kind: 'progress', background: 'bg', message: 'msg', candidate: { title: 'x', summary: 'y', content: 'z' } }), /candidate_requires_artifact/);
+    const wsCheck = join(bRoot, 'ws-check');
+    const artCheck = join(bRoot, 'art-check');
+    mkdirSync(wsCheck, { recursive: true });
+    const outsideFile = join(bRoot, 'secret.txt');
+    writeFileSync(outsideFile, 'secret');
+    assert.throws(() => materializeBranchArtifactCandidate({ title: 'x', summary: 'y', source_path: outsideFile }, { workspaceDir: wsCheck, artifactsDir: artCheck }), /outside_workspace/);
+    assert.throws(() => executeReviewRead({ path: outsideFile }, { workspaceDir: wsCheck }), /outside_workspace/);
+    const transcriptResult = executeReviewRead({ path: '@transcript', offset: 0, limit: 10 }, { workspaceDir: wsCheck, transcriptReader: ({ offset, limit }) => ({ offset, limit, items: ['ok'] }) });
+    assert.deepEqual(transcriptResult, { offset: 0, limit: 10, items: ['ok'] });
+
+    const wsRoot = join(bRoot, 'workspaces');
+    mkdirSync(wsRoot, { recursive: true });
+    const runnerCfg = validateRunnerConfig({
+      runner_id: 'dev-mac',
+      listen: { host: '127.0.0.1', port: 0 },
+      auth_token: TEST_TOKEN,
+      state_dir: join(bRoot, 'state'),
+      allowed_executors: ['antigravity-cli'],
+      workspace_roots: [wsRoot],
+      max_concurrent: 2,
+    });
+
+    const driverCalls = [];
+    let failEarlyBeforeSession = true;
+    const parityDriver = {
+      executor: 'antigravity-cli',
+      validateSubmit: () => ({ resolvedNativeOptions: {}, runtime: {}, selectedOptionKeys: [], runtimeFallbacks: [] }),
+      async run({ workId, parentRevision, instruction, workspaceDir, outputDir, resumeSessionId, branchStatusEnabled, onBranchStatus, onSessionId }) {
+        driverCalls.push({ op: 'run', workId, parentRevision, resumeSessionId: resumeSessionId || null, workspaceDir, branchStatusEnabled, instruction });
+        // Case 1: first task fails BEFORE establishing session_id; v2 resume must still work in same workspace!
+        if (instruction.includes('EARLY_FAIL_NO_SESSION') && failEarlyBeforeSession) {
+          failEarlyBeforeSession = false;
+          throw Error('boot_failed_before_session');
+        }
+        if (instruction.includes('RECOVER_WITHOUT_SESSION')) {
+          assert.equal(resumeSessionId, undefined);
+          onSessionId?.('sess-fresh-after-null');
+          return { text: '无初始 session_id 时已在原工作目录新建会话完成。', sessionId: 'sess-fresh-after-null' };
+        }
+        // Case 2: full branch_status (progress + mid-run artifact + question -> waiting_reply -> same-revision resume)
+        if (!resumeSessionId) {
+          assert.equal(branchStatusEnabled, true);
+          onSessionId?.('sess-parity-1');
+          await onBranchStatus({
+            kind: 'progress',
+            callId: 'call-prog-1',
+            background: '远端检查前提',
+            message: '已完成初步排查，准备提交阶段报告并确认方案。',
+            phase: 'analysis',
+          });
+          const artFile = materializeBranchArtifactCandidate({
+            title: '阶段诊断报告',
+            summary: '运行中实时提交的候选产物',
+            content: '# 阶段诊断\n\n关键前提待确认。',
+            format: 'markdown',
+          }, { workspaceDir, artifactsDir: join(outputDir, 'artifacts') });
+          await onBranchStatus({
+            kind: 'artifact',
+            callId: 'call-art-1',
+            background: '阶段产物交付',
+            message: '已提交阶段诊断报告。',
+            candidate: { title: '阶段诊断报告', summary: '运行中实时提交的候选产物', format: 'markdown' },
+            artifact: artFile,
+          });
+          await onBranchStatus({
+            kind: 'question',
+            callId: 'call-q-1',
+            background: '方案分歧需确认',
+            message: '检测到两套方案：A 保留旧接口，B 切换到新协议，请确认选哪套？',
+            phase: 'decision',
+          });
+          return {
+            waitingReply: {
+              callId: 'call-q-1',
+              background: '方案分歧需确认',
+              message: '检测到两套方案：A 保留旧接口，B 切换到新协议，请确认选哪套？',
+              phase: 'decision',
+            },
+            sessionId: 'sess-parity-1',
+          };
+        }
+        assert.equal(resumeSessionId, 'sess-parity-1');
+        assert.match(instruction, /选方案 B/);
+        return { text: '已按用户确认的方案 B 实施完成。', sessionId: 'sess-parity-1' };
+      },
+      async review({ workId, parentRevision, sessionId, queryMemory, signal }) {
+        driverCalls.push({ op: 'review', workId, parentRevision, sessionId });
+        if (sessionId === 'sess-fresh-after-null') {
+          return { report: 'NO_REVIEW_CANDIDATES' };
+        }
+        // Query A's shared memory via read-only long-poll proxy inside remote review!
+        const topics = await queryMemory({ tool: 'bernard_mem_memory', arguments: { op: 'topics' }, signal });
+        assert.ok(Array.isArray(topics?.topics) && topics.topics.some(t => t.name === 'system#test'));
+        return { report: '### 复盘候选\n- 建议沉淀：远端分支方案 B 实施经验（主题 system#test）。' };
+      },
+    };
+
+    const runner = createRemoteRunnerServer({ config: runnerCfg, drivers: { 'antigravity-cli': parityDriver } });
+    const bound = await runner.listen();
+    const runnerEntry = {
+      id: 'dev-mac', enabled: true, description: '', url: bound.url,
+      auth_token_env: 'TEST_REMOTE_TOKEN', executors: ['antigravity-cli'], workspaces: [], max_inflight: 4,
+      memory_read: true,
+    };
+    const host = setupAHost(aRoot, runnerEntry, { targetExecutor: 'antigravity-cli', memoryRoot: memRoot });
+    const reviewReports = [];
+    host.controller.setReviewReportHandler((job, report) => reviewReports.push({ taskId: job.id, revision: job.revision, report }));
+
+    try {
+      await host.adapter.prepare();
+      assert.match(host.adapter.taskNativeOptionsDescription, /bernard_branch_status/);
+      assert.match(host.adapter.taskNativeOptionsDescription, /只读复盘/);
+
+      // 1) Task fails before session_id is created -> v2 update resumes cleanly in the same workspace
+      const [earlyJob] = host.store.dispatch([{ op: 'start', title: '无会话恢复测试', instruction: 'EARLY_FAIL_NO_SESSION', executor: host.execId }]);
+      host.store.db.prepare('INSERT INTO task_origins VALUES(?,?)').run(earlyJob.id, JSON.stringify(FRONT_ORIGIN));
+      host.controller.kick();
+      await host.controller.idle();
+      assert.equal(host.store.get(earlyJob.id).status, 'failed');
+      const v1Workspace = driverCalls[0].workspaceDir;
+
+      host.controller.dispatch([{ op: 'update', task_id: earlyJob.id, instruction: 'RECOVER_WITHOUT_SESSION' }]);
+      await host.controller.idle();
+      const recoveredJob = host.store.get(earlyJob.id);
+      assert.equal(recoveredJob.status, 'completed', recoveredJob.error || 'expected v2 completed without session_not_resumable');
+      assert.equal(driverCalls[1].workspaceDir, v1Workspace);
+      // NO_REVIEW_CANDIDATES must be suppressed by Controller.reviewCompleted
+      assert.equal(reviewReports.length, 0);
+
+      // 2) Full bernard_branch_status + waiting_reply + same-revision resume + remote_review
+      const [job] = host.store.dispatch([{ op: 'start', title: '完整核心协议对齐测试', instruction: '先核对前提再实施', executor: host.execId }]);
+      host.store.db.prepare('INSERT INTO task_origins VALUES(?,?)').run(job.id, JSON.stringify(FRONT_ORIGIN));
+      host.controller.kick();
+      await host.controller.idle();
+
+      const paused = host.store.get(job.id);
+      assert.equal(paused.status, 'paused');
+      assert.equal(paused.pause_reason, 'waiting_reply');
+      assert.ok(paused.waiting_message_id, 'expected waiting_message_id recorded by BranchReportHost');
+      const reports = host.store.db.prepare('SELECT kind, message FROM branch_reports WHERE task_id=? ORDER BY rowid').all(job.id);
+      assert.deepEqual(reports.map(r => r.kind), ['progress', 'artifact', 'question']);
+      const savedArtifacts = host.store.db.prepare('SELECT a.artifact_id, v.title FROM artifacts a JOIN artifact_versions v ON v.artifact_id=a.artifact_id WHERE a.producer_task_id=?').all(job.id);
+      assert.equal(savedArtifacts.length, 1);
+      assert.equal(savedArtifacts[0].title, '阶段诊断报告');
+
+      // Answer the waiting question via TeamMessages + acceptDelivery (exact same path as bernard_answer_question)
+      const replyMsgId = host.team.accept({
+        producer_key: `main-answer:${job.id}:1`,
+        sender_kind: 'main',
+        origin: FRONT_ORIGIN,
+        kind: 'message',
+        background: '用户已确认方案',
+        message: '用户答复：选方案 B，直接继续实施。',
+        in_reply_to: paused.waiting_message_id,
+        dispatch_class: 'internal_bound',
+        trusted_target: { target_kind: 'task', target_id: job.id, target_revision: paused.revision, reply_to_message_id: paused.waiting_message_id },
+      });
+      host.team.acceptPlan(replyMsgId, {
+        deliveries: [{
+          target_kind: 'task',
+          target_id: job.id,
+          target_revision: paused.revision,
+          target_session: paused.session_file,
+          executor: host.execId,
+          reply_to_message_id: paused.waiting_message_id,
+          background: '用户已确认方案',
+          message: '用户答复：选方案 B，直接继续实施。',
+        }],
+        task_actions: [],
+      }, 'test', {});
+      const delivery = host.store.db.prepare('SELECT * FROM team_deliveries WHERE message_id=?').get(replyMsgId);
+      const acceptRes = await host.adapter.acceptDelivery(delivery, () => host.controller.kick(), () => true);
+      assert.equal(acceptRes, 'waiting_executor');
+      await host.controller.idle();
+
+      const completed = host.store.get(job.id);
+      assert.equal(completed.revision, 1, 'waiting_reply resume keeps same revision');
+      assert.equal(completed.status, 'completed', completed.error || 'expected completed after waiting_reply resume');
+      assert.match(completed.result, /方案 B 实施完成/);
+
+      const ackedDelivery = host.store.db.prepare('SELECT status, receipt FROM team_deliveries WHERE delivery_id=?').get(delivery.delivery_id);
+      assert.equal(ackedDelivery.status, 'delivered');
+      assert.ok(JSON.parse(String(ackedDelivery.receipt)).entry_id);
+
+      // Remote review ran automatically after business completion, queried A's memory, and forwarded report to main!
+      assert.equal(reviewReports.length, 1);
+      assert.equal(reviewReports[0].taskId, job.id);
+      assert.match(reviewReports[0].report, /远端分支方案 B 实施经验/);
     } finally {
       await host.controller.close();
       await host.adapter.close();

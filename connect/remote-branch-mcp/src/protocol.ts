@@ -51,6 +51,13 @@ export interface RemoteCapabilities {
   [key: string]: unknown;
 }
 
+export interface RemoteRuntimePolicy {
+  default_model?: string;
+  allowed_models?: string[];
+  default_reasoning_level?: string;
+  allowed_reasoning_levels?: string[];
+}
+
 export interface RemoteHandshakeResult {
   version: number;
   kind: string;
@@ -61,6 +68,7 @@ export interface RemoteHandshakeResult {
   executors: string[];
   workspaces: string[];
   max_concurrent: number;
+  runtime_policy?: Record<string, RemoteRuntimePolicy>;
 }
 
 export interface RemoteInteractionChoice {

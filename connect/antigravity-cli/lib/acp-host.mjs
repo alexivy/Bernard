@@ -684,7 +684,7 @@ export async function serve({spawnProcess=spawn,environment=process.env}={}){
         aborting=true;
         finishInteractions();
         if(child&&!acpClosed&&sessionId){
-          try{await acpRequest('session/cancel',{sessionId},5000);}catch{}
+          try{acpSend({jsonrpc:'2.0',method:'session/cancel',params:{sessionId}});}catch{}
         }
         value={interrupted:true};
       }else if(op==='close'){
