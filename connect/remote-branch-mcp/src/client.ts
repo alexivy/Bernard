@@ -37,6 +37,7 @@ import {
   remoteHttpRpc,
   resolveRunnerAuthToken,
   validateWorkspaceName,
+  shortId,
   workIdFor,
 } from './protocol.js';
 
@@ -523,7 +524,7 @@ export class RemoteBranchClient {
 
     const taskId = params.task_id !== undefined
       ? validateNonEmptyString(params.task_id, 'task_id', 128)
-      : randomUUID();
+      : shortId('t');
     const workId = workIdFor(this.callerId, taskId);
 
     const submitRes = await this.callRunner<RemoteSubmitResult>(

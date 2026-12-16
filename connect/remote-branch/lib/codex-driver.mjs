@@ -18,7 +18,7 @@ import {
   materializeBranchArtifactCandidate,
   validateBranchStatusArgs,
 } from './branch-status-tools.mjs';
-import { resolveRunnerRuntime } from './protocol.mjs';
+import { buildRemoteBranchContext, resolveRunnerRuntime } from './protocol.mjs';
 
 const FOREIGN_ENV_RE = /^(?:OPENAI_|ANTHROPIC_|CLAUDE_|CODEX_|AGY_|ANTIGRAVITY_|TADA_|AWS_|AZURE_|BEDROCK_|VERTEX_|GOOGLE_|GEMINI_|GCLOUD_|CLOUD_ML_|CLOUDSDK_|PI_CODING_AGENT_DIR$|NODE_OPTIONS$|LD_PRELOAD$|DYLD_INSERT_LIBRARIES$|BERNARD_|PI_|(?:HTTP|HTTPS|ALL|NO)_PROXY$)/i;
 const PROXY_KEYS = new Set(['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY', 'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy']);
@@ -235,10 +235,24 @@ export function createRemoteCodexDriver({
         '直接将业务结论作为最终答复返回；不要在答复中倾倒原始日志或密钥。',
       ].join('\n');
 
+      const branchContext = buildRemoteBranchContext({
+        runnerConfig: config,
+        executor: 'codex-cli',
+        workId,
+        parentRevision,
+        workspaceDir,
+        nativeOptions: resolvedNativeOptions,
+        runtime: normalizedRuntime,
+        branchStatusEnabled,
+        memoryReadEnabled: Boolean(memoryRead?.enabled),
+        artifactsDir,
+      });
+      const fullBranchInstructions = [branchInstructions, branchContext].filter(Boolean).join('\n\n');
+
       const hookDescriptorPath = join(outputDir, 'hook.json');
       const hookDescriptor = {
         state: outputDir,
-        instructions: branchInstructions,
+        instructions: fullBranchInstructions,
         review: '',
         mode: 'branch',
         nativeSubagents: false,
@@ -473,7 +487,7 @@ export function createRemoteCodexDriver({
           model: normalizedRuntime?.model || started?.model,
           reasoningEffort: normalizedRuntime?.reasoningEffort ?? started?.reasoningEffort,
         };
-        const prompt = `[Bernard远程执行分支；工作 ${workId}；版本 ${parentRevision}]\n事项：${title}\n工作目录：${workspaceDir}\n${branchInstructions}\n\n要求：\n${instruction}`;
+        const prompt = `[Bernard远程执行分支；工作 ${workId}；版本 ${parentRevision}]\n事项：${title}\n工作目录：${workspaceDir}\n${fullBranchInstructions}\n\n要求：\n${instruction}`;
         const clientId = 'bernard-remote:' + randomUUID();
         let result = await session.runTurn({
           threadId,

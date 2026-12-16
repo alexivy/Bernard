@@ -14,6 +14,7 @@ export type RemoteRunnerEntry = {
   max_inflight: number;
   memory_read?: boolean;
 };
+export function shortId(prefix: string, length?: number): string;
 export function workIdFor(parentInstanceId: string, taskId: string): string;
 export function formatRemoteExecutorId(runnerId: string, executor: string): string;
 export function parseRemoteExecutorId(value: string): { runnerId: string; executor: string } | null;

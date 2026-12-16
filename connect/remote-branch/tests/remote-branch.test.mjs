@@ -623,7 +623,7 @@ test('antigravity runner config validation, artifacts helper, buildAgyEnv modes,
     assert.match(isolated.env.NO_PROXY, /127\.0\.0\.1/);
     assert.equal(isolated.env.BERNARD_AGY_EXECUTABLE, '/usr/local/bin/agy');
 
-    // buildAgyEnv: host-profile mode preserves Windows host vars + host proxy with loopback NO_PROXY, strips Bernard/Node vars
+    // buildAgyEnv: login-only host reuse isolates HOME/USERPROFILE/.gemini while preserving Windows OS/proxy vars and stripping Bernard/Node/AI vars
     const hostBaseEnv = {
       Path: 'C:\\Windows\\System32;C:\\Users\\Alice\\AppData\\Roaming\\npm',
       USERPROFILE: 'C:\\Users\\Alice',
@@ -644,9 +644,10 @@ test('antigravity runner config validation, artifacts helper, buildAgyEnv modes,
       DYLD_INSERT_LIBRARIES: '/tmp/lib.dylib',
     };
     const hostReuse = buildAgyEnv(hostCfg, hostBaseEnv, { platform: 'win32' });
-    assert.equal(hostReuse.useHostProfile, true);
-    assert.equal(hostReuse.env.USERPROFILE, 'C:\\Users\\Alice');
-    assert.equal(hostReuse.env.HOME, 'C:\\Users\\Alice');
+    assert.equal(hostReuse.useHostProfile, false);
+    assert.equal(hostReuse.shareHostLogin, true);
+    assert.equal(hostReuse.env.USERPROFILE, join(baseCfg.state_dir, 'agy-home'));
+    assert.equal(hostReuse.env.HOME, join(baseCfg.state_dir, 'agy-home'));
     assert.equal(hostReuse.env.APPDATA, 'C:\\Users\\Alice\\AppData\\Roaming');
     assert.equal(hostReuse.env.LOCALAPPDATA, 'C:\\Users\\Alice\\AppData\\Local');
     assert.equal(hostReuse.env.SYSTEMROOT, 'C:\\Windows');
@@ -941,8 +942,9 @@ test('end-to-end remote:win-pc:antigravity-cli: handshake, runtime, progress, ap
       assert.equal(answered.size, 3);
       assert.equal(recordedStarts.length, 1);
       assert.deepEqual(recordedStarts[0].runtime, { model: 'gemini-4-neon', thoughtLevel: 'high' });
-      assert.equal(recordedStarts[0].useHostProfile, true);
-      assert.equal(recordedStarts[0].skipGuardHookInstall, true);
+      assert.equal(recordedStarts[0].useHostProfile, false);
+      assert.equal(recordedStarts[0].skipGuardHookInstall, false);
+      assert.equal(recordedStarts[0].nativeOptions?.allowSharedOsKeyring, true);
       assert.equal(existsSync(join(done.cwd, 'remote-artifacts/win-report.md')), true);
       assert.equal(existsSync(join(done.cwd, 'remote-artifacts/win-chart.html')), true);
       assert.equal(existsSync(join(done.cwd, 'remote-artifacts/skip.log')), false);
@@ -993,13 +995,13 @@ test('end-to-end remote:win-pc:antigravity-cli: handshake, runtime, progress, ap
   }
 });
 
-test('real acp-host with use_host_profile:true skips hooks.json modification while keeping branchToolGuard active', async () => {
+test('real acp-host with login-only host reuse isolates .gemini and keeps host hooks.json untouched while installing isolated guard', async () => {
   const root = makeTempDir('rb-agy-realhost-');
   try {
     const fakeHostHome = join(root, 'host-home');
     const wsRoot = join(root, 'workspaces');
     const binDir = join(root, 'bin');
-    mkdirSync(fakeHostHome, { recursive: true });
+    mkdirSync(join(fakeHostHome, 'Library', 'Keychains'), { recursive: true });
     mkdirSync(wsRoot, { recursive: true });
     mkdirSync(binDir, { recursive: true });
 
@@ -1081,8 +1083,10 @@ rl.on('line', async line => {
     assert.equal(parsed.outbound, 'reject_once');
     assert.equal(parsed.recursive, 'reject_once');
     assert.equal(parsed.normal, 'allow_once');
-    // Crucial: hooks.json in host HOME must NOT have been created or modified
+    // Crucial: hooks.json in host HOME must NOT have been created or modified,
+    // while isolated agy-home gets bernard-agy-guard and (on macOS) only Library/Keychains symlinked.
     assert.equal(existsSync(join(fakeHostHome, '.gemini/config/hooks.json')), false);
+    assert.equal(existsSync(join(root, 'state/agy-home/.gemini/config/hooks.json')), true);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -2471,8 +2475,11 @@ test('Core branch protocol parity: uninitialized session_id resume fallback, ber
     writeFileSync(outsideFile, 'secret');
     assert.throws(() => materializeBranchArtifactCandidate({ title: 'x', summary: 'y', source_path: outsideFile }, { workspaceDir: wsCheck, artifactsDir: artCheck }), /outside_workspace/);
     assert.throws(() => executeReviewRead({ path: outsideFile }, { workspaceDir: wsCheck }), /outside_workspace/);
-    const transcriptResult = executeReviewRead({ path: '@transcript', offset: 0, limit: 10 }, { workspaceDir: wsCheck, transcriptReader: ({ offset, limit }) => ({ offset, limit, items: ['ok'] }) });
-    assert.deepEqual(transcriptResult, { offset: 0, limit: 10, items: ['ok'] });
+    const insideFile = join(wsCheck, 'report.md');
+    writeFileSync(insideFile, 'hello review');
+    const insideResult = executeReviewRead({ path: 'report.md', offset: 0, limit: 10 }, { workspaceDir: wsCheck });
+    assert.equal(insideResult.text, 'hello revi');
+    assert.equal(insideResult.next_offset, 10);
 
     const wsRoot = join(bRoot, 'workspaces');
     mkdirSync(wsRoot, { recursive: true });

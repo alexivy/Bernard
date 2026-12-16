@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { shortId } from './protocol.mjs';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -234,7 +235,11 @@ export class RunnerStore {
     return Number(row?.seq || 0);
   }
 
-  createInteraction({ interactionId = randomUUID(), workId, parentRevision, kind, summary, choices, payload, ttlMs }) {
+  createInteraction({ interactionId, workId, parentRevision, kind, summary, choices, payload, ttlMs }) {
+    if (!interactionId) {
+      interactionId = shortId('i');
+      while (this.getInteraction(interactionId)) interactionId = shortId('i');
+    }
     const now = Date.now(), expiresAt = now + ttlMs;
     this.db.prepare(`
       INSERT INTO interactions(interaction_id,work_id,parent_revision,kind,summary,choices,payload,status,response,expires_at,created,updated)

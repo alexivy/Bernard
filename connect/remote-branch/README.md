@@ -60,14 +60,15 @@ where.exe agy
 agy --version
 ```
 
-If you reuse the Windows user's existing Google login (`use_host_profile: true`), confirm `agy` is already authenticated in your normal terminal before starting the runner.
+If you reuse the host OS user's existing Google login (`native_options.allowSharedOsKeyring: true`, or legacy `use_host_profile: true`), confirm `agy` is already authenticated in your normal terminal before starting the runner.
 
 ### 2. Runner Config Template (`C:\BernardRunner\runner.json`)
 
-- **Host-profile reuse mode (`use_host_profile: true`)**: Reuses the Windows user's existing Google login, `.gemini` skills/MCP/plugins, and system proxy (with loopback `NO_PROXY` automatically appended), without modifying `~/.gemini/config/hooks.json`. Bernard's ACP host still enforces `branchToolGuard` (blocking direct IM/outbound delivery, recursive `tada_tasks`, post-settlement calls, and 3/5/3 repeat loops) and forwards approvals/questions/plans back to **A**'s `main`.
-- **Isolated mode (default, `use_host_profile: false` or omitted)**: Isolates `HOME`/`USERPROFILE` under `antigravity.agy_home` (or `<state_dir>\agy-home`) and enforces private instance credentials (`GEMINI_API_KEY` / `GOOGLE_APPLICATION_CREDENTIALS` / `AGY_ADC_AUTH` / private OAuth file, or `native_options.allowSharedOsKeyring: true`). Do not set `agy_home` together with `use_host_profile: true`.
+- **Always-isolated `.gemini` profile**: `HOME`/`USERPROFILE`/`XDG_*` are always isolated under `antigravity.agy_home` (or `<state_dir>/agy-home`). Host `~/.gemini` plugins, hooks, MCP servers, and skills are **never** loaded, and host `~/.gemini/config/hooks.json` is never modified; Bernard installs `bernard-agy-guard` into the isolated `.gemini/config/hooks.json` alongside ACP `branchToolGuard`.
+- **Reusing host OS login only (`native_options.allowSharedOsKeyring: true`)**: Reuses the OS keyring/Keychain login without sharing host `.gemini` customizations (on macOS, symlinks only `<agy_home>/Library/Keychains` to the host `~/Library/Keychains`; on Windows/Linux, uses the OS credential store). Legacy `use_host_profile: true` is kept as a login-only alias that also inherits host proxy env vars when `antigravity.proxy` is omitted (still keeping `.gemini` fully isolated).
+- **Private instance credentials (`allowSharedOsKeyring: false` or omitted)**: Enforces private credentials (`GEMINI_API_KEY` / `GOOGLE_APPLICATION_CREDENTIALS` / `AGY_ADC_AUTH` / private OAuth file inside `agy_home`).
 
-Example (`use_host_profile: true`):
+Example (reusing host OS login with isolated `.gemini`):
 
 ```json
 {
@@ -83,9 +84,9 @@ Example (`use_host_profile: true`):
   },
   "max_concurrent": 2,
   "antigravity": {
-    "use_host_profile": true,
     "native_options": {
       "mode": "default",
+      "allowSharedOsKeyring": true,
       "allowDangerouslySkipPermissions": false,
       "allowTaskPermissionOverrides": false
     }
@@ -106,6 +107,11 @@ Optional fields under `antigravity` (and `runtime_policy` is also supported unde
   ```
 - `proxy`: Explicit proxy override (e.g. `{ "HTTPS_PROXY": "http://127.0.0.1:7890" }`); loopback `127.0.0.1,localhost,::1` is always merged into `NO_PROXY`. Omit in `use_host_profile: true` mode to inherit host proxy settings.
 - `env`: Extra non-protected environment variables for the ACP host.
+- `context_file`: Optional absolute path to a non-symlink regular text/Markdown file (≤ 16 KiB) with executor-specific branch context injected into business turns (excluded from isolated review).
+
+Optional top-level runner context fields in `runner.json`:
+- `environment_file`: Optional absolute path to a non-symlink regular text/Markdown file (≤ 32 KiB) describing the remote host environment, toolchains, and workspace conventions. Injected alongside live auto-probed host facts (OS/arch/shell/frozen mode) into every remote branch business run.
+- `environment_summary`: Optional short string (≤ 1000 chars) advertised via `remote_handshake` to A's `main` alongside auto-probed host facts (defaults to host facts plus a compact excerpt of `environment_file` when configured).
 
 ### 3. Generate Token & Start Runner (PowerShell)
 

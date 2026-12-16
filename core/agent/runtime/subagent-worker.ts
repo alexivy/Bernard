@@ -12,6 +12,7 @@ import {BranchProcess,RESULT_BYTES} from './branch-process.ts';
 import {applyNodeLLMProxyEnv} from '../../dependencies/model-proxy.mjs';
 import {sessionPath} from './pi-session-budget.ts';
 import {resumeWaitingReply,pendingBranchDeliveries,bindBranchDeliveries,blockDeliveryEvidence} from './branch-delivery.ts';
+import {buildLocalBranchContext} from './branch-runtime-context.mjs';
 import type {DeliveryEvidence} from './executors.ts';
 export type {DeliveryEvidence} from './executors.ts';
 type LiveBranch={revision:number;process:BranchProcess;file?:string;sessionId?:string;question?:string;stopped:boolean;runId:string};
@@ -166,9 +167,12 @@ export class SubagentExecutor {
     this.store.db.prepare('INSERT OR REPLACE INTO subagent_runs VALUES(?,?,?,?,?,?,NULL)').run(job.id,revision,runId,currentFile,'running',Date.now());
     try{
      const runtime=job.runtime_snapshot;
+     const branchRuntimeCtx=buildLocalBranchContext({
+      root:this.config.cwd,executor:'pi-subagents-sdk',taskId:job.id,revision,cwd:job.cwd,runtimeSnapshot:runtime,
+     });
      await child.request('initialize',{oldFile,cwd:job.cwd,configCwd:this.config.cwd,title:job.title,model:runtime?.resolved_model,
       thinking:runtime?.resolved_native_reasoning&&typeof runtime.resolved_native_reasoning==='object'?(runtime.resolved_native_reasoning as {thinkingLevel?:string}).thinkingLevel:this.config.workerThinking,
-      workerPrompt,sessionDir:join(this.config.stateRoot,'subagent-sessions')});
+      workerPrompt:`${workerPrompt}\n${branchRuntimeCtx}`,sessionDir:join(this.config.stateRoot,'subagent-sessions')});
      const prompt=(replies.length&&!events.length?'[Bernard main 对来源事项的答复]\n':`[TADA requirements through v${revision}]\n`)+`事项：${job.title}\n工作目录：${job.cwd}\n`+
       events.map(e=>`要求v${e.revision}（${e.action}）：${e.text}`).join('\n\n')+'\n\n按仍有效的要求执行；正常最终答复即为本轮交付。'+replies.map(r=>'\n\n'+deliveryText(r)).join('');
      const result=await child.request('run',{prompt},0);

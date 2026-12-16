@@ -12,7 +12,7 @@ import {StringDecoder} from 'node:string_decoder';
 import {branchToolGuard,approvedBernardTool,extractToolInvocation} from '../hooks/pre-tool-guard.mjs';
 import {agyModes,validateAgyNativeOptions} from './native-options.mjs';
 import {isPlanRequest,isQuestionRequest} from './native-interaction.mjs';
-import {lookupReceipts,readTranscriptExcerpt} from './transcript.mjs';
+import {lookupReceipts} from './transcript.mjs';
 
 const HOOK_SCRIPT=fileURLToPath(new URL('../hooks/pre-tool-guard.mjs',import.meta.url));
 const HOOK_KEY='bernard-agy-guard';
@@ -477,8 +477,6 @@ export async function serve({spawnProcess=spawn,environment=process.env}={}){
       let value;
       if(op==='lookup'){
         value=lookupReceipts({home:effectiveHome,...params});
-      }else if(op==='readTranscript'){
-        value=readTranscriptExcerpt(effectiveHome,params.sessionId,params);
       }else if(op==='check'){
         const executable=agyExecutable(environment);
         value={ready:true,executable};
@@ -561,9 +559,23 @@ export async function serve({spawnProcess=spawn,environment=process.env}={}){
           clientInfo:{name:'bernard-agy-branch',version:'1.0.0'},
         });
         const mcpServers=buildAcpMcpServers(params.mcpServer,{home:effectiveHome,review,extraMcpServers:review?[]:params.extraMcpServers});
-        const meta=params.instructions?{antigravity:{systemPrompt:{append:String(params.instructions)}}}:undefined;
+        if(params.resume&&params.fork)throw Error('agy_session_start_conflict');
+        const supportsFork=Boolean(initRes?.agentCapabilities?.sessionCapabilities?.fork||initRes?.agentCapabilities?.session_capabilities?.fork);
+        if(params.fork&&!supportsFork){
+          throw Error('agy_session_fork_unsupported: 当前 Antigravity CLI 不支持 ACP session/fork，请升级 agy 至 >= 1.5.23。');
+        }
+        const antigravityMeta={
+          ...(params.instructions?{systemPrompt:{append:String(params.instructions)}}:{}),
+          ...(mcpServers.some(server=>server?.name==='bernard_branch')?{eagerMcpServers:['bernard_branch']}:{}),
+        };
+        const meta=Object.keys(antigravityMeta).length?{antigravity:antigravityMeta}:undefined;
 
         const openSession=async()=>{
+          if(params.fork){
+            const res=await acpRequest('session/fork',{sessionId:params.fork,cwd:params.cwd,mcpServers,...(meta?{_meta:meta}:{})});
+            if(!res?.sessionId||res.sessionId===params.fork)throw Error('agy_fork_session_id_invalid');
+            return res;
+          }
           if(params.resume){
             const res=await acpRequest('session/resume',{sessionId:params.resume,cwd:params.cwd,mcpServers,...(meta?{_meta:meta}:{})});
             return {...res,sessionId:res?.sessionId||params.resume};

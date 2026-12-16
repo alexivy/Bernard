@@ -120,7 +120,7 @@ broker 串行安排用户轮次与后台审阅，并托管一个原版 Pi RPC �
 
 main 空闲时优先选择用户输入，用户之间按持久入队顺序执行；连续处理三轮用户输入或最早待审事件已等待 30 秒时，给后台审阅一次机会，不中断正在执行的回合。同任务、同版本、同来源的待审普通 progress 按原文顺序聚合，保留事件 ID；文字按 128000 个 UTF-16 代码单元分批。已开始审阅的批次不追加内容，问题、失败、最终结果和附件事件独立处理，final_only 不投递普通进度。
 
-main 用户执行默认支持同 channel 滚动 20 秒追加。channel 使用已认证 conversation 握手命中的宿主完整 `route.channel`，不同聊天标识及不同 Web 身份不合并；别名也保守地按实际入口区分。broker 持久受理时刻为唯一时间依据，初始锚点取当前执行根输入，每次成功归入当前执行的输入推进锚点；差值 `0..20000ms` 含边界。跨渠道、超窗、时钟回退/无效、尚无活跃用户执行、review 执行、已 seal/approve 的输入仍按持久接收顺序排下一轮。不要求关键词或意图分类。重复 `request_id`、普通排队输入、原生人工审批回复和后台事件不推进锚点。pcon 自身尚未转交 broker 的排队时间不在窗口内；空闲入口在执行真正建立前收到的连续输入仍可能分别排队。
+main 用户执行默认支持同 channel 滚动 20 秒追加，可通过 `config/.env` 的 `BERNARD_MAIN_STEER_WINDOW` 配置：`off` 禁用、`always` 不限时（只要当前执行未封口即可追加）、正整数表示滚动窗口秒数（默认 `20`）。channel 使用已认证 conversation 握手命中的宿主完整 `route.channel`，不同聊天标识及不同 Web 身份不合并；别名也保守地按实际入口区分。broker 持久受理时刻为唯一时间依据，初始锚点取当前执行根输入，每次成功归入当前执行的输入推进锚点；有限秒数窗口按 `0..N*1000ms` 含边界判定，`always` 模式仅校验时间戳有效且不回退。跨渠道、超窗、时钟回退/无效、尚无活跃用户执行、review 执行、已 seal/approve 的输入仍按持久接收顺序排下一轮。不要求关键词或意图分类。重复 `request_id`、普通排队输入、原生人工审批回复和后台事件不推进锚点。pcon 自身尚未转交 broker 的排队时间不在窗口内；空闲入口在执行真正建立前收到的连续输入仍可能分别排队。
 
 `main_input_executions`、`main_inputs`、`main_steer_batches`、`main_steer_contexts`、`main_steer_effects` 保存执行/代次、顺序、授权版本、批次及回执关联。Webchat 执行根另绑定 subject，跨 subject 的追加直接不归入该 run。批次的完整投影只在当次 RPC 返回内存中存在，`main_steer_batches.content` 仅保存输入 ID、投影字节数和图片块数量等证明；分批按序列化 `{batch}` 的实际字节预算计算，未装入的 accepted 输入留到后续批次。自有扩展通过 Pi 1.5 公开 `turn_end` / `agent_before_settle` 提取固定批次，返回 `custom_message` 和 `continue`，续行同一次 run；原文、逐条来源及根输入保持。`attempted` 仅代表 broker 已发起追加；`native_entry` 是对绑定 JSONL 内容/身份/摘要的核对；`context_leaf` 和独立 context 记录代表扩展在 `context_with_system` 观察到完整输入；`consumed` 还要求后续成功助手结果实际持久化并在同一分支。queued ACK、message_end、队列移除均不作为消费证明。此处消费表示请求上下文和完成结果的程序证据，不证明模型理解了要求。
 
@@ -128,7 +128,7 @@ main 用户执行默认支持同 channel 滚动 20 秒追加。channel 使用已
 
 失败时仅从未尝试且当前执行没有任何已记录外部效果的追加输入可用原行、原 ID 回到普通队列；已有 `main_steer_effects` 时 amendment 保持 `steer_blocked`，不能换成新轮重放。已尝试而证据不明的批次保留 `uncertain`，隔离该 main 原生会话，后续输入继续受理排队但不启动模型。启动恢复及持有原维护 capability 的 `main_reconcile` 会只核对原绑定文件：既有持久 context 证据加同分支唯一的下一条成功助手记录可补消费确认；单有原生消息、错误/中断、缺失或损坏文件、分支歧义均继续 blocked。不重发、不复制排队、不补批旧答案批准。`main_status(id)` 展示输入/执行关联，`main_retry` 仍只重试已经批准的外部 outbox。存在未决批次时需要核查原件，不能以修改数据库或强行清状态替代证据。
 
-回退可在 broker 进程环境设置 `BERNARD_MAIN_STEER=0`，仅关闭新 amendment 准入；用户根仍建立不可变授权账本，工具与派单确认只取原始 `payload.message`，不会回退为含附件投影或阅读说明的 Pi prompt。既有账本、隔离和对账继续保留；这不是自动部署动作，也不是 `.env` 文件的隐式配置迁移。有未决批次时不可降级为不认识该账本的旧程序。SQLite 与原生 JSONL 是两次独立持久操作，不承诺跨存储严格一次或断电保证；压缩前未消费的批次禁止被压缩隐藏，消费后允许原生压缩，授权原文仍在 broker。
+禁用可在 `config/.env` 或 broker 进程环境设置 `BERNARD_MAIN_STEER_WINDOW=off`（亦兼容旧的 `BERNARD_MAIN_STEER=0` 回退，当未显式配置 `BERNARD_MAIN_STEER_WINDOW` 时生效），仅关闭新 amendment 准入；用户根仍建立不可变授权账本，工具与派单确认只取原始 `payload.message`，不会回退为含附件投影或阅读说明的 Pi prompt。既有账本、隔离和对账继续保留；这不是自动部署动作，也不是 `.env` 文件的隐式配置迁移。有未决批次时不可降级为不认识该账本的旧程序。SQLite 与原生 JSONL 是两次独立持久操作，不承诺跨存储严格一次或断电保证；压缩前未消费的批次禁止被压缩隐藏，消费后允许原生压缩，授权原文仍在 broker。
 
 批准的文字、附件快照 ID、固定收件渠道和顺序号在一次数据库更新中保存，然后 main 处理下一轮。broker 同进程内独立投递，按来源渠道保序（Web 别名归同一来源），最多同时发送三个渠道；某渠道等待重试会挡住该渠道的后续内容，但不阻塞 main 或其他渠道。每条记录最多失败五次，间隔为 1、2、4、8 秒，达到上限后退出热队列。每次发送前核对任务版本与取消状态，文字和各附件分别记送达进度；重启从已保存决定及未确认分项恢复，不重新执行已完成的模型回合。远端已接受但 ACK 丢失时，仍可能重复发送。
 

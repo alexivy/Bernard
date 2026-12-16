@@ -927,6 +927,7 @@ def validate(values, branch=None, *, branch_only=False):
         raise ValueError('Web、bridge、Observer 与 Webchat 端口不能相同')
     positive(values, 'BERNARD_MAX_ACTIVE_BRANCHES', 3)
     main_context_ratios(values)
+    main_steer_window(values)
     if branch is not None:
         pi_branch_limits(branch)
 
@@ -1810,6 +1811,30 @@ def main_context_ratios(values):
     return {**ratios, 'BERNARD_MAIN_AUTO_COMPACT': auto}
 
 
+MAIN_STEER_WINDOW_DEFAULT = '20'
+MAX_STEER_WINDOW_SEC = 9007199254740  # floor(Number.MAX_SAFE_INTEGER / 1000)
+
+
+def main_steer_window(values, base_env=None):
+    raw = values.get('BERNARD_MAIN_STEER_WINDOW', '').strip()
+    if not raw:
+        if values.get('BERNARD_MAIN_STEER', '').strip() == '0':
+            return 'off'
+        if base_env:
+            env_raw = str(base_env.get('BERNARD_MAIN_STEER_WINDOW', '')).strip()
+            if env_raw:
+                raw = env_raw
+            elif str(base_env.get('BERNARD_MAIN_STEER', '')).strip() == '0':
+                return 'off'
+    if not raw:
+        return MAIN_STEER_WINDOW_DEFAULT
+    if raw in ('off', 'always'):
+        return raw
+    if re.fullmatch(r'[1-9][0-9]*', raw) and int(raw) <= MAX_STEER_WINDOW_SEC:
+        return raw
+    raise ValueError('BERNARD_MAIN_STEER_WINDOW 必须为 off、always 或正整数秒数')
+
+
 def environment(root, values, source=SOURCE, branch=None, profile=None, projected_files=None):
     state = local(root, '.bernard')
     home = local(root, '.bernard', 'home')
@@ -1830,6 +1855,7 @@ def environment(root, values, source=SOURCE, branch=None, profile=None, projecte
     env.pop('BERNARD_PI_SEMANTIC_BATCH_CONFIG_JSON', None)
     env.update(pi_branch_limits(branch or {}))
     env.update(main_context_ratios(values))
+    env['BERNARD_MAIN_STEER_WINDOW'] = main_steer_window(values, env)
     env.pop('BERNARD_UPSTREAM_TOKEN', None)
     if values.get('BERNARD_UPSTREAM_TOKEN'):
         env['BERNARD_UPSTREAM_TOKEN'] = values['BERNARD_UPSTREAM_TOKEN']

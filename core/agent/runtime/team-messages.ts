@@ -1,5 +1,6 @@
 import type {DatabaseSync} from 'node:sqlite';
 import {createHash,randomUUID} from 'node:crypto';
+import {BRANCH_MESSAGE_PREFIX_RE} from '../src/short-id.ts';
 import {validateNoticeText} from './notice-contract.ts';
 
 export type TeamInput={producer_key:string;source_event_key?:string;sender_kind:'main'|'branch'|'broker';source_task_id?:string;source_revision?:number;execution_context_id?:string;origin:Record<string,unknown>;kind:string;background:string;message:string;attachments?:any[];in_reply_to?:string;related_message_ids?:string[];dispatch_class?:'internal_unrouted'|'internal_bound'|'external';trusted_target?:any};
@@ -84,10 +85,11 @@ export class TeamMessages{
    if(prior){if(prior.payload_digest!==fingerprint)throw Error('team_producer_payload_conflict');return String(prior.message_id);}
    let id=fixedId||randomUUID();
    if(!fixedId&&input.sender_kind==='branch'){
-    const task=input.source_task_id||'';if(!/^[0-9a-f]{12}$/.test(task.slice(-12)))throw Error('team_invalid_branch_id');
+    const task=input.source_task_id||'',prefix=task.length<=16?task:task.slice(-12);
+    if(!BRANCH_MESSAGE_PREFIX_RE.test(prefix))throw Error('team_invalid_branch_id');
     this.db.prepare('INSERT OR IGNORE INTO branch_message_counters(task_id) VALUES(?)').run(task);
     const r=this.db.prepare('UPDATE branch_message_counters SET seq=seq+1 WHERE task_id=? AND seq<999999 RETURNING seq').get(task);
-    if(!r)throw Error('branch_message_sequence_exhausted');id=task.slice(-12)+'-'+String(r.seq).padStart(6,'0');
+    if(!r)throw Error('branch_message_sequence_exhausted');id=prefix+'-'+String(r.seq).padStart(6,'0');
    }
    const now=Date.now();
    this.db.prepare(`INSERT INTO team_messages(message_id,producer_key,payload_digest,source_event_key,sender_kind,source_task_id,source_revision,execution_context_id,origin,kind,background,message,attachments,in_reply_to,related_message_ids,dispatch_class,trusted_target,created,updated) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(id,input.producer_key,fingerprint,input.source_event_key||null,input.sender_kind,input.source_task_id||null,input.source_revision||null,input.execution_context_id||null,json(origin),input.kind,input.background,input.message,json(clean.attachments),input.in_reply_to||null,json(clean.related_message_ids),clean.dispatch_class,input.trusted_target?json(input.trusted_target):null,now,now);

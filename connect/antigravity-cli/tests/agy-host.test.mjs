@@ -7,7 +7,7 @@ import {spawnSync} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 import {validateAgyNativeOptions,validateAgyTaskNativeOptions,resolveNativeOptions} from '../lib/native-options.mjs';
 import {branchToolGuard,extractToolInvocation,approvedBernardTool} from '../hooks/pre-tool-guard.mjs';
-import {lookupReceipts,readTranscriptExcerpt} from '../lib/transcript.mjs';
+import {lookupReceipts} from '../lib/transcript.mjs';
 import {nativeInteraction} from '../lib/native-interaction.mjs';
 import {agyExecutable,assertCredentialBoundary,ensureGuardHook,acpSpawnArgs,planRuntimeConfigUpdates,applyRuntimeConfigUpdates,buildAcpMcpServers} from '../lib/acp-host.mjs';
 
@@ -71,7 +71,7 @@ test('pre-tool-guard handles Antigravity camelCase, lazy/eager MCP, review isola
   assert.equal((await reviewGuard({toolCall:{name:'call_mcp_tool',args:{ServerName:'bernard_branch',ToolName:'bernard_mem_memory',Arguments:{op:'restore'}}}})).decision,'deny');
   assert.equal((await reviewGuard({toolCall:{name:'call_mcp_tool',args:{ServerName:'bernard_branch',ToolName:'bernard_mem_memory',Arguments:{op:'remember'}}}})).decision,'deny');
   assert.equal((await reviewGuard({toolCall:{name:'call_mcp_tool',args:{ServerName:'bernard_branch',ToolName:'bernard_mem_memory',Arguments:{op:'search',query:'x'}}}})).decision,'auto_approve');
-  assert.equal((await reviewGuard({toolCall:{name:'call_mcp_tool',args:{ServerName:'bernard_branch',ToolName:'bernard_review_read',Arguments:{path:'@transcript'}}}})).decision,'auto_approve');
+  assert.equal((await reviewGuard({toolCall:{name:'call_mcp_tool',args:{ServerName:'bernard_branch',ToolName:'bernard_review_read',Arguments:{path:'notes.md'}}}})).decision,'auto_approve');
 });
 
 test('pre-tool-guard CLI passes through outside managed session and enforces persisted freeze inside session',()=>{
@@ -93,7 +93,7 @@ test('pre-tool-guard CLI passes through outside managed session and enforces per
   }finally{rmSync(dir,{recursive:true,force:true});}
 });
 
-test('transcript lookup verifies Bernard input markers, detects foreign user input, and reads bounded excerpts',()=>{
+test('transcript lookup verifies Bernard input markers and detects foreign user input',()=>{
   const home=mkdtempSync(join(tmpdir(),'agy-transcript-'));
   const sessionId='11111111-2222-4333-8444-555555555555';
   try{
@@ -112,11 +112,6 @@ test('transcript lookup verifies Bernard input markers, detects foreign user inp
     assert.equal(res.latestUser,'step:2');
     assert.deepEqual(res.recorded,['u-1']);
     assert.deepEqual(res.users,['u-1','step:2']);
-
-    const excerpt=readTranscriptExcerpt(home,sessionId,{offset:0,limit:2});
-    assert.equal(excerpt.total,3);
-    assert.equal(excerpt.returned,2);
-    assert.equal(excerpt.next_offset,2);
 
     // Reject symlinked transcript file.
     const linkedSession='22222222-3333-4444-8555-666666666666';

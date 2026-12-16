@@ -114,7 +114,7 @@ export function createWebchatServer({catalog,sender,token,instanceId,instanceNam
         if(url.pathname==='/api/health'&&req.method==='GET'){json(res,200,{name:'Bernard Webchat',instanceId,demo,connection:sender.status(),...(attachmentStore?{attachmentsEnabled:enabled()}: {})});return;}
         if(url.pathname==='/api/branch-activity'&&req.method==='GET'){
           const panel=url.searchParams.getAll('panel'),open=panel[0]==='open',watch=url.searchParams.getAll('watch'),details=url.searchParams.getAll('detail'),limits=url.searchParams.getAll('limit');
-          const keyShape=/^[0-9a-f-]{36}\.[1-9][0-9]{0,15}\.[A-Za-z0-9_-]{22}$/;
+          const keyShape=/^(?:t_[0-9a-hjkmnp-tv-z]{8}|[0-9a-f-]{36})\.[1-9][0-9]{0,15}\.[A-Za-z0-9_-]{22}$/;
           const known=new Set(['panel','watch','detail','limit']);
           if([...url.searchParams.keys()].some(key=>!known.has(key))||panel.length>1||panel.length===1&&!open||!open&&watch.length||watch.length>24||watch.some(key=>!keyShape.test(key))||
             details.length>1||limits.length>1||limits.length&&!details.length||details.length&&(!open||watch.length||!keyShape.test(details[0]))||limits.length&&!/^[1-9][0-9]?$/.test(limits[0])||limits.length&&Number(limits[0])>20)throw failure('WEBCHAT_INVALID_QUERY','活动查询参数无效。');

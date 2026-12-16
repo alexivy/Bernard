@@ -11,15 +11,16 @@ export const MAIN_CONTEXT_TOOLS=['bernard_main_context'];
 
 /** Background checkpoints for the single main session only. Router, branches
  * and A2A never load this; their hosts own their own context handling. */
-export function createMainContext(options:{stateRoot:string|((cwd:string)=>string)}&Partial<MainContextConfig>):ExtensionFactory {
-  const {stateRoot,...overrides}=options;
+export function createMainContext(options:{stateRoot:string|((cwd:string)=>string);briefRoot?:string|((cwd:string)=>string|undefined)}&Partial<MainContextConfig>):ExtensionFactory {
+  const {stateRoot,briefRoot,...overrides}=options;
   return (pi:ExtensionAPI)=>{
     let store:CheckpointStore|undefined,checkpoints:Checkpoints|undefined,ctx:ExtensionContext|undefined,config:MainContextConfig|undefined;
     const reply=(value:unknown)=>({content:[{type:'text' as const,text:JSON.stringify(value)}],details:{}});
     async function stop(){const previous=checkpoints;checkpoints=undefined;await previous?.close();store?.close();store=undefined;ctx=undefined;}
     pi.on('session_start',async(_event,context)=>{
       await stop();ctx=context;config=mainContextConfig(context.cwd,overrides);
-      store=new CheckpointStore(join(typeof stateRoot==='function'?stateRoot(context.cwd):stateRoot,'main-context.sqlite'));checkpoints=new Checkpoints(config,store);
+      const resolvedBriefRoot=briefRoot!==undefined?(typeof briefRoot==='function'?briefRoot(context.cwd):briefRoot):process.env.BERNARD_RUN_ROOT;
+      store=new CheckpointStore(join(typeof stateRoot==='function'?stateRoot(context.cwd):stateRoot,'main-context.sqlite'));checkpoints=new Checkpoints(config,store,resolvedBriefRoot||undefined);
       checkpoints.restore(context);
     });
     pi.on('session_shutdown',stop);
@@ -44,7 +45,8 @@ export function createMainContext(options:{stateRoot:string|((cwd:string)=>strin
         // prepare sets its initial status synchronously; completion remains asynchronous.
         if(p.op==='prepare'&&ctx)void checkpoints.prepare(ctx,true);
         const budget=ctx?.model?mainContextBudget(config,ctx.model,ctx.getSystemPrompt().length):undefined;
-        return reply({...checkpoints.status,...(budget?{budget}:{})});
+        const brief=checkpoints.briefStatus();
+        return reply({...checkpoints.status,...(budget?{budget}:{}),...(brief?{brief}:{})});
       }catch(error){return toolFailure(error,{tool:'bernard_main_context',op:p.op});}}}));
     pi.registerCommand('bernard-main-compact',{description:'在空闲时准备main会话检查点',handler:async(_args,context)=>{
       if(!context.isIdle())throw new Error('请等待当前回复结束');void checkpoints?.prepare(context,true);

@@ -59,13 +59,27 @@ function validateNativeProxy(value){
  return copy(value);
 }
 
+function validateContextFile(value){
+ if(typeof value!=='string'||!value.trim()||value.length>1024||/[\0\r\n]/.test(value))fail('context_file must be a non-empty path string');
+ return value.trim();
+}
+
 export function readNativeExecutorOptions(root,executor){
  const value=readNativeExecutorConfig(root,executor);
  if((executor==='codex-cli'||executor==='antigravity-cli')&&Object.hasOwn(value,'proxy')){
   validateNativeProxy(value.proxy);
   delete value.proxy;
  }
+ if(Object.hasOwn(value,'context_file')){
+  validateContextFile(value.context_file);
+  delete value.context_file;
+ }
  return value;
+}
+
+export function readNativeExecutorContextFile(root,executor){
+ const value=readNativeExecutorConfig(root,executor);
+ return Object.hasOwn(value,'context_file')?validateContextFile(value.context_file):undefined;
 }
 
 export function readNativeExecutorProxy(root,executor='codex-cli'){

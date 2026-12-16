@@ -2,6 +2,7 @@ import { contentText, normalizeContext, retryAssistantCall, uuidv7,
   type Api, type Model, type RetryPolicy, type SimpleStreamOptions, type Usage } from '@earendil-works/pi-ai';
 import { completeSimple } from '@earendil-works/pi-ai/compat';
 import type { buildSessionProjection } from '@earendil-works/pi-coding-agent';
+import { MAIN_BRIEF_MAX_CHARS, parseMainSummaryOutput } from './brief.ts';
 
 export type MainSessionMessage = ReturnType<typeof buildSessionProjection>['messages'][number];
 
@@ -40,6 +41,15 @@ const UPDATE_MERGE_INSTRUCTIONS = `请将 <previous-checkpoint> 与 <new-convers
 - 主动淘汰已彻底完结且无近期指代价值的旧支线、已静默消化的后台进度或定时审阅事件、以及已过时的一次性排查细节，避免旧条目无限滚雪球堆积。`;
 
 const TURN_PREFIX_NOTE = `若提供 <current-turn-prefix>，它属于保留窗口起点所在回合的前半段背景；请一并吸收其中的关键目标、约束或指代，确保后续接续不出现上下文断层。`;
+
+export const RESIDENT_BRIEF_INSTRUCTIONS = `在检查点正文之后，额外输出一个 <resident-brief>...</resident-brief> 区块，用于更新实例常驻对齐备忘（Bernard/BRIEF.md），帮助 main 在超长期多轮压缩中保持对齐：
+- 严格控长：正文必须简洁，不超过 ${MAIN_BRIEF_MAX_CHARS} 字，只保留以下两小节（无内容写“无”）：
+  ## 长期/近期生效约定
+  - 跨轮仍生效的用户明确约束、反复纠偏或尚未沉淀到 SOUL.md/USER.md 的工作口径（每条一句话，至多 8 条）。
+  ## 近期重点关注与索引指针
+  - 当前阶段跨天/跨周仍在推进的核心主线或需持续留意的事项索引（可附 topic、matter_id 或关键项目名提醒按需检索，至多 6 条）。
+- 严格禁放：不得写入易过期的瞬时任务状态/待审批流水（那些由任务账本与上方检查点承接），不得抄录知识正文、代码片段或工具原始输出，不得把 AI 未经确认的猜测写成规则。
+- 若提供 <current-resident-brief>（其中可能包含用户手工编辑内容），请在其基础上增量维护：保留仍有效条目，直接替换被用户改口覆盖的旧说法，主动淘汰已完结或已过时条目；若没有任何值得常驻保留的条目，在标签内只写“无”。`;
 
 const TOOL_RESULT_MAX_CHARS = 1800;
 const BULK_READ_TOOL_MAX_CHARS = 600;
@@ -181,6 +191,8 @@ export interface MainSummaryPromptInput {
   messages: readonly MainSessionMessage[];
   turnPrefixMessages?: readonly MainSessionMessage[];
   previousSummary?: string;
+  currentBrief?: string;
+  extractBrief?: boolean;
   customInstructions?: string;
 }
 
@@ -190,8 +202,10 @@ export function buildMainSummaryPrompt(input: MainSummaryPromptInput): string | 
   if (!conversationText && !turnPrefixText) return undefined;
 
   const previous = input.previousSummary?.trim();
+  const currentBrief = input.currentBrief?.trim();
   const sections: string[] = [];
   if (previous) sections.push(`<previous-checkpoint>\n${previous}\n</previous-checkpoint>`);
+  if (input.extractBrief && currentBrief) sections.push(`<current-resident-brief>\n${currentBrief}\n</current-resident-brief>`);
   if (conversationText) {
     const tag = previous ? 'new-conversation' : 'conversation';
     sections.push(`<${tag}>\n${conversationText}\n</${tag}>`);
@@ -201,6 +215,7 @@ export function buildMainSummaryPrompt(input: MainSummaryPromptInput): string | 
   const directives = [CHECKPOINT_INSTRUCTIONS];
   if (previous) directives.push(UPDATE_MERGE_INSTRUCTIONS);
   if (turnPrefixText) directives.push(TURN_PREFIX_NOTE);
+  if (input.extractBrief) directives.push(RESIDENT_BRIEF_INSTRUCTIONS);
   if (input.customInstructions?.trim()) {
     directives.push(`补充关注要求：\n${input.customInstructions.trim()}`);
   }
@@ -218,7 +233,7 @@ export interface SummarizeMainContextOptions extends MainSummaryPromptInput {
   sessionId?: string;
 }
 
-export async function summarizeMainContext(options: SummarizeMainContextOptions): Promise<{ text: string; usage: Usage }> {
+export async function summarizeMainContext(options: SummarizeMainContextOptions): Promise<{ text: string; brief?: string; usage: Usage }> {
   const promptText = buildMainSummaryPrompt(options);
   if (!promptText) throw new Error('没有可整理的新增对话内容');
 
@@ -255,7 +270,12 @@ export async function summarizeMainContext(options: SummarizeMainContextOptions)
   if (response.content.some(block => block.type === 'toolCall')) {
     throw new Error('main检查点生成意外尝试调用工具');
   }
-  const text = contentText(response.content).trim();
-  if (!text || text.length > 40000) throw new Error('候选检查点为空或过长');
-  return { text, usage: response.usage };
+  const rawText = contentText(response.content).trim();
+  if (!rawText || rawText.length > 40000) throw new Error('候选检查点为空或过长');
+  if (options.extractBrief) {
+    const parsed = parseMainSummaryOutput(rawText);
+    if (!parsed.summary) throw new Error('候选检查点正文为空');
+    return { text: parsed.summary, ...(parsed.brief !== undefined ? { brief: parsed.brief } : {}), usage: response.usage };
+  }
+  return { text: rawText, usage: response.usage };
 }

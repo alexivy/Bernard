@@ -671,8 +671,7 @@ function createMcpHarness(serverOptions) {
 test('protocol: workIdFor deterministic hash and readPrivateTokenFile POSIX vs Windows check', () => {
   const id1 = workIdFor('caller-a', 'task-123');
   const id2 = workIdFor('caller-a', 'task-123');
-  const expected = 'rmw-' + createHash('sha256').update('caller-a\0task-123').digest('hex').slice(0, 24);
-  assert.equal(id1, expected);
+  assert.match(id1, /^w_[0-9a-hjkmnp-tv-z]{8}$/);
   assert.equal(id1, id2);
   assert.notEqual(id1, workIdFor('caller-a', 'task-124'));
 

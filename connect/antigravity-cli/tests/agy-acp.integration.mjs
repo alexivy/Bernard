@@ -30,6 +30,7 @@ test('live agy acp end-to-end with mock Gemini SSE gateway, real MCP tool bridge
         url:req.url,
         hasSystemAppend:body.includes('Bernard')||body.includes('隔离只读复盘'),
         hasBernardBranchMcp:body.includes('bernard_branch'),
+        hasInheritedBusinessHistory:body.includes('Say hello')&&body.includes('LIVE_AGY_E2E_SUCCESS'),
         isReview,
       });
       res.writeHead(200,{'Content-Type':'text/event-stream'});
@@ -91,10 +92,14 @@ test('live agy acp end-to-end with mock Gemini SSE gateway, real MCP tool bridge
     assert.ok(businessReq,'expected live agy acp request to expose bernard_branch MCP server');
     assert.equal(businessReq.hasSystemAppend,true);
 
-    // Run isolated post-handoff review against live agy acp.
+    // Run isolated post-handoff review via native ACP session/fork against live agy acp.
     await worker.review(new AbortController().signal);
-    assert.equal(executor.nativeStatus(job).review.state,'completed');
-    assert.ok(requests.some(r=>r.isReview),'expected isolated review session to hit model');
+    const reviewStatus=executor.nativeStatus(job).review;
+    assert.equal(reviewStatus.state,'completed');
+    assert.ok(reviewStatus.session_id&&reviewStatus.session_id!==sessionId,'expected forked review session id distinct from business session');
+    const reviewReq=requests.find(r=>r.isReview);
+    assert.ok(reviewReq,'expected isolated review session to hit model');
+    assert.equal(reviewReq.hasInheritedBusinessHistory,true,'expected forked review request to inherit full business conversation history');
 
     await worker.dispose();
     assert.equal(await worker.verifyStopped(),true);

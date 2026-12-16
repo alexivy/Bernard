@@ -1,4 +1,4 @@
-import { createHash, timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { lstatSync, readFileSync } from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
@@ -64,6 +64,8 @@ export interface RemoteHandshakeResult {
   no_main: boolean;
   runner_id: string;
   description: string;
+  host?: { platform: string; arch: string; shell: string };
+  environment_summary?: string;
   capabilities: RemoteCapabilities;
   executors: string[];
   workspaces: string[];
@@ -248,12 +250,39 @@ export function isRemoteExecutorType(value: unknown): value is RemoteExecutorTyp
   return typeof value === 'string' && (REMOTE_EXECUTOR_TYPES as readonly string[]).includes(value);
 }
 
+const CROCKFORD_BASE32 = '0123456789abcdefghjkmnpqrstvwxyz';
+
+export function encodeBase32Bytes(bytes: Uint8Array, length = 8): string {
+  let bits = 0;
+  let value = 0;
+  let out = '';
+  for (let i = 0; i < bytes.length && out.length < length; i++) {
+    value = (value << 8) | bytes[i];
+    bits += 8;
+    while (bits >= 5 && out.length < length) {
+      bits -= 5;
+      out += CROCKFORD_BASE32[(value >>> bits) & 31];
+      value &= (1 << bits) - 1;
+    }
+  }
+  if (out.length < length && bits > 0) {
+    out += CROCKFORD_BASE32[(value << (5 - bits)) & 31];
+  }
+  return out;
+}
+
+export function shortId(prefix: string, length = 8): string {
+  const bytes = randomBytes(Math.ceil((length * 5) / 8));
+  return `${prefix}_${encodeBase32Bytes(bytes, length)}`;
+}
+
 /** Deterministic work_id bound to (parentInstanceId, taskId). */
 export function workIdFor(parentInstanceId: string, taskId: string): string {
   if (typeof parentInstanceId !== 'string' || !parentInstanceId.trim() || typeof taskId !== 'string' || !taskId.trim()) {
     throw new RemoteRpcError('invalid_arguments', 'parentInstanceId and taskId must be non-empty strings.');
   }
-  return 'rmw-' + createHash('sha256').update(`${parentInstanceId}\0${taskId}`).digest('hex').slice(0, 24);
+  const digest = createHash('sha256').update(`${parentInstanceId}\0${taskId}`).digest();
+  return 'w_' + encodeBase32Bytes(digest, 8);
 }
 
 export function verifySecret(actual: unknown, expected: unknown): boolean {

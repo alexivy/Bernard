@@ -4,14 +4,15 @@ import type {DatabaseSync} from 'node:sqlite';
 import {hasBranchActivity,latestBranchActivity,latestRunningAt,listBranchActivity,sanitizeDisplayText,BRANCH_DETAIL_LIMIT,type BranchDisplayEvent} from './display-events.ts';
 import {parseRuntimeSnapshot,type RuntimeSnapshot} from './runtime-profiles.ts';
 import {reviewAudienceBatch,audienceKey} from './review-audience.ts';
+import {BRANCH_ACTIVITY_KEY_RE,CANONICAL_TASK_ID_RE} from '../src/short-id.ts';
 
 /** Row ceiling, and the recent-terminal window agreed with product: 30 minutes and at most 10 rows. */
 export const BRANCH_ROW_LIMIT=50;
 export const RECENT_TERMINAL_LIMIT=10;
 export const RECENT_TERMINAL_MS=30*60*1000;
 const CANDIDATES=200,TERMINAL_CANDIDATES=100;
-const TASK_ID=/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
-const KEY=/^([0-9a-f-]{36})\.([1-9][0-9]{0,15})\.([A-Za-z0-9_-]{22})$/;
+const TASK_ID=CANONICAL_TASK_ID_RE;
+const KEY=BRANCH_ACTIVITY_KEY_RE;
 const REVIEW="kind='review' AND status='delivered' AND approved>0 AND json_valid(payload)";
 const TASK="json_extract(payload,'$.notice.task_id')", REVISION="json_extract(payload,'$.notice.task_revision')";
 const safeTitle=(title:string)=>Array.from(title.replace(/[\p{Cc}\p{Bidi_Control}]/gu,' ').trim()).slice(0,120).join('')||'未命名任务';

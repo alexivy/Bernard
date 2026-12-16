@@ -4,12 +4,12 @@ import {DatabaseSync} from 'node:sqlite';
 import {mkdtempSync,writeFileSync,appendFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {MainSteer,withinSteerWindow,STEER_TYPE} from '../runtime/main-steer.ts';
+import {DEFAULT_STEER_WINDOW_MS,MainSteer,parseSteerWindowValue,resolveMainSteerWindow,withinSteerWindow,STEER_TYPE,type SteerWindowMs} from '../runtime/main-steer.ts';
 
-function fixture(project?:(payload:any)=>{message:string;images:any[]},batchBytes?:number){
+function fixture(project?:(payload:any)=>{message:string;images:any[]},batchBytes?:number,windowMs?:SteerWindowMs){
  const root=mkdtempSync(join(tmpdir(),'ledger-')),db=new DatabaseSync(join(root,'state.sqlite'));
  db.exec('CREATE TABLE main_turns(id TEXT PRIMARY KEY,route TEXT,kind TEXT,payload TEXT,status TEXT,created INTEGER,error TEXT,approved INTEGER DEFAULT 0)');
- const ledger=new (MainSteer as any)(db,project,batchBytes) as MainSteer,file=join(root,'native.jsonl');let leaf:string|null=null,serial=0;
+ const ledger=new (MainSteer as any)(db,project,batchBytes,windowMs) as MainSteer,file=join(root,'native.jsonl');let leaf:string|null=null,serial=0;
  writeFileSync(file,JSON.stringify({type:'session',id:'synthetic-session',version:3})+'\n');
  const append=(type:string,fields:Record<string,any>)=>{const entry={id:'entry-'+(++serial),parentId:leaf,type,...fields};appendFileSync(file,JSON.stringify(entry)+'\n');leaf=entry.id;return entry;};
  const input=(id:string,time:number,channel='webchat:a',message=id,status='pending')=>db.prepare('INSERT INTO main_turns(id,route,kind,payload,status,created) VALUES(?,?,\'user\',?,?,?)').run(id,channel,JSON.stringify({type:'prompt',message}),status,time);
@@ -27,6 +27,45 @@ function fixture(project?:(payload:any)=>{message:string;images:any[]},batchByte
 test('rolling inclusive window rejects backwards, invalid and unsafe timestamps',()=>{
  for(const [anchor,now,expected] of [[1000,1000,true],[1000,21000,true],[1000,21001,false],[1000,999,false],[0,0,true],[-1,0,false],[NaN,0,false],[0,Infinity,false],[0,0.5,false],[Number.MAX_SAFE_INTEGER,Number.MAX_SAFE_INTEGER,true]] as const)assert.equal(withinSteerWindow(anchor,now),expected);
  assert.equal(withinSteerWindow(null as any,0),false);
+ assert.equal(withinSteerWindow(1000,14000,13000),true);
+ assert.equal(withinSteerWindow(1000,14001,13000),false);
+ assert.equal(withinSteerWindow(1000,1000,'off'),false);
+ assert.equal(withinSteerWindow(1000,1000+3_600_000,'always'),true);
+ assert.equal(withinSteerWindow(1000,999,'always'),false);
+ assert.equal(withinSteerWindow(NaN,1000,'always'),false);
+});
+test('steer window env parsing supports off, always, positive seconds, and legacy BERNARD_MAIN_STEER=0 fallback',()=>{
+ assert.equal(parseSteerWindowValue(''),DEFAULT_STEER_WINDOW_MS);
+ assert.equal(parseSteerWindowValue('off'),'off');
+ assert.equal(parseSteerWindowValue('always'),'always');
+ assert.equal(parseSteerWindowValue('13'),13_000);
+ assert.equal(parseSteerWindowValue(' 60 '),60_000);
+ for(const bad of ['0','-1','1.5','01','true','false','OFF','ALWAYS','abc','99999999999999999']){
+  assert.throws(()=>parseSteerWindowValue(bad),/BERNARD_MAIN_STEER_WINDOW/);
+ }
+ assert.equal(resolveMainSteerWindow({}),DEFAULT_STEER_WINDOW_MS);
+ assert.equal(resolveMainSteerWindow({BERNARD_MAIN_STEER:'0'}),'off');
+ assert.equal(resolveMainSteerWindow({BERNARD_MAIN_STEER:'1'}),DEFAULT_STEER_WINDOW_MS);
+ assert.equal(resolveMainSteerWindow({BERNARD_MAIN_STEER_WINDOW:'',BERNARD_MAIN_STEER:'0'}),'off');
+ assert.equal(resolveMainSteerWindow({BERNARD_MAIN_STEER_WINDOW:'13',BERNARD_MAIN_STEER:'0'}),13_000);
+ assert.equal(resolveMainSteerWindow({BERNARD_MAIN_STEER_WINDOW:'always',BERNARD_MAIN_STEER:'0'}),'always');
+});
+test('MainSteer enforces off, always, and custom rolling windows during admission',()=>{
+ const off=fixture(undefined,undefined,'off');try{
+  assert.equal(off.admit('blocked-off',1001),undefined);
+  assert.equal(off.ledger.get('root')!.version,1);
+ }finally{off.close();}
+ const always=fixture(undefined,undefined,'always');try{
+  assert(always.admit('late-1',1000+600_000));
+  assert(always.admit('late-2',1000+1_200_000));
+  assert.equal(always.ledger.get('root')!.version,3);
+ }finally{always.close();}
+ const custom=fixture(undefined,undefined,13_000);try{
+  assert(custom.admit('in-window-1',14_000));
+  assert(custom.admit('in-window-2',27_000));
+  assert.equal(custom.admit('too-late',40_001),undefined);
+  assert.equal(custom.ledger.get('root')!.version,3);
+ }finally{custom.close();}
 });
 test('accepted Webchat attachment input is projected into one native steer batch',()=>{
  const image={type:'image',data:'AQID',mimeType:'image/png'};

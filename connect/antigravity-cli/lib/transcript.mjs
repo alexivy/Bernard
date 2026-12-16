@@ -114,28 +114,3 @@ export function lookupReceipts({home,sessionId,targets=[],inputs=[],recorded:wan
   }
   return {found,latestUser,latestInput,recorded:[...new Set(recorded)],...(auditUsers?{users}:{})};
 }
-
-/** Bounded read-only excerpt of a business transcript for isolated review sessions. */
-export function readTranscriptExcerpt(home,sessionId,{offset=0,limit=40,maxChars=16000}={}){
-  const records=readTranscriptRecords(home,sessionId);
-  const start=Math.max(0,Number.isInteger(offset)?offset:0);
-  const count=Math.min(100,Math.max(1,Number.isInteger(limit)?limit:40));
-  const slice=records.slice(start,start+count);
-  const items=[];
-  let chars=0;
-  for(let i=0;i<slice.length;i++){
-    const item=slice[i];
-    const summary={
-      index:start+i,
-      type:String(item.type||item.role||'unknown'),
-      source:typeof item.source==='string'?item.source:undefined,
-      status:typeof item.status==='string'?item.status:undefined,
-      text:textOf(item).slice(0,2000),
-    };
-    const size=JSON.stringify(summary).length;
-    if(chars+size>maxChars&&items.length>0)break;
-    chars+=size;
-    items.push(summary);
-  }
-  return {total:records.length,offset:start,returned:items.length,next_offset:start+items.length<records.length?start+items.length:null,items};
-}

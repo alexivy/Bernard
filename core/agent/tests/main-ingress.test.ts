@@ -384,6 +384,49 @@ test('cancel from a steer input owner cannot claim to withdraw an attached input
  }finally{release();await wait(()=>f.runner.active===0);await f.close();}
 });
 
+test('steerWindow off, always, and custom seconds govern follow-up admission while off preserves root ledger',async()=>{
+ // off: rejects follow-up steering, keeps root execution ledger when validatePrompt is present
+ let now=1000;
+ const off=await fixture(false,{steerWindow:'off',now:()=>now,validatePrompt:()=>({ok:true,session_id:'s1',turn_id:'t1'})});
+ let releaseOff!:()=>void;const gateOff=new Promise<void>(r=>{releaseOff=r;});off.runner.gate=()=>gateOff;
+ try{
+  const root=await off.peer('feishu:owner'),append=await off.peer('feishu:owner');
+  root.send({id:'r1',type:'prompt',message:'root-off'});await wait(()=>off.runner.active===1);
+  const rootId=root.frames.find(x=>x.id==='r1')!.data.request_id;
+  assert(off.ingress.steer.get(rootId));
+  now=1500;
+  append.send({id:'a1',type:'prompt',message:'follow-up-off'});await wait(()=>append.frames.some(x=>x.id==='a1'));
+  assert.equal(append.frames.find(x=>x.id==='a1')!.data.steering,undefined);
+ }finally{releaseOff();await wait(()=>off.runner.active===0);await off.close();}
+
+ // always: admits follow-up well beyond 20 seconds while run is open
+ now=1000;
+ const always=await fixture(false,{steerWindow:'always',now:()=>now});
+ let releaseAlways!:()=>void;const gateAlways=new Promise<void>(r=>{releaseAlways=r;});always.runner.gate=()=>gateAlways;
+ try{
+  const root=await always.peer('feishu:owner'),append=await always.peer('feishu:owner');
+  root.send({id:'r2',type:'prompt',message:'root-always'});await wait(()=>always.runner.active===1);
+  now=1000+120_000;
+  append.send({id:'a2',type:'prompt',message:'follow-up-always'});await wait(()=>append.frames.some(x=>x.id==='a2'));
+  assert(append.frames.find(x=>x.id==='a2')!.data.steering);
+ }finally{releaseAlways();await wait(()=>always.runner.active===0);await always.close();}
+
+ // custom seconds (13s): admits at 13s, queues separately past 13s
+ now=1000;
+ const custom=await fixture(false,{steerWindow:13_000,now:()=>now});
+ let releaseCustom!:()=>void;const gateCustom=new Promise<void>(r=>{releaseCustom=r;});custom.runner.gate=()=>gateCustom;
+ try{
+  const root=await custom.peer('feishu:owner'),append=await custom.peer('feishu:owner');
+  root.send({id:'r3',type:'prompt',message:'root-custom'});await wait(()=>custom.runner.active===1);
+  now=14_000;
+  append.send({id:'a3',type:'prompt',message:'within-13s'});await wait(()=>append.frames.some(x=>x.id==='a3'));
+  assert(append.frames.find(x=>x.id==='a3')!.data.steering);
+  now=27_001;
+  append.send({id:'a4',type:'prompt',message:'after-13s'});await wait(()=>append.frames.some(x=>x.id==='a4'));
+  assert.equal(append.frames.find(x=>x.id==='a4')!.data.steering,undefined);
+ }finally{releaseCustom();await wait(()=>custom.runner.active===0);await custom.close();}
+});
+
 test('review remains private; approved delivery retries without a second review or route drift',async()=>{
  const f=await fixture();try{
   f.fail(true);f.ingress.enqueue(notice());await wait(()=>!!f.db.prepare("SELECT error FROM main_turns WHERE kind='review'").get()?.error);

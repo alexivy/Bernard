@@ -225,6 +225,30 @@ class LauncherTests(unittest.TestCase):
             with self.subTest(values=values), self.assertRaises(ValueError):
                 launcher.main_context_ratios(values)
 
+    def test_main_steer_window_is_validated_and_exported(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            with patch.dict(os.environ, {}, clear=False):
+                os.environ.pop('BERNARD_MAIN_STEER_WINDOW', None)
+                os.environ.pop('BERNARD_MAIN_STEER', None)
+                self.assertEqual(launcher.environment(root, {})['BERNARD_MAIN_STEER_WINDOW'], '20')
+                self.assertEqual(launcher.environment(root, {'BERNARD_MAIN_STEER_WINDOW': 'off'})['BERNARD_MAIN_STEER_WINDOW'], 'off')
+                self.assertEqual(launcher.environment(root, {'BERNARD_MAIN_STEER_WINDOW': 'always'})['BERNARD_MAIN_STEER_WINDOW'], 'always')
+                self.assertEqual(launcher.environment(root, {'BERNARD_MAIN_STEER_WINDOW': '13'})['BERNARD_MAIN_STEER_WINDOW'], '13')
+                self.assertEqual(launcher.environment(root, {'BERNARD_MAIN_STEER': '0'})['BERNARD_MAIN_STEER_WINDOW'], 'off')
+                self.assertEqual(launcher.environment(root, {'BERNARD_MAIN_STEER_WINDOW': '60', 'BERNARD_MAIN_STEER': '0'})['BERNARD_MAIN_STEER_WINDOW'], '60')
+            with patch.dict(os.environ, {'BERNARD_MAIN_STEER': '0'}, clear=False):
+                os.environ.pop('BERNARD_MAIN_STEER_WINDOW', None)
+                self.assertEqual(launcher.environment(root, {})['BERNARD_MAIN_STEER_WINDOW'], 'off')
+                self.assertEqual(launcher.environment(root, {'BERNARD_MAIN_STEER_WINDOW': 'always'})['BERNARD_MAIN_STEER_WINDOW'], 'always')
+        values = self.values()
+        for good in ('', 'off', 'always', '1', '13', '60'):
+            with self.subTest(good=good):
+                launcher.validate({**values, 'BERNARD_MAIN_STEER_WINDOW': good})
+        for bad in ('0', '-1', '1.5', '01', 'true', 'false', 'OFF', 'ALWAYS', 'abc', '99999999999999999'):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, 'BERNARD_MAIN_STEER_WINDOW'):
+                launcher.validate({**values, 'BERNARD_MAIN_STEER_WINDOW': bad})
+
     def test_ui_tokens_and_ports_are_validated_and_kept_out_of_model_processes(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()

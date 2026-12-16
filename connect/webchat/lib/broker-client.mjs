@@ -8,7 +8,7 @@ const BRANCH_UNAVAILABLE='WEBCHAT_BRANCH_ACTIVITY_UNAVAILABLE';
 const DISPLAY_STATES=new Set(['queued','running','waiting_confirm','waiting_reply','paused_manual','paused_interrupted','completed','failed','cancelled']);
 const DOMAIN_PHASES=new Set(['progress','ask','peer']);
 const BRANCH_ROWS=50;
-const KEY=/^([0-9a-f-]{36})\.([1-9][0-9]{0,15})\.[A-Za-z0-9_-]{22}$/;
+const KEY=/^(t_[0-9a-hjkmnp-tv-z]{8}|[0-9a-f-]{36})\.([1-9][0-9]{0,15})\.[A-Za-z0-9_-]{22}$/;
 const isoOrNull=value=>value===null||typeof value==='string'&&value.length<=40&&Number.isFinite(Date.parse(value));
 /** Re-validates and re-projects the broker reply field by field. Unknown fields (for example anything internal) are dropped. */
 function branchSnapshot(data){

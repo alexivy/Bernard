@@ -2,7 +2,7 @@ import {installTeamMessaging,transaction} from '../runtime/team-messages.ts';
 import { DatabaseSync } from "node:sqlite";
 import { mkdirSync, existsSync, realpathSync, readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
-import { randomUUID } from "node:crypto";
+import { shortId } from "./short-id.ts";
 import {recordTaskNativeExecutorOptions,bindAdmissionNativeExecutorOptions} from '../runtime/native-execution-options.mjs';
 import {bindAdmissionRuntimeSnapshot} from '../runtime/runtime-bindings.ts';
 import {recordBranchActivity} from '../runtime/display-events.ts';
@@ -61,8 +61,9 @@ export class TaskStore {
     return this.db.prepare("SELECT revision,action,text FROM requirements WHERE task_id=? AND revision>? ORDER BY revision").all(id, after) as unknown as Requirement[];
   }
   resolveId(id: string): string {
-    if(this.db.prepare("SELECT id FROM tasks WHERE id=?").get(id))return id;
-    const matches = id.length>=6?this.db.prepare("SELECT id FROM tasks WHERE substr(id,1,length(?))=? LIMIT 2").all(id,id):[];
+    const trimmed = id.trim();
+    if(this.db.prepare("SELECT id FROM tasks WHERE id=?").get(trimmed))return trimmed;
+    const matches = trimmed.length>=6?this.db.prepare("SELECT id FROM tasks WHERE substr(id,1,length(?))=? LIMIT 2").all(trimmed,trimmed):[];
     if (matches.length !== 1) throw new Error("任务ID不存在或不唯一，请从任务列表选择。");
     return String(matches[0].id);
   }
@@ -82,7 +83,8 @@ export class TaskStore {
         const now = Date.now();
         if (action.op === "start") {
           if (!action.title?.trim() || !action.instruction?.trim()) throw new Error("新任务需要名称和要求。");
-          const id = randomUUID();
+          let id = shortId("t");
+          while (this.db.prepare("SELECT 1 FROM tasks WHERE id=?").get(id)) id = shortId("t");
           let cwd: string;
           if(action.cwd){
             const target=resolve(this.projectCwd,action.cwd);
@@ -90,7 +92,7 @@ export class TaskStore {
           }
           else {
             const date=new Date(now),day=String(date.getFullYear()).padStart(4,'0')+String(date.getMonth()+1).padStart(2,'0')+String(date.getDate()).padStart(2,'0');
-            cwd=resolve(this.workspaceRoot,day,id.slice(-12));
+            cwd=resolve(this.workspaceRoot,day,id.length<=16?id:id.slice(-12));
           }
           this.db.prepare("INSERT INTO tasks(id,title,cwd,status,created,updated) VALUES(?,?,?,'queued',?,?)").run(id, action.title.slice(0, 120), cwd, now, now);
           this.db.prepare("INSERT INTO requirements VALUES(?,1,'start',?)").run(id, action.instruction);

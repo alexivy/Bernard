@@ -6,6 +6,7 @@ type Job={id:string;revision:number};
 export function validateNativeExecutorOptions(executor:string,value:unknown):NativeExecutorOptions;
 export function validateNativeExecutorsConfig(value:unknown):Record<string,NativeExecutorOptions>;
 export function readNativeExecutorOptions(root:string,executor:string):NativeExecutorOptions;
+export function readNativeExecutorContextFile(root:string,executor:string):string|undefined;
 export function recordNativeAdmissionOptions(store:Store,operationId:string,executor:string,options:unknown):void;
 export function readNativeAdmissionOptions(store:Store,operationId:string):{executor:string;options:NativeExecutorOptions}|undefined;
 export function bindAdmissionNativeExecutorOptions(store:Store,operationId:string|undefined,job:Job):void;

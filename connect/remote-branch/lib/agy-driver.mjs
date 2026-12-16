@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
-import { mkdirSync } from 'node:fs';
-import { join } from 'node:path';
+import { lstatSync, mkdirSync, readlinkSync, realpathSync, symlinkSync, unlinkSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { isAbsolute, join, relative, resolve } from 'node:path';
 import { AgyClient } from '../../antigravity-cli/lib/agy-client.mjs';
 import {
   validateAgyNativeOptions,
@@ -11,7 +12,6 @@ import { nativeInteraction } from '../../antigravity-cli/lib/native-interaction.
 import { createToolBridge } from '../../codex/plugins/bernard-codex/lib/tool-bridge.mjs';
 import { sanitize } from '../../codex/plugins/bernard-codex/lib/context.mjs';
 import { readonlyToolCatalog, READ_ONLY_MEMORY_OPS } from '@bernard/mem';
-import { readTranscriptExcerpt } from '../../antigravity-cli/lib/transcript.mjs';
 import { collectMarkdownHtmlArtifacts } from './artifacts.mjs';
 import {
   BRANCH_STATUS_TOOL_DEF,
@@ -20,10 +20,9 @@ import {
   materializeBranchArtifactCandidate,
   validateBranchStatusArgs,
 } from './branch-status-tools.mjs';
-import { resolveRunnerRuntime } from './protocol.mjs';
+import { buildRemoteBranchContext, resolveRunnerRuntime } from './protocol.mjs';
 
 const FOREIGN_ENV_RE = /^(?:OPENAI_|ANTHROPIC_|CLAUDE_|CODEX_|AGY_|ANTIGRAVITY_|TADA_|AWS_|AZURE_|BEDROCK_|VERTEX_|GOOGLE_|GEMINI_|GCLOUD_|CLOUD_ML_|CLOUDSDK_|PI_CODING_AGENT_DIR$|NODE_OPTIONS$|LD_PRELOAD$|DYLD_INSERT_LIBRARIES$|BERNARD_|PI_|(?:HTTP|HTTPS|ALL|NO)_PROXY$)/i;
-const HOST_PROFILE_STRIP_RE = /^(?:BERNARD_|TADA_|PI_|PI_CODING_AGENT_DIR$|NODE_OPTIONS$|LD_PRELOAD$|DYLD_INSERT_LIBRARIES$)/i;
 const PROXY_KEYS = new Set(['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY', 'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy']);
 const PROXY_KEY_RE = /^(?:HTTP|HTTPS|ALL|NO)_PROXY$/i;
 const ACTIVE_PROXY_RE = /^(?:HTTP|HTTPS|ALL)_PROXY$/i;
@@ -84,36 +83,84 @@ function ensureHostLoopbackNoProxy(env, platform = process.platform) {
   if (platform !== 'win32' || hadLowerNoProxy) env.no_proxy = merged;
 }
 
-/** Build environment for remote Antigravity CLI ACP host.
- * Supports isolated mode (default) and opt-in host-profile reuse mode (`use_host_profile: true`). */
+function ensurePrivateDir(dirPath) {
+  try {
+    const info = lstatSync(dirPath);
+    if (info.isSymbolicLink() || !info.isDirectory()) throw Error('agy_keyring_home_unsafe');
+    return;
+  } catch (err) {
+    if (err?.code !== 'ENOENT') throw err;
+  }
+  mkdirSync(dirPath, { recursive: true, mode: 0o700 });
+}
+
+function ensureManagedSymlink(linkPath, targetPath) {
+  try {
+    const info = lstatSync(linkPath);
+    if (!info.isSymbolicLink()) throw Error('agy_keyring_home_unsafe');
+    if (readlinkSync(linkPath) === targetPath) return;
+    unlinkSync(linkPath);
+  } catch (err) {
+    if (err?.code !== 'ENOENT') throw err;
+  }
+  symlinkSync(targetPath, linkPath);
+}
+
+function removeManagedSymlink(linkPath) {
+  try {
+    const info = lstatSync(linkPath);
+    if (info.isSymbolicLink()) unlinkSync(linkPath);
+  } catch (err) {
+    if (err?.code !== 'ENOENT') throw err;
+  }
+}
+
+function isInsidePath(parent, child) {
+  const rel = relative(parent, child);
+  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
+}
+
+function syncMacOsSharedKeychains(agyHome, { enable, baseEnv, stateDir }) {
+  const libraryDir = join(agyHome, 'Library');
+  const linkPath = join(libraryDir, 'Keychains');
+  if (!enable) {
+    removeManagedSymlink(linkPath);
+    return false;
+  }
+  const rawHostHome = readEnvInsensitive(baseEnv, 'HOME') || homedir();
+  if (!rawHostHome || !isAbsolute(rawHostHome)) {
+    throw Error('agy_shared_os_keyring_unavailable');
+  }
+  const hostKeychains = join(resolve(rawHostHome), 'Library', 'Keychains');
+  let info;
+  try {
+    info = lstatSync(hostKeychains);
+  } catch {
+    throw Error('agy_shared_os_keyring_unavailable');
+  }
+  if (info.isSymbolicLink() || !info.isDirectory()) {
+    throw Error('agy_shared_os_keyring_unavailable');
+  }
+  const realKeychains = realpathSync(hostKeychains);
+  const realAgyHome = realpathSync(agyHome);
+  const realStateDir = stateDir ? realpathSync(stateDir) : undefined;
+  if (isInsidePath(realAgyHome, realKeychains) || (realStateDir && isInsidePath(realStateDir, realKeychains))) {
+    throw Error('agy_shared_os_keyring_unavailable');
+  }
+  ensurePrivateDir(libraryDir);
+  ensureManagedSymlink(linkPath, realKeychains);
+  return true;
+}
+
+/** Build isolated environment for remote Antigravity CLI ACP host.
+ * Always isolates HOME/USERPROFILE/.gemini under agyHome so host plugins, hooks,
+ * MCP servers, and skills are never loaded; when allowSharedOsKeyring (or legacy
+ * use_host_profile) is enabled, only the host OS login keyring is reused. */
 export function buildAgyEnv(config, baseEnv = process.env, { platform = process.platform } = {}) {
   const agyCfg = config.antigravity || {};
-  const useHostProfile = agyCfg.use_host_profile === true;
+  const legacyHostProfile = agyCfg.use_host_profile === true;
+  const shareHostLogin = agyCfg.native_options?.allowSharedOsKeyring === true || legacyHostProfile;
   const env = {};
-
-  if (useHostProfile) {
-    for (const [k, v] of Object.entries(baseEnv)) {
-      if (v === undefined || HOST_PROFILE_STRIP_RE.test(k)) continue;
-      env[k] = v;
-    }
-    for (const [k, v] of Object.entries(agyCfg.env || {})) {
-      if (typeof v !== 'string' || /[\0\r\n]/.test(v) || /^(?:HOME|PATH|USERPROFILE|BERNARD_)/i.test(k)) continue;
-      env[k] = v;
-    }
-    if (agyCfg.proxy && Object.keys(agyCfg.proxy).length > 0) {
-      for (const k of Object.keys(env)) {
-        if (PROXY_KEY_RE.test(k)) delete env[k];
-      }
-      Object.assign(env, normalizeProxyConfig(agyCfg.proxy, platform));
-    } else {
-      ensureHostLoopbackNoProxy(env, platform);
-    }
-    const existingHome = readEnvInsensitive(env, 'HOME');
-    const existingUserProfile = readEnvInsensitive(env, 'USERPROFILE');
-    if (!existingHome && existingUserProfile) env.HOME = existingUserProfile;
-    if (agyCfg.command) env.BERNARD_AGY_EXECUTABLE = agyCfg.command.trim();
-    return { env, agyHome: existingHome || existingUserProfile || undefined, useHostProfile: true };
-  }
 
   const agyHome = agyCfg.agy_home || join(config.state_dir, 'agy-home');
   const tmpDir = join(config.state_dir, 'tmp');
@@ -128,7 +175,14 @@ export function buildAgyEnv(config, baseEnv = process.env, { platform = process.
     if (typeof v !== 'string' || /[\0\r\n]/.test(v) || /^(?:HOME|PATH|USERPROFILE|BERNARD_)/i.test(k)) continue;
     env[k] = v;
   }
-  Object.assign(env, normalizeProxyConfig(agyCfg.proxy || {}, platform));
+  if (agyCfg.proxy && Object.keys(agyCfg.proxy).length > 0) {
+    Object.assign(env, normalizeProxyConfig(agyCfg.proxy, platform));
+  } else if (legacyHostProfile) {
+    for (const [k, v] of Object.entries(baseEnv)) {
+      if (typeof v === 'string' && PROXY_KEY_RE.test(k)) env[k] = v;
+    }
+    ensureHostLoopbackNoProxy(env, platform);
+  }
   Object.assign(env, {
     HOME: agyHome,
     USERPROFILE: agyHome,
@@ -141,7 +195,10 @@ export function buildAgyEnv(config, baseEnv = process.env, { platform = process.
     TEMP: tmpDir,
     ...(agyCfg.command ? { BERNARD_AGY_EXECUTABLE: agyCfg.command.trim() } : {}),
   });
-  return { env, agyHome, useHostProfile: false };
+  if (platform === 'darwin') {
+    syncMacOsSharedKeychains(agyHome, { enable: shareHostLogin, baseEnv, stateDir: config.state_dir });
+  }
+  return { env, agyHome, shareHostLogin, useHostProfile: false };
 }
 
 function summarizeAgyToolEvent(event) {
@@ -269,7 +326,24 @@ export function createRemoteAgyDriver({
         '直接将业务结论作为最终答复返回；不要在答复中倾倒原始日志或密钥。',
       ].join('\n');
 
-      const { env, useHostProfile } = buildAgyEnv(config, baseEnv);
+      const branchContext = buildRemoteBranchContext({
+        runnerConfig: config,
+        executor: 'antigravity-cli',
+        workId,
+        parentRevision,
+        workspaceDir,
+        nativeOptions: resolvedNativeOptions,
+        runtime: normalizedRuntime,
+        branchStatusEnabled,
+        memoryReadEnabled: Boolean(memoryRead?.enabled),
+        artifactsDir,
+      });
+      const fullBranchInstructions = [branchInstructions, branchContext].filter(Boolean).join('\n\n');
+
+      const { env, shareHostLogin } = buildAgyEnv(config, baseEnv);
+      const effectiveNativeOptions = shareHostLogin
+        ? { ...resolvedNativeOptions, allowSharedOsKeyring: true }
+        : resolvedNativeOptions;
       const secretValues = Object.entries(env)
         .filter(([k, v]) => /TOKEN|KEY|SECRET/i.test(k) && typeof v === 'string' && v.length >= 8)
         .map(([, v]) => v);
@@ -502,12 +576,12 @@ export function createRemoteAgyDriver({
             cwd: workspaceDir,
             ...(resumeSessionId ? { resume: resumeSessionId } : {}),
             mode: 'branch',
-            nativeOptions: resolvedNativeOptions,
-            instructions: branchInstructions,
+            nativeOptions: effectiveNativeOptions,
+            instructions: fullBranchInstructions,
             ...(mcpServer ? { mcpServer, approvedTools } : {}),
             ...(normalizedRuntime && Object.keys(normalizedRuntime).length ? { runtime: normalizedRuntime } : {}),
-            skipGuardHookInstall: useHostProfile,
-            useHostProfile,
+            skipGuardHookInstall: false,
+            useHostProfile: false,
           }),
           resultPromise,
         ]));
@@ -595,9 +669,6 @@ export function createRemoteAgyDriver({
     },
 
     async review({
-      workId,
-      parentRevision,
-      title,
       sessionId,
       workspaceDir,
       prompt,
@@ -606,7 +677,8 @@ export function createRemoteAgyDriver({
       queryMemory,
       signal,
     }) {
-      const { env, agyHome, useHostProfile } = buildAgyEnv(config, baseEnv);
+      if (!sessionId) throw Error('agy_review_session_missing');
+      const { env, shareHostLogin } = buildAgyEnv(config, baseEnv);
       const { runtime: normalizedRuntime } = resolveRunnerRuntime(
         runtime,
         config.antigravity?.runtime_policy,
@@ -639,12 +711,7 @@ export function createRemoteAgyDriver({
           }
           if (toolName === 'bernard_review_read') {
             try {
-              const value = executeReviewRead(req.arguments, {
-                workspaceDir,
-                transcriptReader: sessionId && agyHome
-                  ? ({ offset, limit }) => readTranscriptExcerpt(agyHome, sessionId, { offset, limit })
-                  : undefined,
-              });
+              const value = executeReviewRead(req.arguments, { workspaceDir });
               return { success: true, contentItems: [{ type: 'inputText', text: JSON.stringify(value) }] };
             } catch (err) {
               return { success: false, contentItems: [{ type: 'inputText', text: JSON.stringify({ error: { code: 'REVIEW_READ_FAILED', message: sanitize(String(err?.message || err), 600).text } }) }] };
@@ -702,27 +769,29 @@ export function createRemoteAgyDriver({
         await untilAborted(Promise.race([reviewClient.start(), reviewPromise]));
         const reviewInstructions = [
           ...(memoryRead?.enabled && memoryRead.prompt ? [memoryRead.prompt] : []),
-          '你正在执行 Bernard 隔离只读复盘。仅允许使用 bernard_branch 提供的只读共享记忆检索与复盘文件读取接口；如需查阅本次业务对话记录，可调用 bernard_review_read(path="@transcript") 分页读取。不直接写入记忆库或磁盘，最终输出面向 main 的复盘/总结/记忆候选报告（无可沉淀候选时仅回复 NO_REVIEW_CANDIDATES）。',
+          '你正在执行 Bernard 隔离只读复盘。你位于原业务会话的只读分叉上，已继承完整执行上下文；仅允许使用 bernard_branch 提供的只读共享记忆检索与工作区只读文件抽检接口，不修改原会话、不写入记忆库或磁盘，最终输出面向 main 的复盘/总结/记忆候选报告（无可沉淀候选时仅回复 NO_REVIEW_CANDIDATES）。',
         ].join('\n');
-        const reviewNativeOptions = hostNativeOptions?.allowSharedOsKeyring === true ? { allowSharedOsKeyring: true } : {};
+        const reviewNativeOptions = shareHostLogin ? { allowSharedOsKeyring: true } : {};
         const started = await untilAborted(Promise.race([
           reviewClient.request('start', {
             cwd: workspaceDir,
+            fork: sessionId,
             mode: 'review',
             nativeOptions: reviewNativeOptions,
             instructions: reviewInstructions,
             ...(mcpServer ? { mcpServer, approvedTools: reviewApproved } : {}),
             ...(normalizedRuntime && Object.keys(normalizedRuntime).length ? { runtime: normalizedRuntime } : {}),
-            skipGuardHookInstall: useHostProfile,
-            useHostProfile,
+            skipGuardHookInstall: false,
+            useHostProfile: false,
           }),
           reviewPromise,
         ]));
         const reviewSessionId = started?.sessionId;
-        if (!reviewSessionId || typeof reviewSessionId !== 'string') throw Error('agy_review_session_id_missing');
-        const reviewInput = `${prompt}\n\n[业务会话只读上下文]\n工作：${workId}（v${parentRevision}）${title}\n如需检查业务轮转录详情，调用 bernard_review_read(path="@transcript", offset=0, limit=40)。`;
+        if (!reviewSessionId || typeof reviewSessionId !== 'string' || reviewSessionId === sessionId) {
+          throw Error('agy_review_session_id_invalid');
+        }
         await untilAborted(Promise.race([
-          reviewClient.request('send', { uuid: randomUUID(), sessionId: reviewSessionId, text: reviewInput }),
+          reviewClient.request('send', { uuid: randomUUID(), sessionId: reviewSessionId, text: prompt }),
           reviewPromise,
         ]));
         const completed = await untilAborted(reviewPromise);

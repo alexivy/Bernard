@@ -62,10 +62,12 @@ so both desktop and Android Termux instances use the exact same local adapter.
   `--dangerously-skip-permissions` to `agy`; `acp-host.mjs` evaluates
   `branchToolGuard` first and still routes plan confirmations and user
   questions through `NativeInteractions`.
-- Because `agy acp` does not expose `session/fork` (`-32601`), post-handoff
-  memory review (`review(signal)`) closes the business host first and runs an
-  isolated read-only review ACP session exposing only Bernard review MCP tools
-  (including `bernard_review_read(path="@transcript")`).
+- Post-handoff memory review (`review(signal)`) closes the business host first
+  and forks the completed session via standard ACP `session/fork` (requires
+  `agy >= 1.5.23`) in an isolated read-only review ACP host exposing only
+  Bernard review MCP tools (`bernard_mem_memory` read-only and workspace-scoped
+  `bernard_review_read`). The forked review session inherits the full execution
+  context without mutating the original business session.
 
 ## Validation
 

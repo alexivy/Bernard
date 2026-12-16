@@ -5,6 +5,7 @@ import { Type } from "typebox";
 import { defineTool, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { readConfig, providerConfig, responsesPayload, splitModel } from "./config.ts";
 import { TaskStore, type Action } from "./store.ts";
+import { displayShortId } from "./short-id.ts";
 import { Controller } from "./controller.ts";
 import { workerFactory } from "./worker.ts";
 import { MAIN_PROMPT, roster, resultNotice, taskSnapshot, taskResultPage } from "./prompts.ts";
@@ -41,7 +42,7 @@ export default function tada(pi: ExtensionAPI, options: {smart?:boolean} = {}) {
     const running = jobs.filter(j => j.status === "running").length;
     const queued = jobs.filter(j => j.status === "queued").length;
     context.ui.setStatus("tada", `TADA · ${running}进行中 · ${queued}排队 · ${jobs.length}项`);
-    context.ui.setWidget("tada", jobs.slice(-8).map(j => `${j.id.slice(0, 8)}  ${j.title}  ${j.status} · v${j.revision}`));
+    context.ui.setWidget("tada", jobs.slice(-8).map(j => `${displayShortId(j.id)}  ${j.title}  ${j.status} · v${j.revision}`));
     if (!context.isIdle()) return;
     dispatcher?.refreshAdmissions();
     controller.deliver(job=>{
@@ -170,7 +171,7 @@ export default function tada(pi: ExtensionAPI, options: {smart?:boolean} = {}) {
         };
         if (!op || op === "list") {
           pi.sendMessage({ customType: "tada-status", content: controller.store.list().map(j =>
-            `${j.id.slice(0, 8)} · ${j.title} · ${j.status} · v${j.revision}\n目录：${j.cwd}`).join("\n\n") || "还没有后台任务。", display: true });
+            `${displayShortId(j.id)} · ${j.title} · ${j.status} · v${j.revision}\n目录：${j.cwd}`).join("\n\n") || "还没有后台任务。", display: true });
         } else if (op === "show") {
           const job = controller.store.get(controller.store.resolveId(id || ""))!;
           pi.sendMessage({ customType: "tada-status", content: `${job.title} · ${job.status} · v${job.revision}\n目录：${job.cwd}\n\n` +
@@ -179,7 +180,7 @@ export default function tada(pi: ExtensionAPI, options: {smart?:boolean} = {}) {
         } else if (op === "new") {
           const [title, instruction, cwd] = args.slice(3).split("|").map(s => s.trim());
           const changed = manualDispatch([{ op: "start", title, instruction, cwd: cwd || undefined }]);
-          ctx.ui.notify(`已安排：${changed[0].title} · ${changed[0].id.slice(0, 8)}`);
+          ctx.ui.notify(`已安排：${changed[0].title} · ${displayShortId(changed[0].id)}`);
         } else if (["update", "pause", "resume", "cancel"].includes(op)) {
           const changed = manualDispatch([{ op: op as Action["op"], task_id: id, instruction: words.join(" ") || undefined }]);
           ctx.ui.notify(`已处理：${changed[0].title} · v${changed[0].revision} · ${changed[0].status}`);

@@ -19,6 +19,7 @@ import {TeamMessages} from '../../../../../core/agent/runtime/team-messages.ts';
 import {deliveryText} from '../../../../../core/agent/runtime/team-receiver.ts';
 import {pendingBranchDeliveries,bindBranchDeliveries,resumeWaitingReply} from '../../../../../core/agent/runtime/branch-delivery.ts';
 import {readNativeExecutorOptions,readTaskNativeExecutorOptions,bindNativeExecutorOptions,getBoundNativeExecutorOptions} from '../../../../../core/agent/runtime/native-execution-options.mjs';
+import {buildLocalBranchContext} from '../../../../../core/agent/runtime/branch-runtime-context.mjs';
 
 const id='codex-cli';
 const textInput=text=>({type:'text',text});
@@ -261,8 +262,12 @@ export function createCodexExecutor({store,config,state=join(config.stateRoot,'.
               return reportHost.report(job,entry.sessionRef,ctx.threadId+':'+ctx.turnId+':'+ctx.callId,report,onQuestion,context);},
             status:()=>({role:'worker',executor:id,session_ref:entry.sessionRef,review:entry.review||{state:'idle'}})});
           let instance='';if(environment.BERNARD_RUN_ROOT)instance=instanceContext(config.cwd,'worker');
+          const branchRuntimeCtx=buildLocalBranchContext({
+            root:config.cwd,executor:id,taskId:job.id,revision:job.revision,cwd:job.cwd,
+            nativeOptions,runtimeSnapshot:job.runtime_snapshot,isolatedHome:childEnvironment.CODEX_HOME,env:childEnvironment,
+          });
           descriptor=join(output,'hook.json');
-          hookDescriptor={state:output,instructions:tools.instructions+'\n'+instance,review:tools.reviewPrompt,mode:'branch',nativeSubagents:true,businessActive:true,nativeThreads:[]};
+          hookDescriptor={state:output,instructions:[tools.instructions,instance,branchRuntimeCtx].filter(Boolean).join('\n\n'),review:tools.reviewPrompt,mode:'branch',nativeSubagents:true,businessActive:true,nativeThreads:[]};
           writeFileSync(descriptor,JSON.stringify(hookDescriptor),{mode:0o600});
           const env={...childEnvironment,BERNARD_CODEX_ACCESS:'read-only',BERNARD_MAIN_HISTORY_TOKEN:'',BERNARD_MAIN_INGRESS_TOKEN:'',BERNARD_CODEX_BRANCH_HOOK:descriptor};
           const externalTools=typeof capabilities.definitions==='function'?capabilities.definitions('branch'):(capabilities.definitions||[]);

@@ -11,8 +11,11 @@ import {
   MAX_PENDING_MEM_QUERIES_PER_WORK,
   MAX_REMOTE_RPC_BYTES,
   REMOTE_BRANCH_PROTOCOL_VERSION,
+  buildRemoteEnvironmentSummary,
+  detectRunnerHostFacts,
   resolveRunnerAuthToken,
   resolveWorkspaceDir,
+  shortId,
   validateRunnerConfig,
   verifySecret,
 } from './protocol.mjs';
@@ -190,7 +193,8 @@ export function createRemoteRunnerServer({
 
   function createInteractionWaiter({ workId, parentRevision, kind, summary, choices, payload, signal }) {
     if (signal?.aborted) return Promise.reject(Error('interaction_aborted'));
-    const interactionId = randomUUID();
+    let interactionId = shortId('i');
+    while (store.getInteraction(interactionId)) interactionId = shortId('i');
     const record = store.createInteraction({
       interactionId,
       workId,
@@ -417,12 +421,16 @@ export function createRemoteRunnerServer({
       if (config.allowed_executors.includes('antigravity-cli') && drivers.has('antigravity-cli') && Object.keys(config.antigravity?.runtime_policy || {}).length) {
         runtimePolicy['antigravity-cli'] = config.antigravity.runtime_policy;
       }
+      const hostFacts = detectRunnerHostFacts(config);
+      const environmentSummary = buildRemoteEnvironmentSummary(config);
       return {
         version: REMOTE_BRANCH_PROTOCOL_VERSION,
         kind: 'runner',
         no_main: true,
         runner_id: config.runner_id,
         description: config.description,
+        host: { platform: hostFacts.platform, arch: hostFacts.arch, shell: hostFacts.shell },
+        environment_summary: environmentSummary,
         capabilities: {
           signed_requests: false,
           tls: false,

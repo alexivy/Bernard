@@ -228,7 +228,7 @@ test('cross-package integration: @bernard/remote-branch-mcp stdio server <-> rea
     });
     assert.equal(submitted.isError, false);
     workId = submitted.value.work_id;
-    assert.ok(workId.startsWith('rmw-'));
+    assert.match(workId, /^w_[0-9a-hjkmnp-tv-z]{8}$/);
 
     // 4. Wait until approval interaction appears
     let cursor = submitted.value.latest_seq || 0;

@@ -81,6 +81,7 @@ export function createRemoteBranchExecutor({
   let cachedWorkspaces = [...(entry.workspaces || [])];
   let cachedDescription = entry.description || '';
   let cachedRuntimePolicy = null;
+  let cachedEnvironmentSummary = '';
   let cachedReviewCapable = true;
 
   store.db.exec(`
@@ -215,10 +216,13 @@ export function createRemoteBranchExecutor({
     const policyHint = policyParts.length
       ? `远端运行策略：${policyParts.join('，')}（未下发或不在白名单内时自动回落远端默认配置）。`
       : '';
+    const envHint = cachedEnvironmentSummary
+      ? `远端环境：${cachedEnvironmentSummary}。`
+      : '';
     const reviewHint = reviewEnabled
       ? '业务完成后自动执行远端只读复盘并将记忆候选转交 main。'
       : '';
-    return `远端裸执行器 ${executorId}${desc}。${ws}${execHint}${policyHint}${memHint}${reviewHint}支持 bernard_branch_status（主动汇报/提问暂停等待回复/实时产物）、同任务跨版本同会话续办（沿用原远端工作目录，历史版本已显式声明的权限维度续办时不得省略）以及运行中 steer 与确定性回执 ACK。`;
+    return `远端裸执行器 ${executorId}${desc}。${envHint}${ws}${execHint}${policyHint}${memHint}${reviewHint}支持 bernard_branch_status（主动汇报/提问暂停等待回复/实时产物）、同任务跨版本同会话续办（沿用原远端工作目录，历史版本已显式声明的权限维度续办时不得省略）以及运行中 steer 与确定性回执 ACK。`;
   }
 
   async function callRunner(op, params = {}, { timeoutMs = 15000, signal } = {}) {
@@ -286,6 +290,9 @@ export function createRemoteBranchExecutor({
       }
       if (Array.isArray(res.workspaces) && res.workspaces.length) cachedWorkspaces = [...new Set([...cachedWorkspaces, ...res.workspaces])];
       if (typeof res.description === 'string' && res.description.trim()) cachedDescription = res.description.trim();
+      if (typeof res.environment_summary === 'string') {
+        cachedEnvironmentSummary = res.environment_summary.replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 1000);
+      }
       const targetPolicy = res.runtime_policy && typeof res.runtime_policy === 'object' ? res.runtime_policy[targetExecutor] : undefined;
       cachedRuntimePolicy = targetPolicy && typeof targetPolicy === 'object' && Object.keys(targetPolicy).length ? targetPolicy : null;
       if (res.capabilities && typeof res.capabilities.review === 'boolean') {
@@ -1118,7 +1125,10 @@ export function createRemoteBranchExecutor({
               syncPendingMemQueries(polled.pending_mem_queries);
               for (const event of polled.events || []) {
                 afterSeq = Math.max(afterSeq, Number(event.seq));
-                run.lastSeq = Math.max(run.lastSeq, afterSeq);
+                if (afterSeq > run.lastSeq) {
+                  run.lastSeq = afterSeq;
+                  store.db.prepare('UPDATE remote_runs SET last_event_seq=? WHERE task_id=? AND revision=?').run(run.lastSeq, job.id, job.revision);
+                }
                 if (event.kind === 'review_completed' && String(event.payload?.review_id || '') === reviewId) {
                   return typeof event.payload?.report === 'string' ? event.payload.report.trim() : '';
                 }

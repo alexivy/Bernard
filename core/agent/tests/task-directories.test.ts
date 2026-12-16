@@ -16,13 +16,15 @@ test('default directories use local admission date and the final UUID group with
   assert.notEqual(a.cwd,b.cwd);
  }finally{f.store.close();}
 });
-test('short directories reuse the final task UUID group and distinguish identical prefixes without another random ID',t=>{
+test('short directories use the full short task ID and distinguish identical prefixes without another random ID',t=>{
  t.mock.timers.enable({apis:['Date'],now:Date.UTC(2026,9,29,12)});const f=fixture();
- const ids=['11111111-1111-4111-8111-000000000001','11111111-1111-4111-8111-000000000002','11111111-1111-4111-9111-000000000003'];let calls=0;
- t.mock.method(crypto,'randomUUID',()=>{assert(calls<ids.length);return ids[calls++] as ReturnType<typeof crypto.randomUUID>;});syncBuiltinESMExports();
+ const samples=[Buffer.from([0x11,0x11,0x11,0x11,0x01]),Buffer.from([0x11,0x11,0x11,0x11,0x02]),Buffer.from([0x11,0x11,0x11,0x11,0x03])];let calls=0;
+ t.mock.method(crypto,'randomBytes',()=>{assert(calls<samples.length);return samples[calls++];});syncBuiltinESMExports();
  try{
-  const jobs=f.store.dispatch([start,start,start]);assert.deepEqual(jobs.map(job=>job.id),ids);assert.equal(calls,3);
-  assert.deepEqual(jobs.map(job=>job.cwd),['000000000001','000000000002','000000000003'].map(short=>join(f.root,'branch',day(),short)));
+  const jobs=f.store.dispatch([start,start,start]);
+  assert.equal(calls,3);
+  for(const job of jobs){assert.match(job.id,/^t_[0-9a-hjkmnp-tv-z]{8}$/);assert.equal(job.cwd,join(f.root,'branch',day(),job.id));}
+  assert.equal(new Set(jobs.map(job=>job.id)).size,3);
   assert(jobs.every(job=>!existsSync(job.cwd)));
  }finally{t.mock.restoreAll();syncBuiltinESMExports();f.store.close();}
 });

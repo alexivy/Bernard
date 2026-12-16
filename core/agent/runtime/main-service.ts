@@ -4,6 +4,7 @@ import {createHash} from 'node:crypto';
 import type {DatabaseSync} from 'node:sqlite';
 import {MainPi,type MainPiObservation} from './main-pi.ts';
 import {MainIngress,connectDelivery,type MainNotice} from './main-ingress.ts';
+import {resolveMainSteerWindow} from './main-steer.ts';
 import type {HostActivity} from './host-activity.ts';
 import {createAttachmentAuthority} from '../../../connect/webchat/lib/config.mjs';
 import {applyNodeLLMProxyEnv} from '../../dependencies/model-proxy.mjs';
@@ -47,7 +48,7 @@ export function createMainService(db:DatabaseSync,state:string,current:(notice:M
  });
  const webInput=config.routes.some((route:any)=>route.channel==='webchat:bernard'&&route.delivery==='catalog')
   ?{authority:createAttachmentAuthority(config.cwd)}:undefined;
- const ingress=new MainIngress({hostActivity,db,token,activity:process.env.BERNARD_WEBCHAT_ACTIVITY!=='0',root:config.cwd,attachmentRoot:join(directory,'attachments'),project:config.project,routes:config.routes,runner,current,webInput,onUpstreamApproved:upstreamHooks?.onApproved,onUpstreamReview:upstreamHooks?.onReview,onUpstreamFailed:upstreamHooks?.onFailed,steer:process.env.BERNARD_MAIN_STEER!=='0',
+ const ingress=new MainIngress({hostActivity,db,token,activity:process.env.BERNARD_WEBCHAT_ACTIVITY!=='0',root:config.cwd,attachmentRoot:join(directory,'attachments'),project:config.project,routes:config.routes,runner,current,webInput,onUpstreamApproved:upstreamHooks?.onApproved,onUpstreamReview:upstreamHooks?.onReview,onUpstreamFailed:upstreamHooks?.onFailed,steerWindow:resolveMainSteerWindow(process.env),
   validatePrompt:id=>{
    const control=JSON.parse(readFileSync(turn,'utf8')),ack=JSON.parse(readFileSync(turn+'.prompt.ack','utf8')),source=JSON.parse(readFileSync(turn+'.bernard.ack','utf8'));
    return {ok:ack.ok===true&&!!ack.session_id&&!!ack.native_turn_id&&control.execution.id===id&&ack.context_id===id&&ack.turn_id===control.turn_id&&source.turn_id===id&&source.conversation===conversation&&source.channel===control.channel,session_id:ack.session_id,turn_id:ack.native_turn_id};

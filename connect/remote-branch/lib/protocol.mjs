@@ -1,6 +1,7 @@
-import { createHash, timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import http from 'node:http';
+import { release as osRelease } from 'node:os';
 import { isAbsolute, join, normalize, posix, win32 } from 'node:path';
 
 export const REMOTE_BRANCH_PROTOCOL_VERSION = 1;
@@ -16,6 +17,9 @@ export const DEFAULT_INTERACTION_TTL_MS = 24 * 60 * 60 * 1000;
 export const DEFAULT_MEM_QUERY_TIMEOUT_MS = 30 * 1000;
 export const MAX_PENDING_MEM_QUERIES_PER_WORK = 8;
 export const MAX_MEM_QUERY_RESPONSE_BYTES = 1 * 1024 * 1024;
+export const MAX_RUNNER_ENVIRONMENT_FILE_BYTES = 32 * 1024;
+export const MAX_RUNNER_CONTEXT_FILE_BYTES = 16 * 1024;
+export const MAX_RUNNER_ENVIRONMENT_SUMMARY_CHARS = 1000;
 
 export const REMOTE_EXECUTOR_TYPES = Object.freeze(['codex-cli', 'claude-code', 'antigravity-cli', 'pi-subagents-sdk']);
 export const PHASE1_SUPPORTED_EXECUTORS = Object.freeze(['codex-cli', 'antigravity-cli']);
@@ -29,13 +33,40 @@ export const WORKSPACE_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
 const isObj = v => !!v && typeof v === 'object' && !Array.isArray(v);
 
+const CROCKFORD_BASE32 = '0123456789abcdefghjkmnpqrstvwxyz';
+
+export function encodeBase32Bytes(bytes, length = 8) {
+  let bits = 0;
+  let value = 0;
+  let out = '';
+  for (let i = 0; i < bytes.length && out.length < length; i++) {
+    value = (value << 8) | bytes[i];
+    bits += 8;
+    while (bits >= 5 && out.length < length) {
+      bits -= 5;
+      out += CROCKFORD_BASE32[(value >>> bits) & 31];
+      value &= (1 << bits) - 1;
+    }
+  }
+  if (out.length < length && bits > 0) {
+    out += CROCKFORD_BASE32[(value << (5 - bits)) & 31];
+  }
+  return out;
+}
+
+export function shortId(prefix, length = 8) {
+  const bytes = randomBytes(Math.ceil((length * 5) / 8));
+  return `${prefix}_${encodeBase32Bytes(bytes, length)}`;
+}
+
 /** Deterministic work_id bound to (parentInstanceId, taskId) — intentionally omits revision
  * so future revisions of the same task share one remote work / native session. */
 export function workIdFor(parentInstanceId, taskId) {
   if (typeof parentInstanceId !== 'string' || !parentInstanceId.trim() || typeof taskId !== 'string' || !taskId.trim()) {
     throw Error('remote_work_id_inputs_invalid');
   }
-  return 'rmw-' + createHash('sha256').update(parentInstanceId + '\0' + taskId).digest('hex').slice(0, 24);
+  const digest = createHash('sha256').update(parentInstanceId + '\0' + taskId).digest();
+  return 'w_' + encodeBase32Bytes(digest, 8);
 }
 
 export function formatRemoteExecutorId(runnerId, executor) {
@@ -355,13 +386,27 @@ export function validateRunnerConfig(raw) {
   const allowed = new Set([
     'runner_id', 'description', 'listen', 'auth_token', 'auth_token_env', 'auth_token_file',
     'state_dir', 'allowed_executors', 'workspace_roots', 'workspaces', 'max_concurrent',
-    'interaction_ttl_ms', 'codex', 'antigravity',
+    'interaction_ttl_ms', 'environment_file', 'environment_summary', 'codex', 'antigravity',
   ]);
   if (Object.keys(raw).some(k => !allowed.has(k))) throw Error('runner_config_unknown_field');
   if (typeof raw.runner_id !== 'string' || !RUNNER_ID_RE.test(raw.runner_id)) throw Error('runner_id_invalid');
   const description = raw.description === undefined ? '' : raw.description;
   if (typeof description !== 'string' || description.length > 1024 || description.includes('\0')) {
     throw Error('runner_description_invalid');
+  }
+  let environment_file;
+  if (raw.environment_file !== undefined) {
+    if (typeof raw.environment_file !== 'string' || !isAbsolute(raw.environment_file) || /[\0\r\n]/.test(raw.environment_file)) {
+      throw Error('runner_environment_file_invalid');
+    }
+    environment_file = normalize(raw.environment_file);
+  }
+  let environment_summary;
+  if (raw.environment_summary !== undefined) {
+    if (typeof raw.environment_summary !== 'string' || raw.environment_summary.length > MAX_RUNNER_ENVIRONMENT_SUMMARY_CHARS || raw.environment_summary.includes('\0')) {
+      throw Error('runner_environment_summary_invalid');
+    }
+    environment_summary = raw.environment_summary.trim();
   }
   if (!isObj(raw.listen) || typeof raw.listen.host !== 'string' || !raw.listen.host.trim() || /[\0\r\n\s]/.test(raw.listen.host)) {
     throw Error('runner_listen_host_required');
@@ -410,13 +455,16 @@ export function validateRunnerConfig(raw) {
   let codex = {};
   if (raw.codex !== undefined) {
     if (!isObj(raw.codex)) throw Error('runner_codex_config_invalid');
-    const codexAllowed = new Set(['command', 'codex_home', 'native_options', 'runtime_policy', 'proxy', 'env']);
+    const codexAllowed = new Set(['command', 'codex_home', 'native_options', 'runtime_policy', 'proxy', 'env', 'context_file']);
     if (Object.keys(raw.codex).some(k => !codexAllowed.has(k))) throw Error('runner_codex_config_unknown_field');
     if (raw.codex.command !== undefined && (typeof raw.codex.command !== 'string' || !raw.codex.command.trim())) {
       throw Error('runner_codex_command_invalid');
     }
     if (raw.codex.codex_home !== undefined && (typeof raw.codex.codex_home !== 'string' || !isAbsolute(raw.codex.codex_home) || raw.codex.codex_home.includes('\0'))) {
       throw Error('runner_codex_home_invalid');
+    }
+    if (raw.codex.context_file !== undefined && (typeof raw.codex.context_file !== 'string' || !isAbsolute(raw.codex.context_file) || /[\0\r\n]/.test(raw.codex.context_file))) {
+      throw Error('runner_codex_context_file_invalid');
     }
     if (raw.codex.native_options !== undefined && !isObj(raw.codex.native_options)) throw Error('runner_codex_native_options_invalid');
     const codexRuntimePolicy = raw.codex.runtime_policy !== undefined
@@ -425,18 +473,22 @@ export function validateRunnerConfig(raw) {
     if (raw.codex.proxy !== undefined && !isObj(raw.codex.proxy)) throw Error('runner_codex_proxy_invalid');
     if (raw.codex.env !== undefined && !isObj(raw.codex.env)) throw Error('runner_codex_env_invalid');
     codex = structuredClone(raw.codex);
+    if (codex.context_file !== undefined) codex.context_file = normalize(codex.context_file);
     if (codexRuntimePolicy !== undefined) codex.runtime_policy = codexRuntimePolicy;
   }
   let antigravity = {};
   if (raw.antigravity !== undefined) {
     if (!isObj(raw.antigravity)) throw Error('runner_antigravity_config_invalid');
-    const agyAllowed = new Set(['command', 'agy_home', 'use_host_profile', 'native_options', 'runtime_policy', 'proxy', 'env']);
+    const agyAllowed = new Set(['command', 'agy_home', 'use_host_profile', 'native_options', 'runtime_policy', 'proxy', 'env', 'context_file']);
     if (Object.keys(raw.antigravity).some(k => !agyAllowed.has(k))) throw Error('runner_antigravity_config_unknown_field');
     if (raw.antigravity.command !== undefined && (typeof raw.antigravity.command !== 'string' || !raw.antigravity.command.trim() || /[\0\r\n]/.test(raw.antigravity.command))) {
       throw Error('runner_antigravity_command_invalid');
     }
     if (raw.antigravity.agy_home !== undefined && (typeof raw.antigravity.agy_home !== 'string' || !isAbsolute(raw.antigravity.agy_home) || raw.antigravity.agy_home.includes('\0'))) {
       throw Error('runner_antigravity_home_invalid');
+    }
+    if (raw.antigravity.context_file !== undefined && (typeof raw.antigravity.context_file !== 'string' || !isAbsolute(raw.antigravity.context_file) || /[\0\r\n]/.test(raw.antigravity.context_file))) {
+      throw Error('runner_antigravity_context_file_invalid');
     }
     if (raw.antigravity.use_host_profile !== undefined && typeof raw.antigravity.use_host_profile !== 'boolean') {
       throw Error('runner_antigravity_use_host_profile_invalid');
@@ -452,6 +504,7 @@ export function validateRunnerConfig(raw) {
     if (raw.antigravity.env !== undefined && !isObj(raw.antigravity.env)) throw Error('runner_antigravity_env_invalid');
     antigravity = structuredClone(raw.antigravity);
     if (antigravity.agy_home !== undefined) antigravity.agy_home = normalize(antigravity.agy_home);
+    if (antigravity.context_file !== undefined) antigravity.context_file = normalize(antigravity.context_file);
     if (agyRuntimePolicy !== undefined) antigravity.runtime_policy = agyRuntimePolicy;
   }
   return {
@@ -467,9 +520,117 @@ export function validateRunnerConfig(raw) {
     workspaces,
     max_concurrent,
     interaction_ttl_ms,
+    ...(environment_file !== undefined ? { environment_file } : {}),
+    ...(environment_summary !== undefined ? { environment_summary } : {}),
     codex,
     antigravity,
   };
+}
+
+export function readSafeRunnerContextFile(filename, maxBytes = MAX_RUNNER_ENVIRONMENT_FILE_BYTES, codePrefix = 'runner_context_file') {
+  if (typeof filename !== 'string' || !isAbsolute(filename) || /[\0\r\n]/.test(filename)) {
+    throw Error(`${codePrefix}_invalid`);
+  }
+  if (!existsSync(filename)) throw Error(`${codePrefix}_missing`);
+  const info = lstatSync(filename);
+  if (info.isSymbolicLink() || !info.isFile() || info.size > maxBytes) {
+    throw Error(`${codePrefix}_unsafe`);
+  }
+  const text = readFileSync(filename, 'utf8');
+  if (text.includes('\0')) throw Error(`${codePrefix}_unsafe`);
+  return text.trim();
+}
+
+export function detectRunnerHostFacts(runnerConfig = {}, { platform = process.platform, arch = process.arch, env = process.env } = {}) {
+  const shell = platform === 'win32'
+    ? (env.ComSpec || 'powershell.exe')
+    : (env.SHELL || '/bin/sh');
+  const workspaceNames = Object.keys(runnerConfig.workspaces || {});
+  return {
+    platform,
+    arch,
+    release: osRelease(),
+    shell,
+    node_version: process.version,
+    workspaces: workspaceNames,
+  };
+}
+
+export function buildRemoteEnvironmentSummary(runnerConfig = {}, envOverrides) {
+  const host = detectRunnerHostFacts(runnerConfig, envOverrides);
+  const parts = [`宿主 ${host.platform}/${host.arch}（shell=${host.shell}，Node ${host.node_version}）`];
+  if (runnerConfig.environment_summary) {
+    parts.push(runnerConfig.environment_summary.replace(/\s+/g, ' ').trim());
+  } else if (runnerConfig.environment_file) {
+    try {
+      const text = readSafeRunnerContextFile(runnerConfig.environment_file, MAX_RUNNER_ENVIRONMENT_FILE_BYTES, 'runner_environment_file');
+      if (text) {
+        const compact = text
+          .split(/\r?\n/)
+          .map(line => line.trim())
+          .filter(line => line && !line.startsWith('<!--'))
+          .join('；');
+        if (compact) parts.push(compact);
+      }
+    } catch { /* Handshake remains resilient; strict validation runs when launching a branch. */ }
+  }
+  const joined = parts.join('；').replace(/[\u0000-\u001f\u007f]/g, ' ').trim();
+  return joined.length <= MAX_RUNNER_ENVIRONMENT_SUMMARY_CHARS
+    ? joined
+    : joined.slice(0, MAX_RUNNER_ENVIRONMENT_SUMMARY_CHARS - 1) + '…';
+}
+
+export function buildRemoteBranchContext({
+  runnerConfig = {},
+  executor,
+  workId,
+  parentRevision,
+  workspaceDir,
+  nativeOptions = {},
+  runtime,
+  branchStatusEnabled = false,
+  memoryReadEnabled = false,
+  artifactsDir = '',
+}) {
+  const host = detectRunnerHostFacts(runnerConfig);
+  const optionSummary = Object.entries(nativeOptions || {})
+    .filter(([k]) => !['allowDangerouslySkipPermissions', 'allowTaskPermissionOverrides', 'allowSharedOsKeyring'].includes(k))
+    .map(([k, v]) => `${k}=${JSON.stringify(v)}`)
+    .join(', ');
+  const runtimeSummary = runtime && typeof runtime === 'object' && Object.keys(runtime).length
+    ? Object.entries(runtime).map(([k, v]) => `${k}=${String(v)}`).join(', ')
+    : '执行器默认';
+  const sections = [
+    [
+      '[Bernard 远端执行分支运行事实；由宿主机实时生成，不授予额外权限]',
+      `runner_id：${runnerConfig.runner_id || 'unknown'}`,
+      `执行器：${executor}`,
+      `远端工作 ID：${workId}（版本 v${parentRevision}）`,
+      `宿主机环境：${host.platform}/${host.arch}（OS ${host.release}，shell=${host.shell}，Node ${host.node_version}）`,
+      `工作目录：${workspaceDir}`,
+      `已冻结权限/模式：${optionSummary || '默认'}`,
+      `已冻结模型/推理：${runtimeSummary}`,
+      `能力开关：branch_status=${branchStatusEnabled ? 'enabled' : 'disabled'}，memory_read=${memoryReadEnabled ? 'read-only' : 'disabled'}${artifactsDir ? `，artifacts_dir=${artifactsDir}` : ''}`,
+      '注意：运行在独立隔离的远端执行环境，不修改宿主机全局配置；若执行平台为 Windows 请使用兼容命令语法。',
+    ].join('\n'),
+  ];
+
+  if (runnerConfig.environment_file) {
+    const envText = readSafeRunnerContextFile(runnerConfig.environment_file, MAX_RUNNER_ENVIRONMENT_FILE_BYTES, 'runner_environment_file');
+    if (envText) {
+      sections.push(`[远端宿主机环境说明；静态描述，不改变权限和程序路径]\n${envText}`);
+    }
+  }
+
+  const execSection = executor === 'codex-cli' ? runnerConfig.codex : executor === 'antigravity-cli' ? runnerConfig.antigravity : undefined;
+  if (execSection?.context_file) {
+    const ctxText = readSafeRunnerContextFile(execSection.context_file, MAX_RUNNER_CONTEXT_FILE_BYTES, 'runner_executor_context_file');
+    if (ctxText) {
+      sections.push(`[远端执行器补充上下文（${executor}）；静态描述，不改变权限和程序路径]\n${ctxText}`);
+    }
+  }
+
+  return sections.join('\n\n');
 }
 
 export function loadRunnerConfig(filename) {
@@ -512,10 +673,11 @@ export function resolveWorkspaceDir(runnerConfig, workspaceName, workId, now = D
   }
   const date = new Date(now);
   const day = String(date.getFullYear()).padStart(4, '0') + String(date.getMonth() + 1).padStart(2, '0') + String(date.getDate()).padStart(2, '0');
-  const shortId = String(workId).replace(/[^A-Za-z0-9]/g, '').slice(-12) || 'work';
-  const dir = join(realRoots[0], day, shortId);
+  const cleanWorkId = String(workId).replace(/[^A-Za-z0-9_-]/g, '');
+  const shortWorkId = (cleanWorkId.length <= 16 ? cleanWorkId : cleanWorkId.slice(-12)) || 'work';
+  const dir = join(realRoots[0], day, shortWorkId);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
-  return { workspaceKey: `${day}/${shortId}`, workspaceDir: checkInsideRoots(dir) };
+  return { workspaceKey: `${day}/${shortWorkId}`, workspaceDir: checkInsideRoots(dir) };
 }
 
 export class RemoteRpcError extends Error {

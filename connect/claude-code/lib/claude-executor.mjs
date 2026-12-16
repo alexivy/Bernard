@@ -13,6 +13,7 @@ import {pendingBranchDeliveries,bindBranchDeliveries,resumeWaitingReply} from '.
 import {sameWorkOrigin} from '../../../core/agent/runtime/work-orders.ts';
 import {instanceContext} from '../../../core/agent/src/instance-context.ts';
 import {readNativeExecutorOptions,readTaskNativeExecutorOptions,bindNativeExecutorOptions,getBoundNativeExecutorOptions} from '../../../core/agent/runtime/native-execution-options.mjs';
+import {buildLocalBranchContext} from '../../../core/agent/runtime/branch-runtime-context.mjs';
 import {nativeInteraction} from './native-interaction.mjs';
 import {injectedUserMessage} from './sdk-host.mjs';
 import {validateClaudeNativeOptions,validateClaudeTaskNativeOptions,taskNativeOptionsDescription,resolveNativeOptions} from './native-options.mjs';
@@ -431,8 +432,12 @@ export function createClaudeCodeExecutor({store,config,state=join(config.stateRo
           const prompt=`[Bernard独立执行分支；任务 ${job.id}；版本 ${job.revision}]\n事项：${job.title}\n工作目录：${job.cwd}\n`+
             events.map(event=>`要求v${event.revision}（${event.action}）：${event.text}`).join('\n\n')+deliveries.map(d=>'\n\n'+deliveryText(d)).join('')+
             '\n正常最终答复交付业务结果。续办先核对已有成果，不重复已成功步骤。';
-          const instructions=tools.instructions+'\n'+(environment.BERNARD_RUN_ROOT?instanceContext(config.cwd,'worker'):'')+
-            '\n可按需使用原生能力；需要补充信息时用bernard_branch_status提问并等待。Web/IM外发交唯一main，不递归创建Bernard任务。原生权限和计划确认交宿主等待真实用户回复；不要自行批准或替用户作答。';
+          const branchRuntimeCtx=buildLocalBranchContext({
+            root:config.cwd,executor:id,taskId:job.id,revision:job.revision,cwd:job.cwd,
+            nativeOptions:entry.nativeOptions,runtimeSnapshot:job.runtime_snapshot,isolatedHome:environment.CLAUDE_CONFIG_DIR,env:environment,
+          });
+          const instructions=[tools.instructions,environment.BERNARD_RUN_ROOT?instanceContext(config.cwd,'worker'):'',branchRuntimeCtx,
+            '可按需使用原生能力；需要补充信息时用bernard_branch_status提问并等待。Web/IM外发交唯一main，不递归创建Bernard任务。原生权限和计划确认交宿主等待真实用户回复；不要自行批准或替用户作答。'].filter(Boolean).join('\n\n');
           checkActive();
           const frozen=job.runtime_snapshot,reasoning=frozen?.resolved_native_reasoning;
           const runtime=frozen?{model:frozen.resolved_model,...(reasoning&&typeof reasoning==='object'?reasoning:{})}:undefined;

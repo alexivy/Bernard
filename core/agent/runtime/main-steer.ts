@@ -6,11 +6,37 @@ export const STEER_TYPE='bernard-main-steer-v1';
 export const fingerprint=(value:unknown)=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
 type Row=Record<string,any>;
 type ProjectedInput={message:string;images:{type:'image';data:string;mimeType:string}[]};
+export type SteerWindowMs=number|'always'|'off';
+export const DEFAULT_STEER_WINDOW_MS=20_000;
+const MAX_STEER_WINDOW_SEC=Math.floor(Number.MAX_SAFE_INTEGER/1000);
 const DEFAULT_BATCH_BYTES=120*1024*1024;
 const validTime=(n:number)=>Number.isSafeInteger(n)&&n>=0;
-export function withinSteerWindow(anchor:number,accepted:number){return validTime(anchor)&&validTime(accepted)&&accepted-anchor>=0&&accepted-anchor<=20000;}
+const validWindowMs=(windowMs:SteerWindowMs)=>windowMs==='off'||windowMs==='always'||(Number.isSafeInteger(windowMs)&&windowMs>0);
+export function parseSteerWindowValue(raw:string):SteerWindowMs{
+ const value=raw.trim();
+ if(!value)return DEFAULT_STEER_WINDOW_MS;
+ if(value==='off')return 'off';
+ if(value==='always')return 'always';
+ if(/^[1-9]\d*$/.test(value)){
+  const seconds=Number(value);
+  if(Number.isSafeInteger(seconds)&&seconds<=MAX_STEER_WINDOW_SEC)return seconds*1000;
+ }
+ throw Error('BERNARD_MAIN_STEER_WINDOW 必须为 off、always 或正整数秒数');
+}
+export function resolveMainSteerWindow(env:Record<string,string|undefined>=process.env):SteerWindowMs{
+ const configured=env.BERNARD_MAIN_STEER_WINDOW;
+ if(configured!==undefined&&configured.trim()!=='')return parseSteerWindowValue(configured);
+ if(env.BERNARD_MAIN_STEER==='0')return 'off';
+ return DEFAULT_STEER_WINDOW_MS;
+}
+export function withinSteerWindow(anchor:number,accepted:number,windowMs:SteerWindowMs=DEFAULT_STEER_WINDOW_MS){
+ if(windowMs==='off')return false;
+ if(!validTime(anchor)||!validTime(accepted)||accepted<anchor)return false;
+ if(windowMs==='always')return true;
+ return Number.isSafeInteger(windowMs)&&windowMs>0&&accepted-anchor<=windowMs;
+}
 
-/** Lightweight 20-second follow-up queue for the active main turn.
+/** Lightweight follow-up queue for the active main turn (configurable rolling window).
  * Pure SQLite state transitions — no Pi JSONL forensic re-parsing and no
  * permanent lock-ups on crash (unconsumed follow-ups simply fall back to
  * ordinary queued user turns). */
@@ -19,9 +45,11 @@ export class MainSteer {
  readonly db:DatabaseSync;
  private readonly projectInput:(payload:Row)=>ProjectedInput;
  private readonly batchBytes:number;
- constructor(db:DatabaseSync,projectInput:(payload:Row)=>ProjectedInput=payload=>({message:String(payload.message||''),images:payload.images||[]}),batchBytes=DEFAULT_BATCH_BYTES){
+ private readonly windowMs:SteerWindowMs;
+ constructor(db:DatabaseSync,projectInput:(payload:Row)=>ProjectedInput=payload=>({message:String(payload.message||''),images:payload.images||[]}),batchBytes=DEFAULT_BATCH_BYTES,windowMs:SteerWindowMs=DEFAULT_STEER_WINDOW_MS){
   if(!Number.isSafeInteger(batchBytes)||batchBytes<1024||batchBytes>128*1024*1024)throw Error('main_steer_batch_limit_invalid');
-  this.db=db;this.projectInput=projectInput;this.batchBytes=batchBytes;
+  if(!validWindowMs(windowMs))throw Error('main_steer_window_invalid');
+  this.db=db;this.projectInput=projectInput;this.batchBytes=batchBytes;this.windowMs=windowMs;
   db.exec(`CREATE TABLE IF NOT EXISTS main_input_executions(
    execution_id TEXT PRIMARY KEY,runtime_epoch TEXT NOT NULL,channel TEXT NOT NULL,scope TEXT,anchor INTEGER,
    version INTEGER NOT NULL DEFAULT 1,contextual INTEGER NOT NULL DEFAULT 0,consumed INTEGER NOT NULL DEFAULT 0,covered INTEGER NOT NULL DEFAULT 0,
@@ -45,7 +73,7 @@ export class MainSteer {
  admit(id:string,active:string|undefined,channel:string,accepted:number,scope?:string){
   return this.atomic(()=>{
    const run=active&&this.get(active);
-   if(!run||run.runtime_epoch!==this.epoch||run.state!=='open'||run.sealed||!channel||run.channel!==channel||(run.scope??null)!==(scope||null)||!withinSteerWindow(run.anchor,accepted))return undefined;
+   if(!run||run.runtime_epoch!==this.epoch||run.state!=='open'||run.sealed||!channel||run.channel!==channel||(run.scope??null)!==(scope||null)||!withinSteerWindow(run.anchor,accepted,this.windowMs))return undefined;
    if(this.db.prepare('SELECT 1 FROM main_inputs WHERE input_id=?').get(id))return undefined;
    if(!this.db.prepare("SELECT 1 FROM main_turns WHERE id=? AND status='running' AND approved=0").get(active!))return undefined;
    const version=Number(run.version)+1;

@@ -151,7 +151,7 @@ test('createAgyExecutor runs full business lifecycle, transcript provenance, and
     assert.equal(executor.nativeStatus(job).review.state,'completed');
     assert.equal(executor.nativeStatus(job).review.session_id,reviewSessionId);
     assert.ok(calls.some(c=>c.idx===1&&c.op==='setBusinessActive'&&c.params.active===false));
-    assert.ok(calls.some(c=>c.idx===2&&c.op==='start'&&c.params.mode==='review'));
+    assert.ok(calls.some(c=>c.idx===2&&c.op==='start'&&c.params.mode==='review'&&c.params.fork===sessionId));
 
     await worker.dispose();
     assert.equal(await worker.verifyStopped(),true);

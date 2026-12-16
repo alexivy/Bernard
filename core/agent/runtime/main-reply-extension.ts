@@ -23,7 +23,7 @@ export function installMainReply(pi:ExtensionAPI,publish:(binding:ExecutionBindi
   if(!execution)return;
   const candidate=final;final=undefined;
   const last=ctx.sessionManager.buildSessionProjection().entries.filter(e=>e.messages.some(m=>m.role==='assistant')).at(-1);
-  const m=last?.messages[0];
+  const m=last?.sourceEntry.type==='message'?last.sourceEntry.message:undefined;
   const attested=!event.aborted&&candidate&&last?.sourceEntry.id===candidate.entry&&last.messages.length===1&&m?.role==='assistant'&&m.stopReason==='stop'&&!m.content.some(b=>b.type==='toolCall')&&m.content.filter(b=>b.type==='text').map(b=>b.text).join('')===candidate.text;
   await publish(execution,{input_version:version,...(attested?{action:'seal_final',...candidate}:{action:'invalidate'})},{deadlineAt:Date.now()+10000});
  });

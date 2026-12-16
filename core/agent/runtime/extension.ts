@@ -53,7 +53,7 @@ export default function bernardBernard(pi:ExtensionAPI){
  let execution:ExecutionBinding|undefined;
  createBernardMem({root:memoryRoot,
   role:role==='front'?'main':'worker'},{managedPrompt:role==='front'})(pi);
- if(role==='front')createMainContext({stateRoot:state})(pi);
+ if(role==='front')createMainContext({stateRoot:state,briefRoot:process.env.BERNARD_RUN_ROOT})(pi);
  if(role==='front')createMainPrompt(process.env.BERNARD_RUN_ROOT,memoryRoot)(pi);
  if(role==='worker')return;
  const capabilities=roleCapabilities(capabilityRoot(),'main');

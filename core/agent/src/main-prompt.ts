@@ -4,6 +4,7 @@ import type {ExtensionFactory} from '@earendil-works/pi-coding-agent';
 import {instanceContext} from './instance-context.ts';
 import {promptFile} from './prompt-files.ts';
 import {bernardMemConfig} from './bernard-mem/config.ts';
+import {formatMainBriefSection,readMainBrief} from './main-context/brief.ts';
 import {safeErrorText} from './tool-errors.ts';
 
 export const MAIN_PROMPT_FILES=['main/role.md','main/tasks.md','common/delivery.md','main/reply.md','main/review.md'] as const;
@@ -36,6 +37,9 @@ export function createMainPrompt(root=process.env.BERNARD_RUN_ROOT,memoryRoot?:s
     const model=ctx.model;
     if(!model)throw Error('main_model_unavailable');
     event.systemPromptOptions.sections.bernard_runtime=`[当前main运行配置；由程序从当前会话实时重建]\n模型：${model.provider}/${model.id}\nAPI协议：${model.api}\n推理级别：${ctx.thinkingLevel??pi.getThinkingLevel()}\n上下文窗口：${model.contextWindow}\n最大输出：${model.maxTokens}\n以上为当前实际配置，优先于旧对话、摘要和知识中的模型及运行配置描述；不从历史自述推断当前模型。回复使用普通文本，旧会话中的最终JSON约定已失效。模型名称不证明服务端的真实模型身份或额外能力。`;
+    const briefText=root?readMainBrief(root).text:'';
+    if(briefText)event.systemPromptOptions.sections.bernard_brief=formatMainBriefSection(briefText);
+    else delete event.systemPromptOptions.sections.bernard_brief;
     ack(true,session,'');failure='';
     let observations:MemoryStore|undefined;
     try{observations=MemoryStore.open(memory.root,{mode:'read-write',create:false});observations.recordEvent({operation:'prompt_prepared',actor:'system',client:'pi',session,event:'managed_main',prompt_hash:bundle.hash,prompt_version:bundle.version,status:'prepared'});}
@@ -47,6 +51,7 @@ export function createMainPrompt(root=process.env.BERNARD_RUN_ROOT,memoryRoot?:s
     event.systemPromptOptions.sections.bernard_main=fixed;
     event.systemPromptOptions.sections.bernard_instance='实例上下文加载失败，本轮停止执行。';
     event.systemPromptOptions.sections.bernard_runtime='当前运行上下文未成功装配，本轮停止执行。';
+    delete event.systemPromptOptions.sections.bernard_brief;
     ctx.ui.notify(failure,'error');
     ack(false,session,'');
    }

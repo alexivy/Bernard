@@ -27,7 +27,7 @@ import {parseMainDecision,parseMainActions,type MainTeamMessage} from './main-de
 import {MainNotifications,type NotificationDelivery} from './main-notifications.ts';
 import {safeErrorText} from '../src/tool-errors.ts';
 import {ExecutionContexts,type ExecutionBinding} from './execution-context.ts';
-import {MainSteer} from './main-steer.ts';
+import {DEFAULT_STEER_WINDOW_MS,MainSteer,type SteerWindowMs} from './main-steer.ts';
 import {MainDelegations} from './main-delegation.ts';
 import {conversationCommand,conversationFrame} from './conversation-protocol.ts';
 import {createWebInputStore,projectWebInputForMain,WEB_INPUT_BATCH,WEB_INPUT_SHA} from './webchat-attachments.mjs';
@@ -40,7 +40,7 @@ type Peer={id:string;socket:Socket;route:Route;deferred:boolean;send:(frame:Fram
 export type MainNotice={notification_id:string;project:string;session_key:string;message:string;kind:string;task_id?:string;task_revision?:number;notification_policy?:string;failure_of?:string;notice_failure_of?:string;attachments?:Frame[]};
 type ScheduledRequest={project:string;channel:string;title:string;task:string};
 type UpstreamBinding={work_id:string;parent_instance_id:string;parent_task_id:string;parent_revision:number;kind?:string;original_request?:string;origin_scope?:string};
-type Options={hostActivity?:HostActivity;activity?:boolean;db:DatabaseSync;root:string;attachmentRoot?:string;token:string;project:string;routes:Route[];runner:MainRunner;steer?:boolean;now?:()=>number;prepare:(route:Route,prompt:string,binding:{id:string;mode:'user'|'review';execution:ExecutionBinding;historyScope:string;parentBound:boolean;scheduled?:true;upstream?:UpstreamBinding;readingReference?:{artifactId:string;revision:number}})=>void;
+type Options={hostActivity?:HostActivity;activity?:boolean;db:DatabaseSync;root:string;attachmentRoot?:string;token:string;project:string;routes:Route[];runner:MainRunner;steer?:boolean;steerWindow?:SteerWindowMs;now?:()=>number;prepare:(route:Route,prompt:string,binding:{id:string;mode:'user'|'review';execution:ExecutionBinding;historyScope:string;parentBound:boolean;scheduled?:true;upstream?:UpstreamBinding;readingReference?:{artifactId:string;revision:number}})=>void;
  validatePrompt?:(id:string)=>{ok:boolean;session_id:string;turn_id:string};
  webInput?:{authority:()=>{subject:string}|undefined};
  onUpstreamApproved?:(turnId:string,routeChannel:string,finalText:string,isReview:boolean)=>void;
@@ -126,6 +126,8 @@ export class MainIngress {
  readonly executionContexts:ExecutionContexts;
  readonly team:TeamMessages;
  readonly steer:MainSteer;
+ private readonly steerEnabled:boolean;
+ private readonly steerRootLedger:boolean;
  readonly delegations:MainDelegations;
  readonly notifications:MainNotifications;
  readonly artifacts:Artifacts;
@@ -141,6 +143,9 @@ export class MainIngress {
    CREATE TABLE IF NOT EXISTS main_native_receipts(delivery_id INTEGER PRIMARY KEY,delivery_digest TEXT NOT NULL,session_file TEXT NOT NULL,session_id TEXT NOT NULL,entry_id TEXT NOT NULL);
    CREATE TABLE IF NOT EXISTS main_receipt_rebindings(delivery_id INTEGER PRIMARY KEY,from_session TEXT NOT NULL,to_session TEXT NOT NULL,context_id TEXT NOT NULL,created INTEGER NOT NULL);
    CREATE INDEX IF NOT EXISTS team_delivery_main_recovery ON team_deliveries(target_kind,status,delivery_id);`);
+  const steerWindow:SteerWindowMs=o.steerWindow!==undefined?o.steerWindow:o.steer?DEFAULT_STEER_WINDOW_MS:'off';
+  this.steerEnabled=steerWindow!=='off';
+  this.steerRootLedger=this.steerEnabled||((o.steerWindow==='off'||o.steer===false)&&!!o.validatePrompt);
   this.steer=new MainSteer(o.db,payload=>{
    if(payload.type==='attachment_prompt'){
     if(payload.webSubject!==this.webInputSubject())throw Error('web_input_disabled');
@@ -148,7 +153,7 @@ export class MainIngress {
     catch{throw Error('web_input_changed');}
    }
    return {message:String(payload.message||''),images:payload.images||[]};
-  });this.steer.recover();
+  },undefined,steerWindow);this.steer.recover();
   this.activity=new MainActivity(this.steer.epoch,()=>this.webInputSubject(),o.activity!==false);
   this.executionContexts.recoverRuntime('main');
   this.delegations=new MainDelegations(o.db);
@@ -737,7 +742,7 @@ export class MainIngress {
     const payload:Frame={type:'prompt',message:command.message,...(readingContext?{readingContext}:{}),...(v10?{readingRequestId:id}:{}),images:command.images||[],...(subject?{webSubject:subject}:{}),accepted_time_valid:Number.isSafeInteger(accepted)&&accepted>=0,...(peer.deferred?{reply_mode:'deferred'}:{})};
     this.o.db.prepare("INSERT INTO main_turns(id,route,kind,payload,status,created) VALUES(?,?,'user',?,'pending',?)")
      .run(id,peer.route.channel,JSON.stringify(payload),Number.isSafeInteger(accepted)?accepted:0);
-    const steering=this.o.steer?this.steer.admit(id,this.active?.id,peer.route.channel,accepted,subject):undefined;
+    const steering=this.steerEnabled?this.steer.admit(id,this.active?.id,peer.route.channel,accepted,subject):undefined;
     if(steering&&this.streamRoute(peer.route))this.activity.input(String(steering.execution_id),steering.version);
     this.owners.set(id,peer);this.answer(peer,command,{request_id:id,delivery:peer.deferred?'deferred':'stream',...(frozenRequest||{}),...(steering?{steering}: {})});this.kick();return;
    }
@@ -816,7 +821,7 @@ export class MainIngress {
    if(error instanceof Error&&['web_input_retry_busy','web_input_changed'].includes(error.message))throw error;
    throw Error('web_input_receipt_unconfirmed');
   }
-  const steering=this.o.steer?this.steer.admit(id,this.active?.id,peer.route.channel,created,subject):undefined;
+  const steering=this.steerEnabled?this.steer.admit(id,this.active?.id,peer.route.channel,created,subject):undefined;
   if(steering&&this.streamRoute(peer.route))this.activity.input(String(steering.execution_id),steering.version);
   this.answer(peer,command,{request_id:id,status:'pending',...(readingReceipt||{}),...(steering?{steering}:{})});
   this.kick();
@@ -1187,7 +1192,7 @@ export class MainIngress {
      const mode=input?'user':'review';
      const execution=this.executionContexts.create(id,{channel:route.origin,project:this.o.project,role:'front'},mode);
      this.executionContexts.startMain(id);
-     if((this.o.steer===true||this.o.steer===false&&!!this.o.validatePrompt)&&(row.kind==='user'||attachment))this.steer.start(id,route.channel,payload.accepted_time_valid===false?NaN:Number(row.created),payload.webSubject);
+     if(this.steerRootLedger&&(row.kind==='user'||attachment))this.steer.start(id,route.channel,payload.accepted_time_valid===false?NaN:Number(row.created),payload.webSubject);
      const n=payload.notice;
      if(n?.task_id&&n.task_revision&&this.o.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='tasks'").get()&&this.o.db.prepare('SELECT 1 FROM tasks WHERE id=? AND revision=?').get(n.task_id,n.task_revision))this.executionContexts.bindReviewTask(id,n.task_id,n.task_revision);
      const parentBound=this.hasReplyParent(route,row.kind,payload);

@@ -1,4 +1,4 @@
-import {randomUUID} from 'node:crypto';
+import {shortId} from '../src/short-id.ts';
 import {mkdirSync,writeFileSync} from 'node:fs';
 import {join} from 'node:path';
 import type {TaskStore,Job} from '../src/store.ts';
@@ -96,7 +96,9 @@ export class NativeInteractions {
   const raw=context?.origin??(source?parse(source.origin):undefined);
   const origin=raw&&this.normalize(raw);
   if(!origin||origin.role!=='front'||!origin.project||!origin.channel||origin.channel==='internal:main'||origin.channel.startsWith('a2a:'))throw error('front_route_required');
-  const id=randomUUID(),created=Date.now();
+  let id=shortId('i');
+  while(this.store.db.prepare('SELECT 1 FROM native_interactions WHERE id=?').get(id))id=shortId('i');
+  const created=Date.now();
   const details=JSON.stringify({id,task_id:job.id,revision:job.revision,executor:request.executor,session_ref:request.sessionRef,
    native_request_id:request.nativeRequestId,kind:request.kind,summary:request.summary,choices:request.choices,payload:request.payload},null,2);
   if(details.length>1024*1024)throw error('details_too_large');

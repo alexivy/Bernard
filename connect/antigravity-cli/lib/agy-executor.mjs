@@ -13,9 +13,10 @@ import {pendingBranchDeliveries,bindBranchDeliveries,resumeWaitingReply} from '.
 import {sameWorkOrigin} from '../../../core/agent/runtime/work-orders.ts';
 import {instanceContext} from '../../../core/agent/src/instance-context.ts';
 import {readNativeExecutorOptions,readTaskNativeExecutorOptions,bindNativeExecutorOptions,getBoundNativeExecutorOptions} from '../../../core/agent/runtime/native-execution-options.mjs';
+import {buildLocalBranchContext} from '../../../core/agent/runtime/branch-runtime-context.mjs';
 import {nativeInteraction} from './native-interaction.mjs';
 import {validateAgyNativeOptions,validateAgyTaskNativeOptions,taskNativeOptionsDescription,resolveNativeOptions} from './native-options.mjs';
-import {assertUuid,readTranscriptExcerpt} from './transcript.mjs';
+import {assertUuid} from './transcript.mjs';
 
 const id='antigravity-cli',prefix='agy-native://';
 const pendingRef=taskId=>prefix+'pending/'+taskId;
@@ -289,15 +290,6 @@ export function createAgyExecutor({store,config,state=join(config.stateRoot,'..'
             definitions:()=>tools.definitions(entry.phase==='review'?'review':'branch'),
             execute:async(params,signal)=>{
               if(!['business','review'].includes(entry.phase))throw Error('agy_tool_phase_invalid');
-              // In isolated review mode without ACP session/fork, allow bernard_review_read
-              // with special path `@transcript` to inspect bounded business transcript excerpts.
-              if(entry.phase==='review'&&(params.tool==='bernard_review_read'||params.name==='bernard_review_read')){
-                const rawArgs=params.arguments??params.input??{};
-                if(rawArgs?.path==='@transcript'&&entry.sessionId){
-                  const excerpt=readTranscriptExcerpt(resolvedEnv.HOME,entry.sessionId,{offset:rawArgs.offset||0,limit:Math.min(100,rawArgs.limit||40)});
-                  return {success:true,contentItems:[{type:'inputText',text:JSON.stringify(excerpt)}]};
-                }
-              }
               const context={
                 callId:params.callId,
                 threadId:entry.phase==='review'?entry.reviewSession:entry.sessionId,
@@ -389,8 +381,12 @@ export function createAgyExecutor({store,config,state=join(config.stateRoot,'..'
           const prompt=`[Bernard独立执行分支；任务 ${job.id}；版本 ${job.revision}]\n事项：${job.title}\n工作目录：${job.cwd}\n`+
             events.map(event=>`要求v${event.revision}（${event.action}）：${event.text}`).join('\n\n')+deliveries.map(d=>'\n\n'+deliveryText(d)).join('')+
             '\n正常最终答复交付业务结果。续办先核对已有成果，不重复已成功步骤。';
-          const instructions=tools.instructions+'\n'+(resolvedEnv.BERNARD_RUN_ROOT?instanceContext(config.cwd,'worker'):'')+
-            '\n可按需使用原生能力；需要补充信息时用bernard_branch_status提问并等待。Web/IM外发交唯一main，不递归创建Bernard任务。原生权限和计划确认交宿主等待真实用户回复；不要自行批准或替用户作答。';
+          const branchRuntimeCtx=buildLocalBranchContext({
+            root:config.cwd,executor:id,taskId:job.id,revision:job.revision,cwd:job.cwd,
+            nativeOptions:entry.nativeOptions,runtimeSnapshot:job.runtime_snapshot,isolatedHome:resolvedEnv.HOME?join(resolvedEnv.HOME,'.gemini'):undefined,env:resolvedEnv,
+          });
+          const instructions=[tools.instructions,resolvedEnv.BERNARD_RUN_ROOT?instanceContext(config.cwd,'worker'):'',branchRuntimeCtx,
+            '可按需使用原生能力；需要补充信息时用bernard_branch_status提问并等待。Web/IM外发交唯一main，不递归创建Bernard任务。原生权限和计划确认交宿主等待真实用户回复；不要自行批准或替用户作答。'].filter(Boolean).join('\n\n');
           checkActive();
           const frozen=job.runtime_snapshot,reasoning=frozen?.resolved_native_reasoning;
           const runtime=frozen?{model:frozen.resolved_model,...(reasoning&&typeof reasoning==='object'?reasoning:{})}:undefined;
@@ -465,17 +461,17 @@ export function createAgyExecutor({store,config,state=join(config.stateRoot,'..'
           }});
           await untilStopped(Promise.race([reviewClient.start(),reviewed]),signal);checkReview();
           const reviewApproved=tools.definitions('review').map(tool=>tool.name);
-          const reviewInstructions='你正在执行 Bernard 隔离只读复盘。仅允许使用 bernard_branch 提供的只读共享记忆检索与复盘文件读取接口；如需查阅本次业务对话记录，可调用 bernard_review_read(path="@transcript") 分页读取。不直接写入记忆库或磁盘，最终输出面向 main 的复盘/总结/记忆候选报告（无可沉淀候选时仅回复 NO_REVIEW_CANDIDATES）。';
-          // Live agy acp does not implement session/fork (-32601); run an isolated
-          // read-only ACP session bound only to review MCP tools.
+          const reviewInstructions='你正在执行 Bernard 隔离只读复盘。你位于原业务会话的只读分叉上，已继承完整执行上下文；仅允许使用 bernard_branch 提供的只读共享记忆检索与工作区只读文件抽检接口，不修改原会话、不写入记忆库或磁盘，最终输出面向 main 的复盘/总结/记忆候选报告（无可沉淀候选时仅回复 NO_REVIEW_CANDIDATES）。';
+          if(!entry.sessionId)throw Error('agy_review_session_missing');
           const reviewNativeOptions=entry.nativeOptions?.allowSharedOsKeyring===true?{allowSharedOsKeyring:true}:{};
           const started=await untilStopped(Promise.race([reviewClient.request('start',{
-            cwd:job.cwd,mode:'review',mcpServer,approvedTools:reviewApproved,nativeOptions:reviewNativeOptions,instructions:reviewInstructions,
+            cwd:job.cwd,fork:entry.sessionId,mode:'review',mcpServer,approvedTools:reviewApproved,nativeOptions:reviewNativeOptions,instructions:reviewInstructions,
           }),reviewed]),signal);checkReview();
-          entry.reviewSession=assertUuid(started.sessionId);entry.review.session_id=entry.reviewSession;saveContext(entry);
+          entry.reviewSession=assertUuid(started.sessionId);
+          if(entry.reviewSession===entry.sessionId)throw Error('agy_fork_session_id_invalid');
+          entry.review.session_id=entry.reviewSession;saveContext(entry);
           await untilStopped(tools.recordPrompt?.({sessionId:entry.reviewSession,event:'native_review'}),signal);checkReview();
-          const reviewInput=`${tools.reviewPrompt}\n\n[业务会话只读上下文]\n任务：${job.id}（v${job.revision}）${job.title}\n如需检查业务轮转录详情，调用 bernard_review_read(path="@transcript", offset=0, limit=40)。`;
-          await untilStopped(Promise.race([reviewClient.request('send',{sessionId:entry.reviewSession,uuid:randomUUID(),text:reviewInput}),reviewed]),signal);
+          await untilStopped(Promise.race([reviewClient.request('send',{sessionId:entry.reviewSession,uuid:randomUUID(),text:tools.reviewPrompt}),reviewed]),signal);
           const completed=await untilStopped(reviewed,signal);signal.throwIfAborted();
           entry.review.last_result={subtype:completed.subtype,is_error:!!completed.is_error};
           if(completed.is_error||completed.subtype!=='success')throw Error(`Antigravity CLI复盘未正常完成（subtype=${completed.subtype||'unknown'}）`);

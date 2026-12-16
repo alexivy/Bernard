@@ -6,10 +6,11 @@ import {safeErrorText} from '../tool-errors.ts';
 import { mainContextBudget,type MainContextConfig } from './config.ts';
 import type { CheckpointStore } from './store.ts';
 import { CHECKPOINT_INSTRUCTIONS, MAIN_CHECKPOINT_FORMAT, serializeMainMessages, summarizeMainContext } from './summarizer.ts';
+import { readMainBrief, writeMainBrief } from './brief.ts';
 
 export { CHECKPOINT_INSTRUCTIONS, MAIN_CHECKPOINT_FORMAT };
 const sha=(value:unknown)=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
-export type Candidate = { prefixHash:string; editsHash:string; firstKeptEntryId:string; summary:string; usage?:Usage; created:number };
+export type Candidate = { prefixHash:string; editsHash:string; firstKeptEntryId:string; summary:string; brief?:string; baseBriefHash?:string; usage?:Usage; created:number };
 const CJK_CHAR=/[\u3400-\u9fff\uf900-\ufaff\u3000-\u303f\uff00-\uffef]/g;
 const ESTIMATED_IMAGE_TOKENS=1200;
 function estimateTextTokens(text:string):number{
@@ -69,7 +70,34 @@ export class Checkpoints {
   private skipReason?:string;
   readonly config:MainContextConfig;
   readonly store:CheckpointStore;
-  constructor(config:MainContextConfig,store:CheckpointStore){this.config=config;this.store=store;}
+  readonly briefRoot?:string;
+  constructor(config:MainContextConfig,store:CheckpointStore,briefRoot?:string){this.config=config;this.store=store;this.briefRoot=briefRoot||undefined;}
+  private currentBrief():{text:string;hash:string}{
+    if(!this.briefRoot)return {text:'',hash:sha('')};
+    try{const text=readMainBrief(this.briefRoot).text;return {text,hash:sha(text)};}
+    catch(error){this.store.metric({kind:'brief_read_failed',message:safeErrorText(error)});return {text:'',hash:sha('')};}
+  }
+  private commitBrief(brief:string|undefined,source:string,expectedBaseHash?:string){
+    if(!this.briefRoot||brief===undefined)return;
+    try{
+      if(expectedBaseHash!==undefined){
+        const currentHash=sha(readMainBrief(this.briefRoot).text);
+        if(currentHash!==expectedBaseHash){
+          this.store.metric({kind:'brief_commit_skipped_concurrent_edit',source});
+          return;
+        }
+      }
+      const res=writeMainBrief(this.briefRoot,brief);
+      this.store.metric({kind:'brief_committed',source,updated:res.updated,chars:res.text.length});
+    }catch(error){
+      this.store.metric({kind:'brief_commit_failed',source,message:safeErrorText(error)});
+    }
+  }
+  briefStatus(){
+    if(!this.briefRoot)return undefined;
+    try{const res=readMainBrief(this.briefRoot);return {path:res.path,chars:res.text.length,truncated:res.truncated};}
+    catch(error){return {error:safeErrorText(error)};}
+  }
   private matches(candidate:Candidate,entries:SessionEntry[]){
     return candidateMatches(candidate,entries);
   }
@@ -122,9 +150,12 @@ export class Checkpoints {
       const headers=Object.fromEntries(Object.entries(auth.headers||{}).filter((v):v is [string,string]=>typeof v[1]==='string'));
       // Bound only this isolated summary model; never mutate the user's main/worker model configuration.
       const summaryModel={...ctx.model!,maxTokens:budget.summary};
+      const extractBrief=Boolean(this.briefRoot);
+      const baseBrief=extractBrief?this.currentBrief():undefined;
       const result=await summarizeMainContext({
         messages:toSummarize,
         previousSummary,
+        ...(extractBrief&&baseBrief?{currentBrief:baseBrief.text,extractBrief:true}:{}),
         model:summaryModel,
         apiKey:auth.apiKey,
         headers,
@@ -134,9 +165,10 @@ export class Checkpoints {
         sessionId:ctx.sessionManager.getSessionId(),
       });
       if(this.closed||generation!==this.generation)return;
-      const candidate:Candidate={prefixHash,editsHash:sourceEdits,firstKeptEntryId,summary:result.text,usage:result.usage,created:Date.now()};
+      const candidate:Candidate={prefixHash,editsHash:sourceEdits,firstKeptEntryId,summary:result.text,
+        ...(result.brief!==undefined?{brief:result.brief,baseBriefHash:baseBrief?.hash}:{}),usage:result.usage,created:Date.now()};
       this.store.checkpoint(ctx.sessionManager.getSessionId(),candidate);
-      this.store.metric({kind:'checkpoint_prepared',format:MAIN_CHECKPOINT_FORMAT,tokensBefore:tokens,usage:result.usage});
+      this.store.metric({kind:'checkpoint_prepared',format:MAIN_CHECKPOINT_FORMAT,tokensBefore:tokens,hasBrief:result.brief!==undefined,usage:result.usage});
       this.candidate=candidate;
     })().catch(error=>this.failed(error,ctx))
       .finally(()=>{this.preparing=undefined;this.aborter=undefined;});
@@ -158,6 +190,7 @@ export class Checkpoints {
   }
   settled(ctx:ExtensionContext){
     if(this.candidate&&ctx.sessionManager.getBranch().some(entry=>entry.type==='compaction'&&(entry.details as {prefixHash?:string})?.prefixHash===this.candidate!.prefixHash)){
+      this.commitBrief(this.candidate.brief,'draft_settled',this.candidate.baseBriefHash);
       this.candidate=undefined;this.store.checkpoint(ctx.sessionManager.getSessionId(),null);
     }
     this.applying=false;
@@ -167,6 +200,7 @@ export class Checkpoints {
     if(this.candidate&&this.matches(this.candidate,branch)){
       const tokensBefore=event.preparation?.tokensBefore
         ??ctx.sessionManager.buildSessionProjection().messages.reduce((n,m)=>n+estimateTokens(m),0);
+      this.commitBrief(this.candidate.brief,'session_before_compact_candidate',this.candidate.baseBriefHash);
       return {compaction:{summary:this.candidate.summary,firstKeptEntryId:this.candidate.firstKeptEntryId,
         tokensBefore,usage:this.candidate.usage,details:this.details(this.candidate)}};
     }
@@ -181,10 +215,13 @@ export class Checkpoints {
       const headers=Object.fromEntries(Object.entries(auth.headers||{}).filter((v):v is [string,string]=>typeof v[1]==='string'));
       const budget=mainContextBudget(this.config,ctx.model,ctx.getSystemPrompt().length);
       const summaryModel={...ctx.model,maxTokens:budget.summary};
+      const extractBrief=Boolean(this.briefRoot);
+      const baseBrief=extractBrief?this.currentBrief():undefined;
       const result=await summarizeMainContext({
         messages:event.preparation.messagesToSummarize,
         turnPrefixMessages:event.preparation.turnPrefixMessages,
         previousSummary:event.preparation.previousSummary,
+        ...(extractBrief&&baseBrief?{currentBrief:baseBrief.text,extractBrief:true}:{}),
         customInstructions:event.customInstructions,
         model:summaryModel,
         apiKey:auth.apiKey,
@@ -194,9 +231,10 @@ export class Checkpoints {
         retry:{enabled:true,maxRetries:2,baseDelayMs:1000},
         sessionId:ctx.sessionManager.getSessionId(),
       });
+      this.commitBrief(result.brief,'session_before_compact_fallback',baseBrief?.hash);
       this.candidate=undefined;
       this.store.checkpoint(ctx.sessionManager.getSessionId(),null);
-      this.store.metric({kind:'checkpoint_fallback_compact',format:MAIN_CHECKPOINT_FORMAT,reason:event.reason,tokensBefore:event.preparation.tokensBefore,usage:result.usage});
+      this.store.metric({kind:'checkpoint_fallback_compact',format:MAIN_CHECKPOINT_FORMAT,reason:event.reason,tokensBefore:event.preparation.tokensBefore,hasBrief:result.brief!==undefined,usage:result.usage});
       return {compaction:{
         summary:result.text,
         firstKeptEntryId:event.preparation.firstKeptEntryId,

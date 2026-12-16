@@ -1,6 +1,7 @@
 import type {DatabaseSync} from 'node:sqlite';
 import {TeamMessages,eventKey,installTeamMessaging} from './team-messages.ts';
-export const BRANCH_NOTICE_ID=/^[0-9a-f]{12}-[0-9]{6}$/;
+import {BRANCH_NOTICE_ID_RE} from '../src/short-id.ts';
+export const BRANCH_NOTICE_ID=BRANCH_NOTICE_ID_RE;
 export function installBranchNotices(db:DatabaseSync){installTeamMessaging(db);}
 export function enqueueBranchNotice(db:DatabaseSync,event:{task_id:string;revision:number;kind:string;report_id:number;origin:string;text:string;background?:string;execution_context_id?:string;producer_key?:string;related_message_ids?:string[]}){
  const source=eventKey('branch-event',event.task_id,event.revision,event.kind,event.report_id),origin=JSON.parse(event.origin);

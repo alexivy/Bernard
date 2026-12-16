@@ -1,4 +1,5 @@
 import {ExecutionContexts} from './execution-context.ts';
+import {CANONICAL_TASK_ID_RE} from '../src/short-id.ts';
 import type {Action,Job,TaskStore} from '../src/store.ts';
 import type {WorkerFactory,Controller} from '../src/controller.ts';
 import type {Origin} from './broker-client.ts';
@@ -54,7 +55,7 @@ export class BranchController extends OriginController {
  control(input:StopRequest,origin:Origin,turnId:string,statusOnly=false,guard:()=>void=()=>{}):StopRecord&{receipt:string;duplicate:boolean;accepted:boolean;current_revision:number;current_status:string}{
   const {task_id,expected_revision,operation}=input,db=this.store.db;
   if(this.stopping)throw Error('branch_control_unavailable');
-  if(!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(task_id)||
+  if(!CANONICAL_TASK_ID_RE.test(task_id)||
      !Number.isSafeInteger(expected_revision)||expected_revision<1||!['pause','cancel'].includes(operation))throw Error('branch_control_invalid_target');
   const receipt=eventKey('branch-control',origin.role,origin.project,origin.channel,task_id,expected_revision,operation);
   const read=()=>db.prepare('SELECT task_id,expected_revision,operation,result_revision,state FROM branch_controls WHERE id=?').get(receipt) as StopRecord|undefined;

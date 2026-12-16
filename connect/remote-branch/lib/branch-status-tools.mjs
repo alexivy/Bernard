@@ -28,7 +28,7 @@ export const BRANCH_STATUS_TOOL_DEF = Object.freeze({
 
 export const REVIEW_READ_TOOL_DEF = Object.freeze({
   name: 'bernard_review_read',
-  description: '读取复盘所需的本地只读原文件或业务转录（path="@transcript"）；按 offset 分页，不执行文件。',
+  description: '读取复盘所需的工作区内本地只读原文件；按 offset 分页，不执行文件。',
   inputSchema: objectSchema({
     path: { type: 'string', maxLength: 4096 },
     offset: { type: 'integer', minimum: 0 },
@@ -141,7 +141,7 @@ export function materializeBranchArtifactCandidate(candidate, { workspaceDir, ar
   };
 }
 
-export function executeReviewRead(rawArgs, { workspaceDir, transcriptReader } = {}) {
+export function executeReviewRead(rawArgs, { workspaceDir } = {}) {
   if (!isObj(rawArgs)) throw Error('review_read_args_invalid');
   const rawPath = typeof rawArgs.path === 'string' ? rawArgs.path.trim() : '';
   if (!rawPath || rawPath.includes('\0')) throw Error('review_read_path_invalid');
@@ -149,11 +149,6 @@ export function executeReviewRead(rawArgs, { workspaceDir, transcriptReader } = 
   const limit = rawArgs.limit === undefined || rawArgs.limit === null ? 12000 : Number(rawArgs.limit);
   if (!Number.isSafeInteger(offset) || offset < 0) throw Error('review_read_offset_invalid');
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > 20000) throw Error('review_read_limit_invalid');
-
-  if (rawPath === '@transcript') {
-    if (typeof transcriptReader !== 'function') throw Error('review_transcript_unavailable');
-    return transcriptReader({ offset, limit: Math.min(100, limit) });
-  }
 
   const resolved = resolve(workspaceDir, rawPath);
   const st = lstatSync(resolved);
