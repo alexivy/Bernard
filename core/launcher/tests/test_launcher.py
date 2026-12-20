@@ -1115,6 +1115,33 @@ console.log(JSON.stringify({catalog_digest:value.catalog_digest,profile_digest:v
             self.assertEqual(env_mixed['BERNARD_MAIN_MODEL_API_KEY'], 'anthropic-secret')
             self.assertNotIn('BERNARD_BRANCH_MODEL_API_KEY', env_mixed)
 
+            # Unlisted builtin OAuth model (e.g. gemini-helium before Pi ships it in built-in data)
+            # is supplemented once in models.json while preserving OAuth auth semantics.
+            (profile_dir / '.env').write_text('BERNARD_MAIN_PROVIDER=google-ai-ultra\nBERNARD_MAIN_MODEL=gemini-helium\nBERNARD_MAIN_THINKING=high\n')
+            branch_override.write_text(json.dumps({
+                'provider': 'google-ai-ultra', 'model': 'gemini-helium', 'thinking': 'high',
+                'heap_mb': 192, 'image_budget': {},
+            }) + '\n')
+            branch_override.chmod(0o600)
+            helium_values = launcher.load_profile_env(root, 'google-ultra')
+            with patch.object(launcher, 'installed_builtin_oauth_models', return_value={'gemini-4-hydrogen', 'gemini-4-neon'}):
+                launcher.prepare(root, helium_values, profile='google-ultra')
+            models_helium = json.loads((ultra_pi_dir / 'models.json').read_text())['providers']
+            self.assertEqual(set(models_helium), {'google-ai-ultra'})
+            self.assertEqual(len(models_helium['google-ai-ultra']['models']), 1)
+            helium_entry = models_helium['google-ai-ultra']['models'][0]
+            self.assertEqual(helium_entry['id'], 'gemini-helium')
+            self.assertEqual(helium_entry['api'], 'google-interactions')
+            self.assertEqual(helium_entry['contextWindow'], 1048576)
+            self.assertEqual(helium_entry['maxTokens'], 65536)
+            self.assertEqual(helium_entry['thinkingLevelMap']['minimal'], 'minimal')
+            self.assertEqual(helium_entry['thinkingLevelMap']['xhigh'], 'xhigh')
+            self.assertNotIn('apiKey', models_helium['google-ai-ultra'])
+            # Once installed Pi catalog includes gemini-helium, no models.json override is emitted.
+            with patch.object(launcher, 'installed_builtin_oauth_models', return_value={'gemini-helium', 'gemini-4-hydrogen'}):
+                launcher.prepare(root, helium_values, profile='google-ultra')
+            self.assertEqual(json.loads((ultra_pi_dir / 'models.json').read_text())['providers'], {})
+
             # Validation rejects unsupported builtin providers and slash-qualified model IDs.
             with self.assertRaisesRegex(ValueError, '内置 OAuth 提供方'):
                 launcher.validate({**base_values, 'BERNARD_MAIN_PROVIDER': 'unknown-oauth'})

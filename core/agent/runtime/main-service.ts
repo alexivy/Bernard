@@ -35,11 +35,11 @@ export function createMainService(db:DatabaseSync,state:string,current:(notice:M
  const runner=new MainPi({command:config.command,cwd:config.cwd,env,activity:hostActivity,observe:writeMainObservation,
   resume:scope=>{
    const found=db.prepare('SELECT session_file FROM main_sessions WHERE scope=?').get(scope);if(found?.session_file)return String(found.session_file);
+   const current=db.prepare('SELECT session_file FROM main_state WHERE id=1').get();if(current?.session_file)return String(current.session_file);
   },
   select:scope=>{
    const found=db.prepare('SELECT session_file,session_id FROM main_sessions WHERE scope=?').get(scope);
    if(found)db.prepare('INSERT INTO main_state(id,session_file,session_id) VALUES(1,?,?) ON CONFLICT(id) DO UPDATE SET session_file=excluded.session_file,session_id=excluded.session_id').run(found.session_file,found.session_id);
-   else db.prepare('DELETE FROM main_state WHERE id=1').run();
   },
   save:(scope,value)=>{if(value.sessionFile&&value.sessionId){
    db.prepare('INSERT INTO main_sessions(scope,session_file,session_id) VALUES(?,?,?) ON CONFLICT(scope) DO UPDATE SET session_file=excluded.session_file,session_id=excluded.session_id').run(scope,value.sessionFile,value.sessionId);

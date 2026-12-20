@@ -66,7 +66,9 @@ const instanceId=instanceIdForRoot(cwd);
 const socket=join(state,'broker.sock');
 const upstreamToken=process.env.BERNARD_UPSTREAM_TOKEN||'';
 delete process.env.BERNARD_UPSTREAM_TOKEN;
-const upstream=new UpstreamIngress({store,stateDir:state,memoryRoot,token:upstreamToken,instanceId});
+const a2aIngressToken=process.env.BERNARD_A2A_INGRESS_TOKEN||'';
+delete process.env.BERNARD_A2A_INGRESS_TOKEN;
+const upstream=new UpstreamIngress({store,stateDir:state,memoryRoot,token:upstreamToken,a2aToken:a2aIngressToken,instanceId});
 
 // Repair the narrow crash window between an atomic Bernard receipt and its
 // transport mapping. Never infer a route from the first available chat.

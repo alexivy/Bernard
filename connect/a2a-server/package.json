@@ -1,0 +1,16 @@
+{
+  "name": "@bernard/a2a-server",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "bernard-a2a-server": "./bin/a2a-server.mjs"
+  },
+  "dependencies": {
+    "@a2a-js/sdk": "0.3.14"
+  },
+  "scripts": {
+    "start": "node ./bin/a2a-server.mjs",
+    "test": "node --experimental-strip-types --test tests/*.test.mjs"
+  }
+}

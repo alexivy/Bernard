@@ -10,7 +10,7 @@ broker 托管的 Codex branch 共用任务、准入/容量、来源、工作目�
 
 投递先保存原生尝试，再查询公开线程条目中的用户输入、clientId 和完整信封确认接收。clientId 是关联键，原版 Codex 不保证相同键自动去重。未知接收保留待核对，不盲目重投；丢失 ACK 可以只补确认，不调用模型。已有线程使用本次进程的 MCP 工具前端恢复，不依赖恢复接口新增 dynamicTools。
 
-托管分支从实例 `<运行根>/.bernard/home/.codex/config.toml` 加载原生模型、provider、认证、推理级别及 request/stream 重试设置，不读取或回退到日常 `~/.codex`，也不使用 `BERNARD_BRANCH_*` 覆盖这些设置。HOME、CODEX_HOME、XDG 与临时目录均绑定实例，配置和认证文件拒绝符号链接及硬链接。托管、配置预读、回执读取、观察台历史读取及 `start.sh --native codex -- login` 均显式采用 `cli_auth_credentials_store="file"`，登录只保存在本实例 `auth.json`，不使用系统凭据库；`--native codex` 拒绝另传该存储参数。存储参数不改写原生配置文件，认证与会话仍由 Codex 在实例内维护。项目及机器/组织配置仍按 Codex 原生层级和信任规则生效。
+托管分支从实例 `<运行根>/.bernard/home/.codex/config.toml` 加载原生模型、provider、认证、推理级别及 request/stream 重试设置，不读取或回退到日常 `~/.codex`，也不使用 `BERNARD_BRANCH_*` 覆盖这些设置。HOME、CODEX_HOME、XDG 与临时目录均绑定实例，配置和认证文件拒绝符号链接及硬链接。托管、配置预读、回执读取及 `start.sh --native codex -- login` 均显式采用 `cli_auth_credentials_store="file"`，登录只保存在本实例 `auth.json`，不使用系统凭据库；`--native codex` 拒绝另传该存储参数。存储参数不改写原生配置文件，认证与会话仍由 Codex 在实例内维护。项目及机器/组织配置仍按 Codex 原生层级和信任规则生效。
 
 模型请求由原版 Codex 直接连接原生配置中的 provider，不经过 Bernard relay，不覆盖模型服务地址，也不推断 API Key 与 ChatGPT 的上游地址。公开 `config/read` 仅用于有效 MCP/plugin 范围及认证环境变量引用。内置 OpenAI 的 API Key 与 ChatGPT 登录继续由 Codex 管理；自定义 provider 须支持所用原生版本的协议（包括 tool_search 与 namespace）。自定义 provider 可直接在原生 `config.toml` 设置 `experimental_bearer_token`，不需要另配密钥 env 文件。只有显式使用环境引用时，原生 provider 的 `env_key` 和 `env_http_headers`、MCP 的环境引用从实例私有 `.bernard/home/.codex/executor.env`（0600）取得同名值；该文件仅补充原生环境引用，不承载 TOML 模型字段或权限。不沿用机器同名认证值，也不映射 Pi branch 的密钥。跨执行器共用的 MCP 引用仍可从 `config/.env` 显式取得；同名双源值不同则拒绝启动，相同值仅用于迁移暂存，完成切源后移除专用旧键。未被有效原生配置引用的私有键不传给 Codex，私有值不进入 Pi 或 Claude 环境。
 
@@ -54,4 +54,4 @@ backend-contract.json用于依赖版本/接口漂移检查。保留源码与安�
 
 独立于任务插件的记忆 CLI 为 `core/bernard-mem/bin/bernard-mem.mjs`，提供 init/call/export/save/stats/events/doctor/prompt/config/mcp/hook，不启动 broker；旧 Pi 启动包装为 `core/agent/bin/bernard-mem-pi.mjs`。`config --output FILE --client codex` 只导出 TOML section，Hook 命令按 POSIX shell 引用，不改全局配置或自动信任 Hook。Claude MCP 与 hooks settings 通过 `--section mcp`、`--section hooks` 分开导出，both 仅为 JSON bundle；生成产物不等于已安装或实际注入。
 
-AI 的正文返回统计 `body_returned` 与元数据命中、人类查看/导出分开，核心 events 不保存正文，也不能证明模型采纳。普通 read-only 接入不能写观测，返回的 `observation.recorded:false` / `reason:read_only` 须保留展示，不把缺事件当作无读取。管理暂复用 Observer 只读展示与 CLI export JSON → GUI 编辑器 → save，无新增编辑页面，不直接编辑数据库。子模块须先物化并 build:memory；本次合成 CLI/MCP/Hook 烟测不是原生真实模型效果或完整父回归通过的证明，最终结果见 REVIEW。
+AI 的正文返回统计 `body_returned` 与元数据命中、人类查看/导出分开，核心 events 不保存正文，也不能证明模型采纳。普通 read-only 接入不能写观测，返回的 `observation.recorded:false` / `reason:read_only` 须保留展示，不把缺事件当作无读取。管理通过 CLI export JSON → GUI 编辑器 → save 完成，无新增编辑页面，不直接编辑数据库。子模块须先物化并 build:memory；本次合成 CLI/MCP/Hook 烟测不是原生真实模型效果或完整父回归通过的证明，最终结果见 REVIEW。

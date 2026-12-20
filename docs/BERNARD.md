@@ -31,8 +31,8 @@ Runtime Profile 只选择模型、连接引用和推理参数，永远不授予�
 - `start.sh --init`：创建缺失的用户配置模板和身份文档；不启动服务。
 - `start.sh --check`：只读验证配置、依赖、schema，以及已存在的运行投影；不创建运行状态。
 - `start.sh --prepare`：验证后原子刷新 `.bernard/` 下的生成配置、Runtime Profile catalog、手册与 manifest；不启动服务。
-- `start.sh`：先 prepare，再以前台监管方式启动当前实例；未启用任何 IM 渠道时默认以仅 Webchat 模式运行（启动核心 `broker` 与本机 Webchat，不启动 `pi-connect`，不需要 `BERNARD_WEB_TOKEN`）；启用 IM 时依次启动 `broker` 与 `pi-connect`。自动复用或以 `--branch-only` 拉起 `config/branch-instances.json` 中标记 `autostart: true` 的下级实例（可加 `--no-branches` 跳过）。加 `--with-ui` 同时启动 Observer 和 Webchat。
-- `start.sh --branch-only`：仅启动核心 `broker` 供上级 Bernard 实例接入，不要求 IM / Webchat / Observer 配置或启动这些非核心进程。
+- `start.sh`：先 prepare，再以前台监管方式启动当前实例；未启用任何 IM 渠道时默认以仅 Webchat 模式运行（启动核心 `broker` 与本机 Webchat，不启动 `pi-connect`，不需要 `BERNARD_WEB_TOKEN`）；启用 IM 时依次启动 `broker` 与 `pi-connect`。自动复用或以 `--branch-only` 拉起 `config/branch-instances.json` 中标记 `autostart: true` 的下级实例（可加 `--no-branches` 跳过）。加 `--with-ui` 可在启用 IM 时同时启动本机 Webchat。
+- `start.sh --branch-only`：仅启动核心 `broker` 供上级 Bernard 实例接入，不要求 IM / Webchat 配置或启动这些非核心进程。
 
 安装、依赖升级、重启、部署和真实数据迁移是独立操作，不由 Runtime Profile 或只读控制面隐式触发。
 
@@ -48,7 +48,7 @@ Runtime Profile 只选择模型、连接引用和推理参数，永远不授予�
 | native executor policy | `config/native-executors.json` | `.bernard/agent/native-executors.json` | 新 admission；权限与 runtime 分离 |
 | branch instances | `config/branch-instances.json` | `.bernard/agent/branch-instances.json` | 新 admission；已冻结任务保持原执行器与绑定 |
 
-实例显示名缺失时为 `Hybrid Super Agent`，只用于启动摘要、Webchat／Observer 的独立次要实例标识和 main 的实例事实。产品／助手品牌固定为 `Bernard`，`Webchat`／`Observer` 是模块名；浏览器标题分别为 `Bernard Webchat — <实例显示名>` 与 `Bernard Observer — <实例显示名>`。实例显示名不改变稳定项目／channel、路由、socket、数据与记忆路径、历史会话身份，也不等同于 SOUL 中 main 的身份或自称。修改后先 `--check`，再 `--prepare`；正在运行的进程不热更新。
+实例显示名缺失时为 `Hybrid Super Agent`，只用于启动摘要、Webchat 的独立次要实例标识和 main 的实例事实。产品／助手品牌固定为 `Bernard`，`Webchat` 是模块名；浏览器标题为 `Bernard Webchat — <实例显示名>`。实例显示名不改变稳定项目／channel、路由、socket、数据与记忆路径、历史会话身份，也不等同于 SOUL 中 main 的身份或自称。修改后先 `--check`，再 `--prepare`；正在运行的进程不热更新。
 
 ### main 可见聊天历史
 

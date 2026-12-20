@@ -39,7 +39,7 @@ type Route={channel:string;origin:string;delivery?:'catalog'|'upstream'};
 type Peer={id:string;socket:Socket;route:Route;deferred:boolean;send:(frame:Frame)=>void};
 export type MainNotice={notification_id:string;project:string;session_key:string;message:string;kind:string;task_id?:string;task_revision?:number;notification_policy?:string;failure_of?:string;notice_failure_of?:string;attachments?:Frame[]};
 type ScheduledRequest={project:string;channel:string;title:string;task:string};
-type UpstreamBinding={work_id:string;parent_instance_id:string;parent_task_id:string;parent_revision:number;kind?:string;original_request?:string;origin_scope?:string};
+type UpstreamBinding={work_id:string;parent_instance_id:string;parent_task_id:string;parent_revision:number;kind?:string;original_request?:string;origin_scope?:string;source_kind?:'upstream_bernard'|'a2a';peer_name?:string};
 type Options={hostActivity?:HostActivity;activity?:boolean;db:DatabaseSync;root:string;attachmentRoot?:string;token:string;project:string;routes:Route[];runner:MainRunner;steer?:boolean;steerWindow?:SteerWindowMs;now?:()=>number;prepare:(route:Route,prompt:string,binding:{id:string;mode:'user'|'review';execution:ExecutionBinding;historyScope:string;parentBound:boolean;scheduled?:true;upstream?:UpstreamBinding;readingReference?:{artifactId:string;revision:number}})=>void;
  validatePrompt?:(id:string)=>{ok:boolean;session_id:string;turn_id:string};
  webInput?:{authority:()=>{subject:string}|undefined};
@@ -237,13 +237,13 @@ export class MainIngress {
  allowedRouteOrigins():string[]{
   return [...new Set([...this.o.routes.map(r=>r.origin),...[...this.dynamicRoutes.values()].map(r=>r.origin)])];
  }
- enqueueUpstreamTurn(input:{id:string;route:string;message:string;upstream:UpstreamBinding}){
+ enqueueUpstreamTurn(input:{id:string;route:string;message:string;images?:Frame[];upstream:UpstreamBinding}){
   const route=this.route(input.route);
   if(!route||route.delivery!=='upstream')throw Error('unbound_upstream_route');
   const existing=this.o.db.prepare('SELECT id FROM main_turns WHERE id=?').get(input.id);
   if(existing)return {id:input.id,duplicate:true};
   const now=(this.o.now||Date.now)();
-  const payload:Frame={type:'prompt',message:input.message,images:[],reply_mode:'deferred',upstream:input.upstream,accepted_time_valid:true};
+  const payload:Frame={type:'prompt',message:input.message,images:Array.isArray(input.images)?input.images:[],reply_mode:'deferred',upstream:input.upstream,accepted_time_valid:true};
   this.o.db.prepare("INSERT INTO main_turns(id,route,kind,payload,status,created) VALUES(?,?,'user',?,'pending',?)")
    .run(input.id,route.channel,JSON.stringify(payload),now);
   this.kick();
@@ -391,9 +391,8 @@ export class MainIngress {
   if(this.streamRoute(route)){
    const current=this.webInputSubject(),bound=payload.webSubject??payload.webActivitySubject;
    if(bound&&bound!==current)throw Error('web_input_disabled');
-   if(current)return 'webchat:'+current;
   }
-  return 'route:'+hash(route.origin);
+  return 'main';
  }
  private hasReplyParent(route:Route|undefined,kind:unknown,payload:Frame){
   if(!route||route.channel==='internal:main')return false;
@@ -1202,7 +1201,9 @@ export class MainIngress {
      const messageInEnvelopes=!!n&&standardDeliveries&&deliveries.map((d:Frame)=>String(d.message??'')).join('\n\n')===String(n.message??'');
      const backgroundInEnvelopes=!!n&&standardDeliveries&&String(deliveries[0].background??'')===String(n.background??'');
      const facts=n&&{external_delivery_allowed:parentBound,kind:n.kind,...(!messageInEnvelopes?{message:n.message}:{}),...(n.team&&n.notification_id?{message_id:n.notification_id}:{}),...(n.task_id?{task_id:n.task_id}:{}),...(n.upstream_work_id?{upstream_work_id:n.upstream_work_id}:{}),...(n.event_ids?{event_ids:n.event_ids}:{}),...(n.routing_reason?{routing_reason:n.routing_reason}:{}),...(n.returned_unrouted?{returned_unrouted:true}:{}),attachments:n.attachments.map((a:Frame)=>({id:a.id,kind:a.kind,name:a.name,mime:a.mime})),...(!backgroundInEnvelopes&&n.background!==undefined?{background:n.background}:{})};
-     const deliveryNote=route.channel==='internal:main'?'\n[BERNARD_MAIN_DELIVERY]\n本轮没有绑定外部收件渠道，只能在原授权内进行内部协调；不选择外发附件，内部事件默认静默结算。不得猜测收件人或沿用其他轮次的渠道。':route.delivery==='catalog'?'\n[BERNARD_MAIN_DELIVERY]\n本轮回复由独立 Webchat 读取已批准正文，写入后即可交付，不经过 Connect 或 IM。本渠道不发送通用附件，不选择attachment_ids；正式产物通过bernard_artifacts保存并用main_actions.artifact_publications批准，正文可给出稳定href供阅读和下载。':route.delivery==='upstream'?'\n[BERNARD_MAIN_DELIVERY]\n本轮由上级 Bernard 实例接入，不经过 IM 或 Webchat。请用 bernard_upstream_report 显式汇报进度、提问、产物、跨领域协作或完成状态。':'';
+     const isA2aUpstream=route.delivery==='upstream'&&(payload.upstream?.source_kind==='a2a'||String(payload.upstream?.parent_instance_id||'').startsWith('a2a:')||route.channel.startsWith('upstream:a2a:'));
+     const a2aPeerLabel=payload.upstream?.peer_name||payload.upstream?.parent_instance_id||'外部 A2A Agent';
+     const deliveryNote=route.channel==='internal:main'?'\n[BERNARD_MAIN_DELIVERY]\n本轮没有绑定外部收件渠道，只能在原授权内进行内部协调；不选择外发附件，内部事件默认静默结算。不得猜测收件人或沿用其他轮次的渠道。':route.delivery==='catalog'?'\n[BERNARD_MAIN_DELIVERY]\n本轮回复由独立 Webchat 读取已批准正文，写入后即可交付，不经过 Connect 或 IM。本渠道不发送通用附件，不选择attachment_ids；正式产物通过bernard_artifacts保存并用main_actions.artifact_publications批准，正文可给出稳定href供阅读和下载。':isA2aUpstream?`\n[BERNARD_MAIN_DELIVERY]\n本轮来自外部 A2A Agent（${a2aPeerLabel}），不经过 IM 或 Webchat。若无需派发 branch，直接回复最终正文即可自动完成任务；若需派发 branch 异步执行、向调用方提问或提交正式产物，请使用 bernard_upstream_report 显式汇报。`:route.delivery==='upstream'?'\n[BERNARD_MAIN_DELIVERY]\n本轮由上级 Bernard 实例接入，不经过 IM 或 Webchat。请用 bernard_upstream_report 显式汇报进度、提问、产物、跨领域协作或完成状态。':'';
      let projected;
      if(attachment){
       if(payload.webSubject!==this.webInputSubject())throw Error('web_input_disabled');

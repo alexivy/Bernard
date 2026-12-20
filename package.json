@@ -10,7 +10,8 @@
     "core/agent",
     "core/bernard-mem",
     "connect/webchat",
-    "connect/remote-branch-mcp"
+    "connect/remote-branch-mcp",
+    "connect/a2a-server"
   ],
   "dependencies": {
     "@anthropic-ai/claude-agent-sdk": "0.3.346",
@@ -39,6 +40,7 @@
     "test:remote-branch": "node --experimental-strip-types --test connect/remote-branch/tests/*.test.mjs",
     "build:remote-branch-mcp": "npm run build --workspace @bernard/remote-branch-mcp",
     "test:remote-branch-mcp": "npm run test --workspace @bernard/remote-branch-mcp",
+    "test:a2a-server": "npm run test --workspace @bernard/a2a-server",
     "test:llm-proxy": "node --experimental-strip-types --test core/dependencies/tests/llm-proxy.test.mjs",
     "test:pi-connect": "BERNARD_TEST_ORIGINAL_CONNECT=1 node --experimental-strip-types --test core/agent/tests/main-service.integration.mjs core/agent/tests/pi-connect-web.integration.mjs",
     "test:main-service": "node --experimental-strip-types --test core/agent/tests/main-ingress.test.ts core/agent/tests/google-login.test.ts core/agent/tests/main-pi.test.ts core/agent/tests/main-adoption.test.ts core/agent/tests/main-service.integration.mjs core/agent/tests/schedule-main.integration.mjs",

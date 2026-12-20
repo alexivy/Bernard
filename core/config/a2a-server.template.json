@@ -1,0 +1,7 @@
+{
+  "enabled": false,
+  "host": "127.0.0.1",
+  "port": 9845,
+  "sync_wait_ms": 30000,
+  "peers": []
+}

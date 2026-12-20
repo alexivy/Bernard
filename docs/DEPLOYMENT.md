@@ -4,17 +4,13 @@
 
 ## 实例显示名
 
-运行根 `config/.env` 的 `BERNARD_INSTANCE_NAME` 是正式实例显示名，缺少字段时兼容回退到精确默认值 `Hybrid Super Agent`；`start.sh --init` 新建模板会显式写入默认值。产品／助手品牌固定为 `Bernard`，Webchat／Observer 将规范化实例名放在独立的次要实例标识位置，页面标题分别按 `Bernard Webchat — <实例显示名>`／`Bernard Observer — <实例显示名>` 排列，启动摘要按 `Bernard 已启动（实例：<实例显示名>）` 排列。值会去除首尾空白，须为 1–80 个普通 Unicode 字符的单行文本，不接受 NUL、控制、格式或行／段分隔字符。`--check` 验证真源；`--prepare` 将同一规范化值原子投影到 `.bernard/config/instance.json`、Webchat 接入配置、main 进程环境与自举数据，已有投影不一致时提示重新 prepare。新 Webchat/Observer/main 进程及启动摘要在 prepare 后使用新值，正常部署通常通过重启统一生效；实例显示名不改写 SOUL 或助理自称。
+运行根 `config/.env` 的 `BERNARD_INSTANCE_NAME` 是正式实例显示名，缺少字段时兼容回退到精确默认值 `Hybrid Super Agent`；`start.sh --init` 新建模板会显式写入默认值。产品／助手品牌固定为 `Bernard`，Webchat 将规范化实例名放在独立的次要实例标识位置，页面标题按 `Bernard Webchat — <实例显示名>` 排列，启动摘要按 `Bernard 已启动（实例：<实例显示名>）` 排列。值会去除首尾空白，须为 1–80 个普通 Unicode 字符的单行文本，不接受 NUL、控制、格式或行／段分隔字符。`--check` 验证真源；`--prepare` 将同一规范化值原子投影到 `.bernard/config/instance.json`、Webchat 接入配置、main 进程环境与自举数据，已有投影不一致时提示重新 prepare。新 Webchat/main 进程及启动摘要在 prepare 后使用新值，正常部署通常通过重启统一生效；实例显示名不改写 SOUL 或助理自称。
 
 该字段只用于识别当前实例的展示面，不改变项目 ID `bernard`、`webchat:bernard`、bridge/IM route、socket、运行数据目录、历史会话身份或 `BERNARD_MEM_MEMORY_ROOT`。实例显示名与 `Bernard/SOUL.md` 中 main 的身份／自称是两个概念；launcher 不据此读写 SOUL、USER 或旧会话。
 
-## 可选只读观察台
+## 独立观察台已下线
 
-[Bernard Observer](../connect/observer/README.md) 独立启动：源码安装依赖后执行 `npm run observer -- --root /absolute/run-directory`，默认监听 `127.0.0.1:9830`（`BERNARD_OBSERVER_PORT`），访问码为该运行根 `config/.env` 的 `BERNARD_OBSERVER_TOKEN`，由 `start.sh --init` 新建配置时生成。监听成功后生成不可变 endpoint policy，以实际端口统一启动 URL、无秘密 bootstrap、generation API base、Cookie Path、严格 Host 校验和脱敏来源诊断。Origin 的精确 scheme／hostname／port、缺失值或 `null` 只参与诊断，不阻断登录；安全边界保留回环监听、Host allowlist、浏览器 API 自定义头、明确 cross-site Fetch Metadata 拒绝、无 CORS 放行、独立 token、SameSite Cookie、generation 路径和只读 API。可选 `BERNARD_OBSERVER_ORIGIN` 只接受显式带端口的回环 HTTP origin，用于可信本机端口映射；不信任任何转发头、不扩大监听地址，留空即发布实际 `127.0.0.1` 地址。展示三种 branch 已保存的原生过程；“Broker / Router”和“Main”查看请求、内部消息、逐次 Router 执行、唯一 main 处理与交付，复用 `ExecutionContext` 并按精确 ID 跳转关联。Main 原生过程限定在对应单个处理轮次，不展示后续轮次；旧字段、历史关联及原生范围缺口明确提示，不将最新 Router 会话当作历史证据，其他原有业务信息仍可查看。模型处理完成与外部交付分别记录。运行列表只筛选 ID、类型和状态等轻量元数据，不检索消息正文。“当前记忆”通过 `@bernard/mem/catalog` 只读选定记忆根的 `memory.sqlite`，展示知识、笔记与 Topic，支持布尔组合召回和正文分段；缺省根仍为实例 `Bernard/`。独立启动 Observer 不读取 `.env` 的记忆配置；使用共用根时须在其进程环境显式提供相同的绝对 `BERNARD_MEM_MEMORY_ROOT`，或由程序化服务工厂显式传入 memoryRoot。
-
-菜单依次为 Main、Router、Branch、当前记忆，默认 Main。Main 中间展示按精确 ID 和任务修订关联的下游图，每次展开后三层；点击节点在右侧查看详情。列表每页最多 20 项；右侧详情连续滚动读取，每次关联记录最多 20 项、原生过程最多 30 条，首次位于最新记录。向上加载历史时保留位置，有新内容时显示向下按钮，一次点击接续到最新。预览最多 600 字符、单项正文按需最多 16000 字符；Main / Router 保留单项展开正文，Branch 最多 3 项。右侧每 5 秒检查已保存新内容，展开或隐藏时暂停。当前记忆正文按阅读顺序滚动接续，保留相邻 10 段并按需重读前段。观察台没有记忆写入、任务控制、重试投递或 broker 管理接口。
-
-Observer 不修改运行配置，除自身 token／port／origin 外不读取实例 `.env`，不建表或迁移账本，日常只读观察不要求停止 Bernard。更新观察台后仅需重启 Observer 并从新启动地址打开页面；旧标签页的 generation 会被拒绝。现有 `execution_contexts` 的执行引用与状态扩展须由使用者自行更新并重启 Bernard，使用新 core 后才开始记录；仅更新 Observer 无法让旧 core 产生扩展字段或新关联，也不会回填旧记录。此前试验性观察表不读取、不迁移、不删除，不保留旧表兼容入口。当前实现与验证范围见组件说明及 REVIEW；本次源码工作不部署、重启实际实例或跨设备导出运行数据。
+原独立本机只读观察台（`connect/observer/`）及 `BERNARD_MAIN_TELEMETRY` / `BERNARD_OBSERVER_*` 配置均已移除；分支状态与对话面板统一由内置 Webchat（`connect/webchat/`）提供，共享记忆只读查看与编辑统一通过 `@bernard/mem` CLI（`core/bernard-mem/bin/bernard-mem.mjs`）完成。
 
 ## 可选宿主活动保活
 
@@ -93,9 +89,9 @@ Bernard 配置在运行根 `config/`：`.env`、`agents.json`、`mcp.json`、`ex
 
 不提供单独的构建命令入口；构建属于安装脚本内部步骤。安装与内部构建使用源码目录锁，避免交叉写入依赖或构建结果。
 - 无参数：生成配置并启动当前实例。未启用任何 IM 渠道时默认以仅 Webchat 模式启动（依次启动 broker 与本机 Webchat，不启动 pcon，不要求 `BERNARD_WEB_TOKEN` 或 pcon 二进制，要求配置有效的 `BERNARD_WEBCHAT_TOKEN`）；启用至少一个 IM 渠道时依次启动 broker、pcon 并等待原版 Web/main 就绪。首条消息时启动原生 Pi main。若 `config/branch-instances.json` 中存在 `enabled: true` 且 `autostart: true` 的下级领域实例，会自动复用已在线的实例或按同一源码以 `--branch-only` 拉起未运行实例（可加 `--no-branches` 跳过）。
-- `--branch-only`：仅验证/准备并启动核心 `broker`，作为下级领域 Bernard 实例供上级实例接入；不要求 IM、`BERNARD_WEB_TOKEN`、`BERNARD_OBSERVER_TOKEN`、`BERNARD_WEBCHAT_TOKEN`，也不启动 pcon、Webchat 或 Observer。要求 `config/.env` 配置有效的 `BERNARD_UPSTREAM_TOKEN`（`start.sh --init` 会自动随机生成）。普通完整启动的实例同样可以同时接受人类 Webchat/IM 访问和上级 Bernard 实例接入。
+- `--branch-only`：仅验证/准备并启动核心 `broker`，作为下级领域 Bernard 实例供上级实例接入；不要求 IM、`BERNARD_WEB_TOKEN`、`BERNARD_WEBCHAT_TOKEN`，也不启动 pcon 或 Webchat。要求 `config/.env` 配置有效的 `BERNARD_UPSTREAM_TOKEN`（`start.sh --init` 会自动随机生成）。普通完整启动的实例同样可以同时接受人类 Webchat/IM 访问和上级 Bernard 实例接入。
 - `--no-branches`：仅与启动模式同用（无参数、`--with-ui` 或 `--branch-only`），跳过自动拉起 `config/branch-instances.json` 中标记 `autostart: true` 的子实例。
-- `--with-ui`：正常启动 Bernard，并同时启动 Observer 和 Webchat（未启用 IM 时跳过 pcon，broker 就绪后直接启动 Observer 与 Webchat；启用 IM 时待原版 Web 就绪后启动）。两者分别监听 `config/.env` 的 `BERNARD_OBSERVER_PORT`（默认9830）与 `BERNARD_WEBCHAT_PORT`（默认9840），仅 `127.0.0.1`。Observer 始终输出无凭据地址；Webchat 只在交互终端前台启动且 stdout 是该终端时输出带 `#token=…` 的登录链接，后台、管道和文件重定向仍输出无凭据地址。访问码为 `BERNARD_OBSERVER_TOKEN` 与 `BERNARD_WEBCHAT_TOKEN`，缺少任一项时 `--with-ui` 拒绝启动。两者受同一启动器管理，Ctrl+C 一起停止；任一服务退出时，启动器指出对应日志并停止本次启动的其他进程。
+- `--with-ui`：正常启动 Bernard，并同时启动本机 Webchat（未启用 IM 时跳过 pcon，broker 就绪后直接启动 Webchat；启用 IM 时待原版 Web 就绪后启动）。Webchat 监听 `config/.env` 的 `BERNARD_WEBCHAT_PORT`（默认9840），仅 `127.0.0.1`；只在交互终端前台启动且 stdout 是该终端时输出带 `#token=…` 的登录链接，后台、管道和文件重定向仍输出无凭据地址。访问码为 `BERNARD_WEBCHAT_TOKEN`，缺失时 `--with-ui` 拒绝启动。Webchat 与 Bernard 受同一启动器管理，Ctrl+C 一起停止；任一服务退出时，启动器指出对应日志并停止本次启动的其他进程。
 - `--local-html-preview`：仅与 `--with-ui` 同用，只为本次启动的 Webchat 开启[本机单页 HTML 预览](../connect/webchat/README.md#本机阅读区自包含单页)。默认关闭，不启用独立 HTTPS 预览。
 
 默认使用源码目录 `.build/bin/pi-connect`，多个运行目录复用同一构建。也可通过 `BERNARD_CONNECT_BINARY` 指定同版本原版二进制；相对路径以运行目录解析，不再默认使用旧分叉产物。旧分叉源码已删除，既有运行目录数据和产物不自动清理。更新固定版本后重新执行 install.sh 完成安装及内部构建；成功后原子替换二进制，失败保留上一版，已运行进程需另行重启才使用新版。配置应编辑运行 `config/.env`；已有 Bernard-mem 规则和 Pi 登录信息不会因重新生成而清空。多个实例端口必须不同，同一运行目录仅允许一个实例。
@@ -104,7 +100,7 @@ Bernard 配置在运行根 `config/`：`.env`、`agents.json`、`mcp.json`、`ex
 
 可选的独立 Webchat 位于 `connect/webchat/`。更新源码并通过根 `install.sh` 构建、由使用者正常启动 Bernard 后，在源码目录另开终端执行 `npm run webchat -- --root /absolute/run-directory`，默认仅监听 `127.0.0.1:9840`，用实例 `config/.env` 的 `BERNARD_WEBCHAT_TOKEN` 登录。启动器把当前 main ingress 能力写入实例 `.bernard/config/webchat.json`（0600），不进入模型环境；已有实例需由使用者自行更新并重启，不执行在线配置热切换。
 
-两个独立 UI 只读取 `config/.env` 中各自的访问码和端口，不读取进程环境变量，也不与原版 Web 的 `BERNARD_WEB_TOKEN` 或 `.bernard/config/webchat.json` 的内部 `ingress_token` 混用；启动器不把这两个访问码传给 broker、main 或执行分支。`config/.env` 须由当前用户所有、权限不对组和其他用户开放、无软/硬链接，配置目录不可由组或其他用户写入。访问码缺失、格式无效（须为24–256个非空白ASCII字符）或端口无效时拒绝启动，UI 不自动生成或改写 `config/.env`。旧版 `config/observer.json`、`config/webchat.json` 不再读取；需要沿用旧码时由本人把值填入对应变量。没有登录链接时，在浏览器连接表单输入私密配置的值。终端录制、滚屏或复制可能保留登录链接，地址栏清理无法撤回这些副本；详见 [Webchat 启动说明](../connect/webchat/README.md#启动)。`--demo` 仍使用内存临时码，不读写实例配置。修改文件或更新源码后需重启对应 UI；Webchat 的 Cookie 在服务重启后失效，但访问码保持。仅本项 UI 凭据变更无需重新生成 broker 配置或重启 broker。
+独立 Webchat 只读取 `config/.env` 中的访问码和端口，不读取进程环境变量，也不与原版 Web 的 `BERNARD_WEB_TOKEN` 或 `.bernard/config/webchat.json` 的内部 `ingress_token` 混用；启动器不把该访问码传给 broker、main 或执行分支。`config/.env` 须由当前用户所有、权限不对组和其他用户开放、无软/硬链接，配置目录不可由组或其他用户写入。访问码缺失、格式无效（须为24–256个非空白ASCII字符）或端口无效时拒绝启动，Webchat 不自动生成或改写 `config/.env`。旧版 `config/webchat.json` 不再读取；需要沿用旧码时由本人把值填入对应变量。没有登录链接时，在浏览器连接表单输入私密配置的值。终端录制、滚屏或复制可能保留登录链接，地址栏清理无法撤回这些副本；详见 [Webchat 启动说明](../connect/webchat/README.md#启动)。`--demo` 仍使用内存临时码，不读写实例配置。修改文件或更新源码后需重启 Webchat；Webchat 的 Cookie 在服务重启后失效，但访问码保持。仅本项 UI 凭据变更无需重新生成 broker 配置或重启 broker。
 
 Webchat 经 broker 的本机 ACP v1 受限接口接入唯一 main，使用独立的 `webchat:bernard` 来源，启动器配置可信路由 `delivery: catalog`。普通输入和来源已绑定的后台审阅中，main 的普通中间文字在继续执行时投递，最终原生文本在结算后投递。无需选择模式、另调通知工具或重写。只向下交办时使用工具，允许空正文。中间正文只作具备来源绑定的独立消息，不批准产物或最终动作，不增加配置项。没有外部收件人的 `internal:main` 回合仍可结算已授权的内部动作，但不会把文本或产物发给任意其它渠道。普通回复、后台通知和系统失败说明的正文保存后即完成本渠道交付，不经过 pcon；该状态表示页面可恢复读取，不表示本人已读。输入携带发送方 UUID 作为可选 `request_id`：纯文字既有接口重复编号返回原受理号且不重复执行；图文输入还冻结正文、阅读引用、附件顺序与摘要，完全相同的重试返回原记录，任一项变化则冲突拒绝。既有来源权限继续校验；不带编号的旧客户端行为保持。浏览器只用短请求及双水位游标读取 Webchat 和已有 Web 历史，独立服务重启或页面离线后的消息可补读。阅读较早历史时仍刷新连接健康，恢复后发送按钮重新启用；回到最新后丢弃过期历史响应。main 读流断线错误只关闭对应连接，已受理业务保留。
 
@@ -316,7 +312,7 @@ main 的内部协作也可提出原请求范围内必要的新任务，例如开
 - 普通分支汇报（progress/question/completed/failed/cancelled/notice）在通过 broker 来源与版本核验后确定性直达 `main`；协作分支结果确定性回传主推进者；`peer_request` 由发起方从 `header.peer_domains` 显式指定 `target_domain`，经子实例与上级 broker 双重确定性校验（阻断自循环与协助方级联）后直派目标领域实例。
 - 定时请求（`scheduled`）由 `main` 交办时只允许新建普通本地分支，不续办既有任务也不转派领域实例。
 
-历史 SQLite 中若仍存在旧 `mode=router` 记录，Observer 继续保持只读展示，不迁移或改写历史库。
+历史 SQLite 中若仍存在旧 `mode=router` 记录，不迁移或改写历史库。
 
 `terminate:true` 使用原版 Pi 工具接口在受理后结束，不追加确认尾答。`effect=none` 可据错误修正去向，但不能重写正文或代选执行选项；unknown 先核对持久回执，不盲重投。blocked 保存具体失败原因，不创建空准入批次；受理不等于接收或业务完成。拒绝目标与接受目标均有持久记录，投递失败不重新选路；`team_retry` 只重试尚未受理的失败选路，旧计划及原生接收限制不改变。
 
@@ -344,7 +340,7 @@ tasks 的 `pause_reason` 区分 waiting_reply/manual/interrupted/unknown，`wait
 
 ExecutionContext 使用 `tasks.sqlite` 的 execution_contexts、execution_receipts、execution_tasks、execution_reports 保存确定性关联。接入层建立来源及模式；broker 校验本轮装配回执后写入原生会话/轮次；只有真实 routes 受理记录可建立 receipt，工具正常返回后记录 tool_finished，只有已落库的合法 branch 报告可建立 report 关联。消息动作使用内部 linkMessageTasks 核对已受理计划、真实操作回执和来源 ctx 后关联 execution_tasks，不伪造 routes 请求。字段级更新不整份覆写；上下文不进入模型提示／回执，不提供通用 ctx 工具。routes.context 仍是 Router 对话资料。
 
-执行观察继续使用该上下文链，在 `execution_contexts` 追加 `session_file`、`parent_context_id`、`source_route_id`、`source_message_id`、`run_status`、`ended`、`error`，不新增观察表。Router 每次独立执行记录为内部 `mode=router` 并关联父上下文及来源；Main 沿用原上下文的 `id`、`session_id`、`turn_id`。Router 记录只用于关联，工具授权仍使用原始调用方上下文，不向 Router 传递调用方 token。Router 计划校验尝试直接从本次 Pi 原生会话的 `tada_route` 调用和工具结果只读解析，不另行持久化。开始时间为上下文 `created`，不保证精确模型启动时间或独立执行计时。旧上下文缺少扩展字段时，Observer 显示 Router 执行关联缺口，不影响读取原有请求、消息、任务或交付记录。
+执行关联继续使用该上下文链，在 `execution_contexts` 追加 `session_file`、`parent_context_id`、`source_route_id`、`source_message_id`、`run_status`、`ended`、`error`，不新增独立观察表。Main 沿用原上下文的 `id`、`session_id`、`turn_id`；开始时间为上下文 `created`，不保证精确模型启动时间或独立执行计时。旧上下文缺少扩展字段时不自动回填，也不影响读取原有请求、消息、任务或交付记录。
 
 mem 不再逐请求注入来源编号说明；来源指纹、原生引用、可选 source_ids、知识和修订、检查点及原生工具配对继续保留。固定段与工具排列的模拟请求检查不代表真实缓存命中测量。
 
@@ -527,7 +523,7 @@ node /absolute/Bernard/core/bernard-mem/bin/bernard-mem.mjs stats --root /absolu
 node /absolute/Bernard/core/bernard-mem/bin/bernard-mem.mjs events --root /absolute/shared-memory
 ```
 
-管理方案暂复用 Observer 的知识/笔记/Topic 只读展示，加 export JSON → GUI 编辑器 → save；没有新建编辑页。export 也支持 matter/tool JSON，Markdown 仅限 knowledge；输出必须显式指定文件，已有文件默认拒绝覆盖，需自行选择是否 `--force`。除显式 init 外，独立读取/管理接入不会为缺失库初始化；`--read-only` 或 `BERNARD_MEM_READ_ONLY=true` 禁止写入。doctor 只读检查既有库和随包提示，不证明原生 Hook、账号或模型效果。
+管理方案采用 CLI（export JSON → GUI 编辑器 → save），没有新建独立编辑页。export 也支持 matter/tool JSON，Markdown 仅限 knowledge；输出必须显式指定文件，已有文件默认拒绝覆盖，需自行选择是否 `--force`。除显式 init 外，独立读取/管理接入不会为缺失库初始化；`--read-only` 或 `BERNARD_MEM_READ_ONLY=true` 禁止写入。doctor 只读检查既有库和随包提示，不证明原生 Hook、账号或模型效果。
 
 公共 `prompt` 装配随包 charter 原则与 evolution-policy 完整原文，以及独立 bindings 的公共 API 映射，可输出文本或 manifest/hash/version。`config` 只导出指定文件，不自动改全局配置、不安装 Hook 或登记信任：
 
@@ -544,7 +540,7 @@ node /absolute/Bernard/core/bernard-mem/bin/bernard-mem.mjs config \
 
 Claude 的 MCP JSON 与 hooks settings JSON 分别生成，不能把合并 section 当作单个原生配置直接安装；Codex 输出 TOML section，both 输出 JSON bundle 也不是原生配置；Antigravity 仅导出原生插件目录（包含 `plugin.json`、`mcp_config.json` 与 `hooks.json`，同一目录同时适用于 Antigravity 桌面版、IDE 与 CLI，用户可自行复制或安装到 `~/.gemini/config/plugins/bernard-mem` 或项目 `.agents/plugins/bernard-mem`）。生成的 Hook 命令使用 POSIX shell 引用，其他 shell 须显式适配。由使用者按原生机制合并选定 section、批准 Hook 信任并核验加载；不影响 Bernard 托管适配器现有的内部 Hook 管理。独立 mcp 是 stdio 服务；Codex/Claude hook 读取原生 `snake_case` JSON 并为 SessionStart startup/resume/clear/compact 和 SubagentStart 返回上下文，不假定 PostCompact 输出可注入，加载失败时向 stdout 返回原生 `continue:false` 停机信封；Antigravity hook 读取原生 `camelCase` JSON，以纯 Hook 方式在 `SessionStart` 动态注入 `injectSteps.systemMessage` 并记录 `prompt_emitted`，在 `PreInvocation` 做轻量健康门禁（正常返回 `{}`，失败返回 `injectSteps.errorMessage` 与 `terminationBehavior: "terminate"` 阻断本轮模型调用）。Hook 失败时 exit 0 只表示停机信封交付，不表示成功加载或允许继续，交付失败才非零退出。Pi 加载失败会拦截新输入及工具调用，恢复完整提示后才解除。MCP 连通、Hook 输出、宿主实际注入和模型遵守是不同证据，不能相互代替。
 
-观测是本次公共接入的必要能力：AI 正文读取统计只计 actor=ai 的成功 `body_returned`，与 `metadata_hit`、CLI 默认 actor=human 的查看/导出分开，不证明模型采纳。核心 events 只保存客户端/身份、操作、对象/版本、读取范围、耗时、结果与提示指纹等元数据，不存正文。纯 readonly 不能写观测，工具返回的 `observation.recorded:false` / `reason:read_only` 须展示，不能把无事件说成未读取；Observer catalog 本身纯只读且不写使用事件，亦不是统计或 Hook 状态页面。读取统计只能反映已观测范围，不能当成原生真实模型行为验收。
+观测是本次公共接入的必要能力：AI 正文读取统计只计 actor=ai 的成功 `body_returned`，与 `metadata_hit`、CLI 默认 actor=human 的查看/导出分开，不证明模型采纳。核心 events 只保存客户端/身份、操作、对象/版本、读取范围、耗时、结果与提示指纹等元数据，不存正文。纯 readonly 不能写观测，工具返回的 `observation.recorded:false` / `reason:read_only` 须展示，不能把无事件说成未读取；`@bernard/mem/catalog` 本身纯只读且不写使用事件。读取统计只能反映已观测范围，不能当成原生真实模型行为验收。
 
 broker 托管的 Pi、Codex、Claude Code branch 在正常业务完成后，先核验并保存原业务产物、提交业务完成状态、沿原路径向上级交付，待上级持久接收入口受理后才执行独立记忆复盘。唯一 main 以持久审阅队列受理为界；不等待审阅结束或 Web/IM 最终送达，也不把待路由消息或 notified_revision 当作受理。A2A 来源任务由自有扩展在真实任务工具回执的公开持久化边界确认回传，私有确认能力不进入模型正文或聊天记录；A2A 仍不经 main 外发。独立 Pi worker 宿主同样先返回业务正文，待前台会话文件实际写入匹配的 tada-result 后才启动复盘，只核对本次投递新增的记录，不另读前台完整历史；首次仅执行命令而尚无持久会话、或显式不保存会话时跳过复盘，业务结果仍正常显示。不因其它派单等待容量而压住已完成结果；没有上交确认宿主的纯扩展入口不提前复盘，记忆查询与维护工具不受影响。唯一 main、Router、A2A 角色本身及普通 Codex 插件／独立 CLI 入口不因此新增复盘。
 

@@ -12,13 +12,11 @@
 
 broker 当前通过通用 `ExecutorRegistry` 接入 Pi、按需加载的原生 Codex、Claude Code，以及作为普通执行器接入的领域 Bernard 实例（`bernard:<id>`，`consumesLocalSlot=false` 不占上级本地并发名额）。任务生命周期、团队消息、阶段报告、来源和接收 ACK 归 broker；原生会话引用与 receipt 对公共核心是不透明值。已有执行器／会话绑定不随默认配置改变，无确定接收证据时保留待核对，不能自动重投。
 
-`connect/observer/` 是可选侧载观察台，独立读取任务账本元数据、Pi 原生会话及 Codex/Claude 官方历史接口。监听成功后由单一不可变 endpoint policy 统一启动 URL、bootstrap、generation API/Cookie 路径和严格 Host 校验；Origin 仅形成脱敏诊断分类，不以 advertised authority 精确相等作为准入条件。可选 advertised mapping 仅限显式回环 HTTP authority，不信任转发头，也不增加 WebSocket 或控制入口。浏览器侧安全边界另含回环监听、非简单自定义头、明确 cross-site Fetch Metadata 拒绝、无 CORS 放行、独立 token、SameSite Cookie、generation 路径和只读 API。`flow-catalog.mjs` 提供 Broker / Router / Main 记录与按精确 ID 连接的详情分区，列表只筛选 ID、类型和状态等轻量元数据，不检索正文。Main 原生过程限定在对应单个处理轮次，不以最新 Router 会话补历史；模型处理完成与实际外部交付分别记录。`memory-catalog.mjs` 将 Observer 响应适配到独立 `@bernard/mem/catalog` 只读 API，由公共包统一维护分页、正文分段和布尔 Topic 查询；缺省读实例 `Bernard/memory.sqlite`，可显式选同一共享根，不再由 Observer 自行维护记忆 SQL。
+原独立侧载只读观察台 `connect/observer/` 及 `BERNARD_MAIN_TELEMETRY` 已于 Wave 0 下线移除，不再保留该目录或独立服务。
 
-`connect/webchat/` 是独立 assistant-ui 聊天入口。Node 本机服务负责独立登录、现有 conversation 提交和重连；`catalog.mjs` 只读 Web 来源的用户输入和 main 已批准正文，双水位游标恢复晚到回复。输入沿用发送方 UUID，broker 仅增加编号幂等及会话读流断开容错，不改变唯一 main、Router 或任务调度。前端固定依赖由根 npm workspace 安装，构建到源码 `.build/webchat/`；启动与 Observer 分开，不修改原版 Connect，也不改变其外部交付状态。
+`connect/webchat/` 是独立 assistant-ui 聊天入口。Node 本机服务负责独立登录、现有 conversation 提交和重连；`catalog.mjs` 只读 Web 来源的用户输入和 main 已批准正文，双水位游标恢复晚到回复。输入沿用发送方 UUID，broker 仅增加编号幂等及会话读流断开容错，不改变唯一 main 或任务调度。前端固定依赖由根 npm workspace 安装，构建到源码 `.build/webchat/`；不修改原版 Connect，也不改变其外部交付状态。
 
-执行关联复用 `ExecutionContext`：现有 `execution_contexts` 追加 `session_file`、`parent_context_id`、`source_route_id`、`source_message_id`、`run_status`、`ended`、`error`。Router 以内部 `mode=router` 记录独立执行并关联父上下文和来源；Main 复用原上下文的 `id`、`session_id`、`turn_id`。授权仍依据原始调用方上下文，不向 Router 传递调用方 token。Router 校验尝试由对应 Pi 会话的 `tada_route` 调用及结果只读解析，不落新表；开始时间使用上下文 `created`，不是精确模型启动计时。旧字段或关联缺失会明确提示 Router 执行缺口，其他原有业务信息仍可读取。Observer 不建表、不迁移或回填；不读取、迁移或删除此前试验性观察表，不保留其兼容入口。
-
-观察台列表及分区每页 20 项、原生过程每页 30 条、预览最多 600 字符，正文按需最多 16000 字符；Broker / Router / Main 单项正文替换且只手动刷新，分支过程最多同时展开 3 项。它不参与 broker 的任务、路由或交付，不写记忆，不提供控制入口，也不修改原版 Connect Web。更新 UI 仅需重启 Observer；新增运行关联须使用者自行更新并重启 Bernard 后开始记录，当前工作不部署或重启实际实例。功能边界和启动命令见其 README。
+执行关联复用 `ExecutionContext`：现有 `execution_contexts` 追加 `session_file`、`parent_context_id`、`source_route_id`、`source_message_id`、`run_status`、`ended`、`error`。Main 复用原上下文的 `id`、`session_id`、`turn_id`；开始时间使用上下文 `created`，不是精确模型启动计时。旧记录不自动回填，其他原有业务信息仍可正常读取。
 
 无生产入口的旧 `runtime/branch-replies.ts` 答复队列及 main／执行器配套接口已删除，内部答复统一使用 `team_deliveries → acceptDelivery`。已迁移投递的原生接收证据仍可核对，不恢复旧队列或发送流程。
 
@@ -50,7 +48,7 @@ Pi 通过 `config/agents.json` 分配 branch Skill/MCP；Codex/Claude 业务保�
 
 `core/bernard-mem/` 通过 Git submodule 引用独立 Bernard-mem 仓库，使用相对地址 `../Bernard-mem.git`，不绑定本机目录。递归克隆或初始化子模块前，对应子模块提交须已发布；普通父仓库 `git archive` 不含子模块内容，须在源码分发中显式带上物化源码。安装器先校验子模块再 `build:memory`；清理不删除子模块源码和实例状态。
 
-公共库中的事项记忆与 broker `tasks.sqlite` 任务台账分离；工具资产实际保存 files（含 Skill 辅文件），DB 保存版本、文件指纹及索引，不自动运行资产。`stats` 的 AI 正文读取仅计 `body_returned`，与 `metadata_hit`、人类读取/导出分开，不证明模型采纳。`events` 只保存操作、身份/客户端、对象/版本、范围、耗时和结果等元数据，不保存正文；纯只读不能写事件，须明确观测缺口。共同 charter 原则与 evolution-policy 原文保留，bindings 独立映射 API；MCP 可用与 Hook 实际注入/模型遵守分别核验。管理暂复用 Observer 只读展示及 CLI export JSON → GUI 编辑器 → save，不新增页面、向量服务、常驻记忆进程或内核 LLM。
+公共库中的事项记忆与 broker `tasks.sqlite` 任务台账分离；工具资产实际保存 files（含 Skill 辅文件），DB 保存版本、文件指纹及索引，不自动运行资产。`stats` 的 AI 正文读取仅计 `body_returned`，与 `metadata_hit`、人类读取/导出分开，不证明模型采纳。`events` 只保存操作、身份/客户端、对象/版本、范围、耗时和结果等元数据，不保存正文；纯只读不能写事件，须明确观测缺口。共同 charter 原则与 evolution-policy 原文保留，bindings 独立映射 API；MCP 可用与 Hook 实际注入/模型遵守分别核验。管理通过 CLI export JSON → GUI 编辑器 → save 完成，不新增页面、向量服务、常驻记忆进程或内核 LLM。
 
 本轮原生协议及合成集成验证使用未修改的 Codex 0.150.1、隔离 HOME/CODEX_HOME 和本机 Responses 服务，未调用真实模型／账号或部署实例。详细配置、接收不确定边界与复盘范围见 [部署说明](DEPLOYMENT.md)。
 

@@ -1,6 +1,6 @@
 # Bernard Webchat
 
-基于 assistant-ui 的独立本机聊天页，首版只有消息流、历史读取和聊天框。唯一 main、Router、branch 与任务调度沿用 Bernard；Observer 保持原来的只读组件。
+基于 assistant-ui 的独立本机聊天页，提供消息流、历史读取、文档工作区与 Agent 状态面板。唯一 main、branch 与任务调度沿用 Bernard（原独立 Observer 已下线移除）。
 
 ## 启动
 
@@ -21,7 +21,7 @@ npm run webchat -- --demo
 
 浏览器会先从地址栏移除 fragment，再通过同源登录换取 HttpOnly、SameSite=Strict Cookie；会话最长一天有效，Webchat 重启后须用同一访问码重新登录。终端滚屏、录制和复制仍可能保留该链接；清理地址栏不会撤回这些副本，请勿分享。`--demo` 保持临时码，不读写实例配置。独立 CLI 的 Ctrl+C 只停止 Webchat。
 
-访问码只取 `config/.env` 的该变量，不读取进程环境变量或旧运行时 ingress 字段，不与 Observer 或原版 Web 的 `BERNARD_WEB_TOKEN` 共用。`start.sh --with-ui` 与独立 CLI 使用相同运行根和读取逻辑，启动器不把访问码传给模型进程；程序化调用非 demo 服务须显式提供 token。旧版 `config/webchat.json` 不再读取，需要沿用旧码时由本人填入 `BERNARD_WEBCHAT_TOKEN`。修改该变量后仅需重启 Webchat，旧 Cookie 也会失效。
+访问码只取 `config/.env` 的该变量，不读取进程环境变量或旧运行时 ingress 字段，不与原版 Web 的 `BERNARD_WEB_TOKEN` 共用。`start.sh --with-ui` 与独立 CLI 使用相同运行根和读取逻辑，启动器不把访问码传给模型进程；程序化调用非 demo 服务须显式提供 token。旧版 `config/webchat.json` 不再读取，需要沿用旧码时由本人填入 `BERNARD_WEBCHAT_TOKEN`。修改该变量后仅需重启 Webchat，旧 Cookie 也会失效。
 
 带 `#token` 的启动地址会先自动登录，再查询会话和消息；初次没有 Cookie 时只显示正常连接表单，错误访问码、登录过期和服务不可达分别提示。合成预览同样依赖启动进程持续运行，进程停止后旧地址不可用。
 

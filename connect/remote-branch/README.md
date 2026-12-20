@@ -4,7 +4,7 @@ Allows a Bernard instance (**A**) — or any compatible MCP client — to dispat
 
 ## Architecture
 
-- **A side (`lib/remote-branch-executor.mjs`)**: Registers `remote:<runnerId>:<executor>` via `ExecutorRegistry` (`consumesLocalSlot: false`, no `specialist` so Observer stays clean), configured via optional `config/remote-runners.json` (projected to `.bernard/agent/remote-runners.json`). Supports Phase 2 running `steer` (`acceptDelivery` / `inspectDelivery` / `ackDelivery` with `team_deliveries` receipts) and cross-revision same-session `resume` with permission continuity validation.
+- **A side (`lib/remote-branch-executor.mjs`)**: Registers `remote:<runnerId>:<executor>` via `ExecutorRegistry` (`consumesLocalSlot: false`, no `specialist`), configured via optional `config/remote-runners.json` (projected to `.bernard/agent/remote-runners.json`). Supports Phase 2 running `steer` (`acceptDelivery` / `inspectDelivery` / `ackDelivery` with `team_deliveries` receipts) and cross-revision same-session `resume` with permission continuity validation.
 - **B side (`bin/remote-runner.mjs` + `lib/runner-server.mjs` + `lib/codex-driver.mjs` + `lib/agy-driver.mjs` + `lib/artifacts.mjs` + `lib/runner-store.mjs`)**: Standalone Node HTTP server with `timingSafeEqual` token auth, SQLite ledger (`runs`, `events`, `interactions`, `artifacts`, `deliveries`), per-workspace concurrency lock, 3/5/3 loop & outbound guardrails, native approval/input/elicitation/plan forwarding, chunked SHA-256 Markdown/HTML artifact transfer, running `remote_steer` + `remote_inspect_delivery` deterministic delivery ACK, and cross-revision same-session `remote_resume` (reusing original `session_id` and `workspace_dir` with permission continuity enforcement).
 
 ## Phase 2 Protocol Capabilities

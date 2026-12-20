@@ -1,5 +1,7 @@
 # Bernard
 
+**中文** | [English](README.en.md)
+
 基于原版 Pi 与多执行器协作体系的单入口长期私人助理。
 
 `Bernard` 将长期对话、事项派单、跨工具/跨设备执行、共享长期记忆（`Bernard-mem`）、内置 Webchat 与 13 种 IM 渠道整合到一个统一控制面之下：用户只需与唯一的 `main` 持续交流，由 `main` 结合长期记忆理解目标、委派并协调多个后台执行分支，并将各类原生审批、追问与方案确认统一收敛后再按风险分级处理。
@@ -28,8 +30,8 @@
                                           v
 +---------------------------------------------------------------------------------+
 |                         Deterministic Broker (core/agent)                       |
-|  - Unique `main` (long-lived session, custom assistant compaction, chat history) |
-|  - Admission control, frozen ExecutionContext snapshots, tasks.sqlite ledger    |
+|  - Unique `main` (long-lived session, BRIEF.md compaction, configurable steer)  |
+|  - Admission control, frozen ExecutionContext, short IDs (t_/w_/i_), SQLite     |
 |  - Unified `team_deliveries` queue with delivery ACK & native interaction gate  |
 |  - Artifact store (Markdown / HTML) & transactional publication with replies    |
 +-----------------------------------------+---------------------------------------+
@@ -42,7 +44,8 @@
   - codex-cli             - pi-subagents-sdk - bernard:<id>        - remote:<id>:<exec>
   - claude-code             (heap & image      (Unix socket,         (LAN HTTP long-poll,
   - antigravity-cli (agy)    budgets)           own main/config,      macOS/Linux/Windows,
-  (isolated .bernard/home)                      no local slot cost)   steer/resume/artifacts)
+  (isolated .bernard/home,                      no local slot cost)   steer/resume/status/
+   live runtime context)                                              review/runtime_policy)
           |                   |                       |                   |
           +-------------------+-----------+-----------+-------------------+
                                           |
@@ -58,16 +61,18 @@
 ### 3. 核心子系统
 
 - **唯一 `main` 与确定性 `broker`**：
-  - `main` 是所有面向人类输出的唯一决策者（隐藏内部工具回执与思考内容），具备自定义助理上下文压缩与尾段折叠、同渠道滚动追加输入（`main steer`）、追加通知队列、只读聊天历史查询（`bernard_chat_history`）以及只读配置诊断（`bernard_config`）。
+  - `main` 是所有面向人类输出的唯一决策者（隐藏内部工具回执与思考内容），具备自定义助理上下文压缩与尾段折叠、由压缩自动提炼并支持人工编辑的常驻对齐备忘（`Bernard/BRIEF.md`，2,000 字上限与 CAS 并发保护，仅作低于当前指令与 `SOUL.md`/`USER.md` 的参考，不授予新权限）、可配置滚动时间窗口的同渠道追加输入（`main steer`，`BERNARD_MAIN_STEER_WINDOW` 支持 `off` / `always` / 正整数秒）、追加通知队列、只读聊天历史查询（`bernard_chat_history`）以及只读配置诊断（`bernard_config`）。
   - `main` 通过 `tada_tasks` 与 `bernard_main_actions` 显式派单与协作；`broker` 确定性同步校验策略并落账（`branch_admission_ops` / `branch_admission_batches`），无副作用拒绝以 `effect: "none"` 当轮返回给 `main` 修正。
+  - **紧凑短 ID 体系**：新建任务（`t_xxxxxxxx`）、远端作业（`w_xxxxxxxx`）与原生交互（`i_xxxxxxxx`）统一使用 8 位 Crockford Base32 短 ID，减少上下文占用并零迁移兼容历史 36 位 UUID。
   - 普通分支回报直达 `main` 审阅；跨领域协作（`peer_request`）由发起方显式指定 `target_domain` 经上级 `broker` 双重校验转发，下级实例之间禁止直连。
 - **多执行器分支体系（`ExecutorRegistry`）**：
   - `pi-subagents-sdk`：独立 Node 子进程承载原版 Subagents SDK，受 `config/pi-branch.json` 堆内存（`heap_mb`）与图片预算（`image_budget`）约束。
   - `codex-cli`：基于原版 `codex app-server --stdio`，强制使用实例私有 `CODEX_HOME`（`.bernard/home/.codex`）。
   - `claude-code`：基于官方 `@anthropic-ai/claude-agent-sdk`，强制使用实例私有 `CLAUDE_CONFIG_DIR`（`.bernard/home/.claude`）。
-  - `antigravity-cli`（别名 `agy`）：基于原版 `agy acp --disable-telemetry`，强制使用实例私有 `.bernard/home/.gemini`。
+  - `antigravity-cli`（别名 `agy`）：基于原版 `agy acp --disable-telemetry`，强制使用实例私有 `.bernard/home/.gemini`；任务完成后的只读记忆复盘采用原生标准 ACP `session/fork`（需 `agy >= 1.5.23`），在独立只读复盘宿主中继承完整执行上下文而不污染原业务会话。
+  - **分支运行事实与静态上下文注入**：本地与远端分支在业务执行时自动注入宿主实时探测的运行事实（执行器、任务 ID/版本、OS/架构/Shell/Node、工作目录、已冻结模型/推理与权限模式、隔离目录），并支持配置可选的执行器静态上下文文件（`context_file`，≤ 16 KiB）与远端宿主机环境描述（`environment_file` ≤ 32 KiB、`environment_summary` 经握手暴露给 `main`）；仅用于业务回合，不进入只读复盘且不授予额外权限。
   - **领域 Bernard 实例（`bernard:<id>`）**：通过 `config/branch-instances.json` + 同机 Unix socket + `BERNARD_UPSTREAM_TOKEN` 接入，不占上级本地并发名额（`consumesLocalSlot = false`），在独立模型与能力边界内复用持久领域 `main` 会话。
-  - **Remote Branch（`remote:<runnerId>:<executor>`）**：通过 `connect/remote-branch` 在局域网其他机器（macOS / Linux / Windows）上运行轻量无状态 Runner，托管裸 `codex-cli` 或 `antigravity-cli`，支持运行中 `steer`、跨版本同会话 `resume`、SHA-256 产物回传、原生交互转发与可选只读 `Bernard-mem` 代理。同时提供零运行时依赖的独立 MCP 服务包 [`connect/remote-branch-mcp`](connect/remote-branch-mcp/README.md)，供任意 MCP 客户端直接复用。
+  - **Remote Branch（`remote:<runnerId>:<executor>`）**：通过 `connect/remote-branch` 在局域网其他机器（macOS / Linux / Windows）上运行轻量无状态 Runner，托管裸 `codex-cli` 或 `antigravity-cli`（远端 `.gemini` 始终隔离，支持 `allowSharedOsKeyring: true` 仅复用宿主 OS 登录态）。支持运行中 `steer`、跨版本同会话 `resume`（兼容未建立原生会话即终止的任务）、核心分支状态与等待回复协议（`bernard_branch_status` / `waiting_reply`）、完成后的独立只读记忆复盘（`remote_review`，`agy` 同样使用 ACP `session/fork`）、Runner 侧模型/思考等级默认值与白名单回落策略（`runtime_policy`）、SHA-256 产物回传、原生交互转发以及可选只读 `Bernard-mem` 代理与版本化工具缓存。同时提供零运行时依赖的独立 MCP 服务包 [`connect/remote-branch-mcp`](connect/remote-branch-mcp/README.md)，供任意 MCP 客户端直接复用。
 - **共享长期记忆（`Bernard-mem`）**：
   - 独立子模块 `core/bernard-mem/`（`@bernard/mem`），以单一 `memory.sqlite` 维护 `knowledge` / `notebook`、`matter` 与 `tool` 资产，支持多 AI 客户端共享同一绝对记忆根（`BERNARD_MEM_MEMORY_ROOT`）。
   - **读写分层**：仅 `main`（及领域 Bernard `main`）持有记忆写入与整理权；本地与远端执行分支以一等**只读模式**按需检索记忆，并在汇报末尾提交已验证的知识或工具候选，由 `main` 统一审阅入库。
@@ -156,6 +161,7 @@ cd /absolute/run-directory
 - `BERNARD_API`：支持 `openai-responses`、`openai-completions`、`anthropic-messages`、`google-generative-ai`、`google-interactions`
 - 也支持使用 Pi 内置 OAuth provider：设置 `BERNARD_PROVIDER=google-ai-ultra`（或 `BERNARD_MAIN_PROVIDER=google-ai-ultra`），并通过 `start.sh --native pi -- auth login google-ai-ultra` 登录（运行中也可在已认证会话发送 `/login-google` 续签）
 - `BERNARD_MAIN_*` 留空时继承公共配置；Pi branch 的模型连接、堆内存与图片预算在首次准备后由 `config/pi-branch.json` 独立维护
+- `BERNARD_MAIN_STEER_WINDOW`：可选，控制 `main` 运行中同渠道滚动追加输入（`steer`）的时间窗口，支持 `off`（禁用）、`always`（当前回合未封口前不限时追加）或正整数秒数（默认 `20`）
 - `BERNARD_LLM_PROXY`：可选，供 Pi LLM/OAuth 请求通过 Node 原生 `NODE_USE_ENV_PROXY=1` 走外部 HTTP/HTTPS 代理，留空直连
 - `BERNARD_MEM_MEMORY_ROOT`：可选，指定跨客户端共享的绝对记忆目录；留空默认使用当前实例的 `Bernard/`
 - `BERNARD_INSTANCE_NAME`：可选显示名（默认 `Hybrid Super Agent`），仅作启动摘要、Webchat 标题与实例事实展示，不改变品牌与路由身份
@@ -183,19 +189,19 @@ cd /absolute/run-directory
 
 | 路径 | 职责与说明 |
 | --- | --- |
-| `config/.env` | 主模型、`MAIN` 覆盖、代理、记忆根、端口/Token、实例显示名与末尾 IM 配置 |
+| `config/.env` | 主模型、`MAIN` 覆盖、`steer` 窗口、代理、记忆根、端口/Token、实例显示名与末尾 IM 配置 |
 | `config/pi-branch.json` | Pi branch 独立模型连接、堆内存上限（`heap_mb`）与图片预算（`image_budget`） |
 | `config/agents.json` & `config/mcp.json` | Pi `main` / `branch` 的 Skills 目录（默认可放 `config/skills/`）与 MCP 服务分配 |
 | `config/execution-policy.json` | 分支执行器持久策略：`default_executor` 与 `allowed_branch_executors` |
-| `config/native-executors.json` | `codex-cli`、`claude-code`、`antigravity-cli` 原生选项、权限预授权与 Codex/agy 代理 |
+| `config/native-executors.json` | `codex-cli`、`claude-code`、`antigravity-cli` 原生选项、权限预授权、Codex/agy 代理与可选执行器静态上下文（`context_file`） |
 | `config/model-profiles.json` | 无继承、无凭据的只读 Runtime Profile 目录（`version` / `defaults` / `profiles`） |
 | `config/branch-instances.json` | 同机下级领域 Bernard 实例（`bernard:<id>`）Unix socket、鉴权变量与职责声明 |
-| `config/remote-runners.json` | 局域网 Remote Branch Runner（`remote:<id>:<exec>`）接入配置与可选 `memory_read` 开关 |
+| `config/remote-runners.json` | 局域网 Remote Branch Runner（`remote:<id>:<exec>`）接入配置与可选 `memory_read` / `review` 开关 |
 | `config/profiles/<名称>/` | 可选配置预设目录，配合 `start.sh --profile` 与会话内 `/profile` 切换 |
-| `Bernard/SOUL.md` & `USER.md` & `ENVIRONMENT.md` | 自由 Markdown 助理身份/风格、用户偏好（下一轮 `main` 生效）与自动检测的环境说明 |
+| `Bernard/SOUL.md`、`USER.md`、`ENVIRONMENT.md` 与 `BRIEF.md` | 自由 Markdown 助理身份/风格、用户偏好（下一轮 `main` 生效）、自动检测的环境说明，以及由上下文压缩自动提炼、亦可人工编辑的常驻对齐备忘（`BRIEF.md`） |
 | `Bernard/memory.sqlite` | 默认共享记忆库（当 `BERNARD_MEM_MEMORY_ROOT` 未另行指定时） |
 | `.bernard/` | 启动器自动生成的投影配置、私有原生 HOME（`.bernard/home/`）、会话、任务账本与日志 |
-| `branch/yyyyMMdd/<短UUID>/` | 新任务默认工作目录（显式指定项目目录及续办任务不搬迁） |
+| `branch/yyyyMMdd/<任务短ID>/` | 新任务默认工作目录（如 `t_xxxxxxxx`；显式指定项目目录及已有/续办任务不搬迁） |
 
 ### 6. 原生执行器、多实例与 Remote Branch
 
@@ -217,7 +223,7 @@ cd /absolute/run-directory
   - 下级实例目录以 `start.sh --branch-only` 启动（仅运行核心 `broker`，需配置 `BERNARD_UPSTREAM_TOKEN`）；
   - 上级实例在 `config/branch-instances.json` 声明接入信息；标记 `autostart: true` 的下级实例会在上级启动时自动复用或拉起（加 `--no-branches` 可跳过）。
 - **跨设备 Remote Branch**：
-  - 在目标局域网机器（macOS / Linux / Windows）启动轻量 Runner，并在主实例配置 `config/remote-runners.json`；完整步骤见 [Remote Branch 说明](connect/remote-branch/README.md)。
+  - 在目标局域网机器（macOS / Linux / Windows）启动轻量 Runner，并在主实例配置 `config/remote-runners.json`；Runner 侧支持 `runtime_policy`（模型/思考等级默认值与白名单回落）、`environment_file` / `environment_summary`（向分支与 `main` 暴露宿主机环境）、`context_file` 以及 `allowSharedOsKeyring`（保持 `.gemini` 隔离的同时仅复用 OS 登录态）。完整步骤见 [Remote Branch 说明](connect/remote-branch/README.md)。
   - 如需在其他 MCP 客户端（Claude Code / Codex / Antigravity / Cursor）直接驱动 Remote Runner，见 [`@bernard/remote-branch-mcp`](connect/remote-branch-mcp/README.md)。
 
 ### 7. 常用命令速查

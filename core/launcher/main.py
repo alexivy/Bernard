@@ -52,7 +52,7 @@ PROFILE_FORBIDDEN_ENV_KEYS = frozenset({
 PROFILE_FORBIDDEN_ENV_PREFIXES = ('BERNARD_FEISHU_', 'BERNARD_IM_')
 PROFILE_JSON_OVERLAYS = frozenset({
     'execution-policy.json', 'pi-branch.json', 'model-profiles.json',
-    'native-executors.json', 'agents.json', 'mcp.json', 'branch-instances.json', 'remote-runners.json',
+    'native-executors.json', 'agents.json', 'mcp.json', 'branch-instances.json', 'remote-runners.json', 'a2a-server.json',
 })
 PROFILE_NATIVE_TARGETS = {
     'codex/config.toml': ('.codex', 'config.toml'),
@@ -663,7 +663,24 @@ def positive(values, key, default, maximum=None):
 
 MODEL_ROLES = ('MAIN', 'BRANCH')
 MODEL_APIS = ('openai-responses', 'openai-completions', 'anthropic-messages', 'google-generative-ai', 'google-interactions')
-BUILTIN_OAUTH_PROVIDERS = {'google-ai-ultra': {'api': 'google-interactions'}}
+BUILTIN_OAUTH_PROVIDERS = {
+    'google-ai-ultra': {
+        'api': 'google-interactions',
+        'contextWindow': 1048576,
+        'maxTokens': 65536,
+        'thinkingLevelMap': {
+            'off': None, 'minimal': 'minimal', 'low': 'low', 'medium': 'medium',
+            'high': 'high', 'xhigh': 'xhigh', 'max': None,
+        },
+        'inputLimits': {
+            'maxRequestBytes': 104857600,
+            'images': {
+                'maxPerRequest': 3600,
+                'resize': {'maxWidth': 2000, 'maxHeight': 2000, 'maxBytes': 4718592, 'jpegQuality': 80},
+            },
+        },
+    }
+}
 MODEL_DEFAULTS = {'PROVIDER': '', 'BASE_URL': '', 'MODEL': '', 'API_KEY': '', 'API': 'openai-responses',
                   'THINKING': 'low', 'CONTEXT_WINDOW': '128000', 'MAX_OUTPUT_TOKENS': '16384'}
 # Pi branch settings live in config/pi-branch.json; .env holds no BRANCH keys.
@@ -682,6 +699,71 @@ def normalize_provider_value(value):
 def role_provider(role, model):
     provider = model.get('PROVIDER', '')
     return provider if provider in BUILTIN_OAUTH_PROVIDERS else ('bernard' if role == 'main' else 'bernard-' + role)
+
+
+def installed_builtin_oauth_models(source, provider):
+    catalog = source / 'node_modules/@earendil-works/pi-ai/dist/providers/data' / (provider + '.json')
+    if not catalog.is_file():
+        return None
+    try:
+        data = json.loads(catalog.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return None
+    ids = set()
+    if isinstance(data, dict):
+        for group in data.values():
+            if isinstance(group, dict):
+                for entry in group.values():
+                    if isinstance(entry, dict) and isinstance(entry.get('id'), str):
+                        ids.add(entry['id'])
+    return ids
+
+
+def build_pi_models_config(source, models, providers):
+    config = {}
+    builtin_catalogs = {}
+    for role, model in models.items():
+        provider = providers[role]
+        builtin_provider = model.get('PROVIDER', '')
+        if not builtin_provider:
+            config[provider] = {
+                'baseUrl': model['BASE_URL'],
+                'apiKey': '$BERNARD_' + role.upper() + '_MODEL_API_KEY',
+                'api': model['API'],
+                **({'authHeader': True} if model['API'] == 'google-interactions' else {}),
+                'models': [{'id': model['MODEL'], 'name': model['MODEL'], 'reasoning': True,
+                            'input': ['text', 'image'], 'contextWindow': positive(model, 'CONTEXT_WINDOW', 128000),
+                            'maxTokens': positive(model, 'MAX_OUTPUT_TOKENS', 16384),
+                            **({'compat': {'supportsDeveloperRole': False}}
+                               if model['API'] == 'openai-responses' and urlsplit(model['BASE_URL']).hostname == 'api.deepseek.com' else {}),
+                            'cost': {'input': 0, 'output': 0, 'cacheRead': 0, 'cacheWrite': 0}}],
+            }
+            continue
+        if builtin_provider not in builtin_catalogs:
+            builtin_catalogs[builtin_provider] = installed_builtin_oauth_models(source, builtin_provider)
+        catalog_ids = builtin_catalogs[builtin_provider]
+        if catalog_ids is None or model['MODEL'] in catalog_ids:
+            continue
+        spec = BUILTIN_OAUTH_PROVIDERS[builtin_provider]
+        bucket = config.setdefault(provider, {'models': []})
+        if any(entry['id'] == model['MODEL'] for entry in bucket['models']):
+            continue
+        entry = {
+            'id': model['MODEL'],
+            'name': model['MODEL'],
+            'api': spec['api'],
+            'reasoning': True,
+            'input': ['text', 'image'],
+            'contextWindow': spec['contextWindow'],
+            'maxTokens': spec['maxTokens'],
+            'cost': {'input': 0, 'output': 0, 'cacheRead': 0, 'cacheWrite': 0},
+        }
+        if 'thinkingLevelMap' in spec:
+            entry['thinkingLevelMap'] = spec['thinkingLevelMap']
+        if 'inputLimits' in spec:
+            entry['inputLimits'] = spec['inputLimits']
+        bucket['models'].append(entry)
+    return {'providers': config}
 
 
 def validate_llm_proxy_url(proxy):
@@ -924,7 +1006,7 @@ def validate(values, branch=None, *, branch_only=False):
     ports = [positive(values, key, default, 65535) for key, default in (
         ('BERNARD_WEB_PORT', 9820), ('BERNARD_BRIDGE_PORT', 9810))] + list(ui_ports(values).values())
     if len(set(ports)) != len(ports):
-        raise ValueError('Web、bridge、Observer 与 Webchat 端口不能相同')
+        raise ValueError('Web、bridge 与 Webchat 端口不能相同')
     positive(values, 'BERNARD_MAX_ACTIVE_BRANCHES', 3)
     main_context_ratios(values)
     main_steer_window(values)
@@ -1045,6 +1127,84 @@ def branch_instances_config(root, profile=None):
             entry['run_root'] = run_root
         normalized.append(entry)
     return {'instances': normalized}
+
+
+A2A_PEER_ID = re.compile(r'^[A-Za-z0-9._-]{1,64}$')
+
+
+def a2a_server_config(root, values=None, profile=None):
+    """Validate optional config/a2a-server.json describing the inbound A2A server gateway."""
+    filename = profile_config_path(root, 'a2a-server.json', profile)
+    if filename.parent.is_symlink():
+        raise ValueError('config/a2a-server.json 父目录不能是符号链接')
+    default_cfg = {'enabled': False, 'host': '127.0.0.1', 'port': 9845, 'sync_wait_ms': 30000, 'peers': [], 'agent_card': {}}
+    if not filename.exists() and not filename.is_symlink():
+        return default_cfg
+    if filename.is_symlink() or not filename.is_file() or filename.stat().st_size > 262144:
+        raise ValueError('config/a2a-server.json 必须是至多256KiB的普通文件')
+    try:
+        data = json.loads(filename.read_text(encoding='utf-8'))
+    except ValueError:
+        raise ValueError('config/a2a-server.json 不是有效 JSON') from None
+    allowed_root = {'enabled', 'host', 'port', 'sync_wait_ms', 'peers', 'agent_card'}
+    if not isinstance(data, dict) or set(data) - allowed_root:
+        raise ValueError('config/a2a-server.json 含未知字段或格式无效')
+    enabled = data.get('enabled', False)
+    if not isinstance(enabled, bool):
+        raise ValueError('config/a2a-server.json 的 enabled 必须为布尔值')
+    host = data.get('host', '127.0.0.1')
+    if not isinstance(host, str) or not host.strip() or len(host) > 128:
+        raise ValueError('config/a2a-server.json 的 host 无效')
+    port = data.get('port', 9845)
+    if type(port) is not int or not 1 <= port <= 65535:
+        raise ValueError('config/a2a-server.json 的 port 须为 1..65535 整数')
+    sync_wait_ms = data.get('sync_wait_ms', 30000)
+    if type(sync_wait_ms) is not int or not 0 <= sync_wait_ms <= 300000:
+        raise ValueError('config/a2a-server.json 的 sync_wait_ms 须为 0..300000 整数')
+    agent_card = data.get('agent_card', {})
+    if not isinstance(agent_card, dict):
+        raise ValueError('config/a2a-server.json 的 agent_card 必须为对象')
+    raw_peers = data.get('peers', [])
+    if not isinstance(raw_peers, list) or len(raw_peers) > 64:
+        raise ValueError('config/a2a-server.json 的 peers 须为至多 64 项的数组')
+    if enabled and not raw_peers:
+        raise ValueError('config/a2a-server.json 启用时至少需要配置 1 个 peer')
+    seen_ids, peers = set(), []
+    env_lookup = {**os.environ, **(values or {})}
+    for idx, item in enumerate(raw_peers):
+        if not isinstance(item, dict) or set(item) - {'id', 'name', 'token', 'token_env'}:
+            raise ValueError(f'config/a2a-server.json peers[{idx}] 含未知字段')
+        peer_id = item.get('id')
+        if not isinstance(peer_id, str) or not A2A_PEER_ID.fullmatch(peer_id) or peer_id in seen_ids:
+            raise ValueError(f'config/a2a-server.json peers[{idx}].id 无效或重复')
+        seen_ids.add(peer_id)
+        peer_name = item.get('name', peer_id)
+        if not isinstance(peer_name, str) or not peer_name.strip() or len(peer_name) > 120:
+            raise ValueError(f'config/a2a-server.json peers[{idx}].name 无效')
+        token = item.get('token')
+        token_env = item.get('token_env')
+        resolved_token = ''
+        if isinstance(token, str) and token.strip():
+            resolved_token = token.strip()
+        elif isinstance(token_env, str) and token_env.strip():
+            if not BRANCH_INSTANCE_ENV.fullmatch(token_env.strip()):
+                raise ValueError(f'config/a2a-server.json peers[{idx}].token_env 格式无效')
+            resolved_token = str(env_lookup.get(token_env.strip(), '')).strip()
+            if enabled and not resolved_token:
+                raise ValueError(f'config/a2a-server.json peers[{idx}] 缺少环境变量 {token_env.strip()}')
+        elif enabled:
+            raise ValueError(f'config/a2a-server.json peers[{idx}] 必须提供 token 或 token_env')
+        if enabled and len(resolved_token) < 16:
+            raise ValueError(f'config/a2a-server.json peers[{idx}] 的 Bearer token 长度至少 16 位')
+        peers.append({'id': peer_id, 'name': peer_name.strip(), 'token': resolved_token})
+    return {
+        'enabled': enabled,
+        'host': host.strip(),
+        'port': port,
+        'sync_wait_ms': sync_wait_ms,
+        'agent_card': agent_card,
+        'peers': peers,
+    }
 
 
 REMOTE_EXECUTOR_TYPES = frozenset({'codex-cli', 'claude-code', 'antigravity-cli', 'pi-subagents-sdk'})
@@ -1443,7 +1603,7 @@ def native_environment(root, values, executor, source=SOURCE, profile=None):
     env.update(CODEX_HOME=str(profiles['codex']), CLAUDE_CONFIG_DIR=str(profiles['claude']),
                XDG_CONFIG_HOME=str(home / '.config'), XDG_CACHE_HOME=str(home / '.cache'),
                XDG_DATA_HOME=str(home / '.local/share'), XDG_STATE_HOME=str(home / '.local/state'))
-    for name in ('BERNARD_MAIN_HISTORY_TOKEN', 'BERNARD_MAIN_INGRESS_TOKEN', 'BERNARD_UPSTREAM_TOKEN', 'TADA_MAIN_MODEL', 'TADA_WORKER_MODEL',
+    for name in ('BERNARD_MAIN_HISTORY_TOKEN', 'BERNARD_MAIN_INGRESS_TOKEN', 'BERNARD_A2A_INGRESS_TOKEN', 'BERNARD_UPSTREAM_TOKEN', 'TADA_MAIN_MODEL', 'TADA_WORKER_MODEL',
                  'PI_CODING_AGENT_DIR', 'PI_CODING_AGENT_SESSION_DIR'):
         env.pop(name, None)
     for item in branch_instances_config(root)['instances']:
@@ -1877,6 +2037,7 @@ def environment(root, values, source=SOURCE, branch=None, profile=None, projecte
     else:
         env.pop('BERNARD_AGY_EXECUTABLE', None)
     env.pop('BERNARD_MAIN_INGRESS_TOKEN', None)
+    env.pop('BERNARD_A2A_INGRESS_TOKEN', None)
     for token, _, _ in UI_SERVICES.values():
         env.pop(token, None)  # UI access codes stay in config/.env, never in model processes.
     shared_memory = values.get('BERNARD_MEM_MEMORY_ROOT', '').strip() or os.environ.get('BERNARD_MEM_MEMORY_ROOT', '').strip() or str(local(root, 'Bernard'))
@@ -1981,7 +2142,7 @@ def instance_documents(root, source=SOURCE, mode='auto'):
     migrate_config(root)
     memory_directory(root)
     local(root, 'config', 'skills').mkdir(parents=True, exist_ok=True, mode=0o700)
-    for name in ('agents', 'mcp', 'execution-policy', 'native-executors', 'model-profiles', 'branch-instances'):
+    for name in ('agents', 'mcp', 'execution-policy', 'native-executors', 'model-profiles', 'branch-instances', 'a2a-server'):
         target = local(root, 'config', name + '.json')
         if not target.exists():
             with target.open('x', encoding='utf-8') as output:
@@ -2184,17 +2345,7 @@ def prepare(root, values, source=SOURCE, *, branch_only=False, profile=None, _pr
                                 str(source / 'core/extensions/loop-guard.ts')],
                     retry={'enabled': True, 'maxRetries': 19})
     save_json(settings_file, settings)
-    model_config = {'providers': {providers[role]: {
-        'baseUrl': model['BASE_URL'], 'apiKey': '$BERNARD_' + role.upper() + '_MODEL_API_KEY',
-        'api': model['API'],
-        **({'authHeader': True} if model['API'] == 'google-interactions' else {}),
-        'models': [{'id': model['MODEL'], 'name': model['MODEL'], 'reasoning': True,
-                    'input': ['text', 'image'], 'contextWindow': positive(model, 'CONTEXT_WINDOW', 128000),
-                    'maxTokens': positive(model, 'MAX_OUTPUT_TOKENS', 16384),
-                    **({'compat': {'supportsDeveloperRole': False}}
-                       if model['API'] == 'openai-responses' and urlsplit(model['BASE_URL']).hostname == 'api.deepseek.com' else {}),
-                    'cost': {'input': 0, 'output': 0, 'cacheRead': 0, 'cacheWrite': 0}}],
-    } for role, model in models.items() if not model.get('PROVIDER')}}
+    model_config = build_pi_models_config(source, models, providers)
     save_json(pi_state / 'models.json', model_config)
     if not (pi_state / 'auth.json').exists():
         save_json(pi_state / 'auth.json', {})
@@ -2203,6 +2354,25 @@ def prepare(root, values, source=SOURCE, *, branch_only=False, profile=None, _pr
     save_json(state / 'agent/model-profiles.json', runtime_profiles)
     save_json(state / 'agent/branch-instances.json', instances)
     save_json(state / 'agent/remote-runners.json', runners)
+    a2a_cfg = a2a_server_config(root, values, active_profile)
+    a2a_projected = state / 'config/a2a-server.json'
+    if a2a_cfg['enabled']:
+        env['BERNARD_A2A_INGRESS_TOKEN'] = secrets.token_urlsafe(32)
+        save_json(a2a_projected, {
+            'version': 1,
+            'enabled': True,
+            'root': str(root.resolve()),
+            'socket': str((state / 'agent/broker.sock').resolve()),
+            'instance_name': env['BERNARD_INSTANCE_NAME'],
+            'host': a2a_cfg['host'],
+            'port': a2a_cfg['port'],
+            'sync_wait_ms': a2a_cfg['sync_wait_ms'],
+            'agent_card': a2a_cfg['agent_card'],
+            'peers': a2a_cfg['peers'],
+        })
+    else:
+        env.pop('BERNARD_A2A_INGRESS_TOKEN', None)
+        a2a_projected.unlink(missing_ok=True)
     project_active_profile(root, values, branch, policy, active_profile, source)
     pi_cli = source / 'node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js'
     node = shutil.which('node')
@@ -2494,7 +2664,7 @@ def run_installation(*, clean=False, clean_only=False, dependencies_only=False):
     print('Bernard 安装和构建完成。')
     print(f'请在运行目录执行 {shell_quote(str(SOURCE / "start.sh"))}。')
     print('首次使用时，先加 --init 生成配置，填写 config/.env 中的模型设置；可直接启动仅用 Webchat，也可按需加 --setup-im 接入 IM。')
-    print('启动时加 --with-ui 可同时启动 Observer 和 Webchat。')
+    print('启用 IM 时，启动加 --with-ui 可同时启动本机 Webchat。')
 
 
 def install_main(argv):
@@ -2783,6 +2953,28 @@ def supervise(root, values, env, config, *, with_ui=False, local_html_preview=Fa
                  [node, '--experimental-strip-types', str(source / 'core/agent/runtime/broker.ts')],
                  {**cur_env, 'BERNARD_ROLE': 'worker'})
         wait_for(lambda: json_health(state / 'agent/broker.sock'), 'Broker', core_children)
+        a2a_cfg_file = state / 'config/a2a-server.json'
+        if a2a_cfg_file.is_file() and cur_env.get('BERNARD_A2A_INGRESS_TOKEN') and not stopping:
+            a2a_meta = json.loads(a2a_cfg_file.read_text(encoding='utf-8'))
+            a2a_env = {key: cur_env[key] for key in ('PATH', 'LANG', 'LC_ALL', 'TERMUX_VERSION', 'PREFIX', 'BERNARD_INSTANCE_NAME') if key in cur_env}
+            a2a_env['BERNARD_A2A_INGRESS_TOKEN'] = cur_env['BERNARD_A2A_INGRESS_TOKEN']
+            spawn_in(core_children, core_logs, 'a2a-server',
+                     [node, str(source / 'connect/a2a-server/bin/a2a-server.mjs'), str(a2a_cfg_file)],
+                     a2a_env)
+
+            def a2a_ready():
+                host = a2a_meta.get('host', '127.0.0.1')
+                probe_host = '127.0.0.1' if host in ('0.0.0.0', '') else '::1' if host == '::' else host
+                conn = http.client.HTTPConnection(probe_host, int(a2a_meta.get('port', 9845)), timeout=1)
+                try:
+                    conn.request('GET', '/health')
+                    response = conn.getresponse()
+                    result = json.loads(response.read())
+                    return response.status == 200 and result.get('ok') is True
+                finally:
+                    conn.close()
+
+            wait_for(a2a_ready, 'A2A Server', core_children)
         if autostart_branches and not stopping:
             instances_cfg = branch_instances_config(root, cur_profile)
             managed_branches, reused_branches = start_autostart_branches(
@@ -2791,6 +2983,7 @@ def supervise(root, values, env, config, *, with_ui=False, local_html_preview=Fa
         if not branch_only and has_im:
             connect_env = {**cur_env, 'BERNARD_ROLE': 'front'}
             connect_env.pop('BERNARD_UPSTREAM_TOKEN', None)
+            connect_env.pop('BERNARD_A2A_INGRESS_TOKEN', None)
             spawn_in(core_children, core_logs, 'connect', [str(binary), '--config', str(cur_config)], connect_env)
 
             def web_ready():
@@ -2863,6 +3056,9 @@ def supervise(root, values, env, config, *, with_ui=False, local_html_preview=Fa
                 print(f"Bernard 已启动（Webchat 模式，未启用 IM，实例：{instance_name(current_values)}{profile_label}）：http://127.0.0.1:{webchat_port}", flush=True)
                 print('未启动 IM/pi-connect；Webchat 使用 config/.env 中的 BERNARD_WEBCHAT_TOKEN 登录。main 在首次消息时启动原生 Pi 会话。', flush=True)
             print('运行数据目录：' + str(root) + '；Ctrl+C 停止本实例。', flush=True)
+        if (state / 'config/a2a-server.json').is_file():
+            a2a_info = json.loads((state / 'config/a2a-server.json').read_text(encoding='utf-8'))
+            print(f"A2A Server：http://{a2a_info.get('host', '127.0.0.1')}:{a2a_info.get('port', 9845)}（Agent Card：/.well-known/agent-card.json）", flush=True)
         while not stopping:
             for name, child in ui_children:
                 if child.poll() is not None:
@@ -2988,8 +3184,8 @@ def main():
     parser.add_argument('--clean', action='store_true', help='with --install: clean source dependencies and build artifacts before reinstalling; preserve runtime data')
     parser.add_argument('--clean-only', action='store_true', help='only clean source dependencies and build artifacts; do not download, install or build')
     modes = parser.add_mutually_exclusive_group()
-    modes.add_argument('--with-ui', action='store_true', help='正常启动 Bernard，并同时启动 Observer 和 Webchat（未配置 IM 时不启动 pi-connect）')
-    modes.add_argument('--branch-only', action='store_true', help='仅启动核心 broker 作为上级 Bernard 的领域分支实例，不启动 IM/pi-connect、Webchat 或 Observer')
+    modes.add_argument('--with-ui', action='store_true', help='正常启动 Bernard，并同时启动本机 Webchat（未配置 IM 时不启动 pi-connect）')
+    modes.add_argument('--branch-only', action='store_true', help='仅启动核心 broker 作为上级 Bernard 的领域分支实例，不启动 IM/pi-connect 或 Webchat')
     modes.add_argument('--init', action='store_true', help='create config/.env and instance identity/environment documents; preserve user configuration')
     modes.add_argument('--check', action='store_true', help='validate config/.env and pinned dependencies without writing state')
     modes.add_argument('--prepare', action='store_true', help='write module configurations without starting processes')
@@ -3064,6 +3260,7 @@ def main():
     checked_policy = execution_policy(root, profile=selected_profile)
     checked_instances = branch_instances_config(root, selected_profile)
     checked_runners = remote_runners_config(root, selected_profile)
+    a2a_server_config(root, values, selected_profile)
     collect_profile_native_overlays(root, selected_profile)
     require_dependencies()
     if args.check:

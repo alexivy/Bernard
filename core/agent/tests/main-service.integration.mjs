@@ -16,7 +16,7 @@ let currentBroker;
 const delay=ms=>new Promise(r=>setTimeout(r,ms));
 async function until(fn){const end=Date.now()+45000;while(!await fn()){if(Date.now()>end)throw Error('deadline');await delay(30);}}
 const model=createServer(async(req,res)=>{
- let raw='';for await(const b of req)raw+=b;const body=JSON.parse(raw);modelRequests.push(body);
+ const chunks=[];for await(const b of req)chunks.push(b);const raw=Buffer.concat(chunks).toString('utf8');const body=JSON.parse(raw);modelRequests.push(body);
  const user=(body.messages||[]).filter(x=>x.role==='user').map(x=>typeof x.content==='string'?x.content:JSON.stringify(x.content));
  const review=user.findLast(x=>x.includes('[BERNARD_MAIN_EVENT]'));
  const latest=user.findLast(x=>x.includes('synthetic-input-'));
@@ -66,7 +66,7 @@ try{
  im.send({type:'get_state',id:'s1'});web.send({type:'get_state',id:'s2'});await until(()=>im.frames.some(x=>x.id==='s1')&&web.frames.some(x=>x.id==='s2'));
  assert.equal(im.frames.find(x=>x.id==='s1').data.sessionId,web.frames.find(x=>x.id==='s2').data.sessionId);
  assert((await prompt(im,'p1','synthetic-input-im')).includes('synthetic-input-im'));
- const reply=await prompt(web,'p2','synthetic-input-web');assert(!reply.includes('synthetic-input-im')&&reply.includes('synthetic-input-web'),reply);
+ const reply=await prompt(web,'p2','synthetic-input-web');assert(reply.includes('synthetic-input-im')&&reply.includes('synthetic-input-web'),reply);
  web.send({type:'get_state',id:'web-state'});await until(()=>web.frames.some(x=>x.id==='web-state'));const webSession=web.frames.find(x=>x.id==='web-state').data.sessionId;
  const ack=await rpc({op:'main_event',token:env.BERNARD_MAIN_INGRESS_TOKEN,event:{notification_id:'synthetic-background',project:'bernard',session_key:'feishu:synthetic-chat',message:'synthetic-background-fact',kind:'completed'}});assert(ack.ok,JSON.stringify(ack));
  await until(()=>deliveries.length>=deliveryBase+3);const approved=deliveries.find(d=>d.message==='synthetic-approved-result');assert.equal(approved.session_key,'feishu:synthetic-chat');
@@ -80,7 +80,7 @@ try{
  writeFileSync(join(root,'Bernard/SOUL.md'),'SYNTHETIC_UPDATED_SOUL');
  Object.assign(env,JSON.parse(execFileSync('python3',['-B','-c',python,repo+'/core/launcher/main.py',root,JSON.stringify(values)],{encoding:'utf8'})));
  await broker();
- const again=proxy('bridge:web-admin:bernard');const resumed=await prompt(again,'p3','synthetic-input-after-restart');assert(!resumed.includes('synthetic-input-im')&&resumed.includes('synthetic-input-web')&&resumed.includes('synthetic-input-after-restart'),resumed);
+ const again=proxy('bridge:web-admin:bernard');const resumed=await prompt(again,'p3','synthetic-input-after-restart');assert(resumed.includes('synthetic-input-im')&&resumed.includes('synthetic-input-web')&&resumed.includes('synthetic-input-after-restart'),resumed);
  assert.equal(deliveries.length,deliveryBase+4);
  assert.equal(modelRequests.length,deliveryBase+4,'one native request per direct reply or review');
  const prefixes=modelRequests.filter(r=>r.tools?.length).map(r=>(r.messages||[]).filter(m=>['system','developer'].includes(m.role)));
